@@ -6,9 +6,9 @@
 #
 # [tool.orcaslicer.plugin]
 # name = "Anycubic Cloud Workbench"
-# description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: telemetria nativa, câmera ao vivo e ponte de envio remoto."
+# description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.0.0"
+# version = "1.1.0"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -2251,7 +2251,9 @@ def select_printer(printer: dict):
     keep = {}
     for key in ("id", "key", "machine_type", "name", "model", "device_status",
                 "is_printing", "machine_mac", "version", "parameter",
-                "last_update_time", "reason", "ready_status"):
+                "last_update_time", "reason", "ready_status",
+                "multi_color_box", "color", "description",
+                "print_totaltime", "print_count", "material_used"):
         if key in printer:
             keep[key] = printer[key]
     with STATE.lock:
@@ -3711,14 +3713,14 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             "<meta name=\"viewport\" content=\"width=device-width\">"
             "<title>Anycubic Cloud Workbench</title>"
             "<style>"
-            "body{font:13.5px/1.5 'Segoe UI Variable','Segoe UI',system-ui,sans-serif;margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;color:#ececec;background:#1e1e1e}"
-            ".box{background:#252526;border:1px solid #343437;border-radius:6px;padding:22px 26px;max-width:420px}"
-            "h1{font-size:15px;margin:0 0 8px;color:#ececec}"
-            "p{margin:0 0 8px;color:#b4b4b8;font-size:13px}"
+            "body{font:13.5px/1.5 'Segoe UI Variable','Segoe UI',system-ui,sans-serif;margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;color:#ededef;background:#1c1c1e}"
+            ".box{background:#232325;border:1px solid #333337;border-radius:6px;padding:22px 26px;max-width:420px}"
+            "h1{font-size:15px;margin:0 0 8px;color:#ededef}"
+            "p{margin:0 0 8px;color:#b4b4ba;font-size:13px}"
             ".m{color:#4dd0c4;font-size:12px;margin-top:12px;font-weight:600}"
             "</style>"
             "<div class=box><h1>Envio recebido pela Anycubic Cloud</h1>"
-            "<p>Abra a aba <b>Anycubic Cloud</b> na barra superior do OrcaSlicer para acompanhar status, temperaturas e câmera.</p>"
+            "<p>Abra a aba <b>Anycubic Cloud</b> na barra superior do OrcaSlicer para acompanhar a peça, câmera e controles.</p>"
             "<p class=m>Ponte local 127.0.0.1:5766 ativa</p></div>"
         ).encode("utf-8")
         try:
@@ -4134,6 +4136,306 @@ def control_print(action, confirmed=False):
             _control_in_flight = False
 
 
+
+# ============================================================================
+# Workbench Extensions: Printer controls (axis/home/temp/fan/speed/light/feed)
+# ============================================================================
+_wb_cmd_lock = threading.Lock()
+_wb_light_on = False
+_wb_speed_mode = 2
+_wb_fan_pct = None
+
+
+def _parse_json_str(raw):
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            obj = json.loads(raw)
+            return obj if isinstance(obj, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def _extract_filaments(printer, slice_param):
+    """Extract the 4 real filament slots from multi_color_box or color array."""
+    boxes = printer.get("multi_color_box")
+    if isinstance(boxes, list) and boxes:
+        box = boxes[0] if isinstance(boxes[0], dict) else {}
+        loaded_slot = _as_int(box.get("loaded_slot"))
+        raw_slots = box.get("slots") or []
+        slots = []
+        for idx in range(4):
+            s = raw_slots[idx] if idx < len(raw_slots) and isinstance(raw_slots[idx], dict) else {}
+            rgb = s.get("color")
+            if not (isinstance(rgb, list) and len(rgb) >= 3):
+                rgb = [140, 140, 140]
+            status = _as_int(s.get("status"))
+            # status 5 = loaded/present, 4 = empty/unloaded
+            empty = (status == 4) or (not s) or (rgb[0] < 0)
+            mat = (s.get("type") or "").strip() if not empty else ""
+            slots.append({
+                "index": idx,
+                "number": idx + 1,
+                "rgb": [int(rgb[0]), int(rgb[1]), int(rgb[2])] if not empty else None,
+                "material": mat or ("Vazio" if empty else "PLA"),
+                "empty": empty,
+                "active": (loaded_slot == idx) and not empty,
+            })
+        return {"loaded_slot": loaded_slot, "slots": slots}
+
+    # Fallback from printer.color array
+    colors = printer.get("color")
+    if isinstance(colors, list) and colors:
+        slots = []
+        for idx in range(4):
+            rgb = colors[idx] if idx < len(colors) else [-2, -2, -2]
+            empty = not (isinstance(rgb, list) and len(rgb) >= 3 and rgb[0] >= 0)
+            slots.append({
+                "index": idx,
+                "number": idx + 1,
+                "rgb": [int(rgb[0]), int(rgb[1]), int(rgb[2])] if not empty else None,
+                "material": "Vazio" if empty else "PLA",
+                "empty": empty,
+                "active": False,
+            })
+        return {"loaded_slot": None, "slots": slots}
+    return {"loaded_slot": None, "slots": []}
+
+
+def _extract_job_preview(project, slice_param, slice_result):
+    if not isinstance(project, dict):
+        return {}
+    img_url = project.get("img") or ""
+    used_g = None
+    fu = slice_result.get("filament used [g]")
+    if isinstance(fu, list):
+        vals = [float(x) for x in fu if isinstance(x, (int, float)) and x > 0]
+        if vals:
+            used_g = round(sum(vals), 1)
+    elif isinstance(fu, (int, float)) and fu > 0:
+        used_g = round(float(fu), 1)
+
+    bed_type = slice_param.get("curr_bed_type") or ""
+    bed_map = {
+        "Textured PEI Plate": "PEI Texturizada",
+        "Smooth PEI Plate": "PEI Lisa",
+        "High Temp Plate": "Placa Lisa / Alta Temp.",
+        "Cool Plate": "Placa Fria",
+    }
+    nozzle_type = slice_param.get("nozzle_type") or ""
+    nozzle_diam = slice_param.get("nozzle_diameter")
+    diam_str = ""
+    if isinstance(nozzle_diam, list) and nozzle_diam:
+        diam_str = "%smm" % nozzle_diam[0]
+    elif isinstance(nozzle_diam, (int, float)):
+        diam_str = "%smm" % nozzle_diam
+    nozzle_label = ""
+    if diam_str:
+        nozzle_label = diam_str + (" Aço End." if "hardened" in nozzle_type else "")
+
+    return {
+        "img": img_url,
+        "used_g": used_g,
+        "total_time": slice_result.get("print_time") or "",
+        "model_size": slice_result.get("model_size") or "",
+        "bed_type": bed_map.get(bed_type, bed_type),
+        "nozzle_label": nozzle_label,
+        "slice_nozzle_temp": _as_int(slice_param.get("temperature")),
+        "slice_bed_temp": _as_int(slice_param.get("bed_temperature")),
+        "slice_fan_min": (slice_param.get("fan_min_speed")[0]
+                          if isinstance(slice_param.get("fan_min_speed"), list) and slice_param.get("fan_min_speed")
+                          else None),
+    }
+
+
+def _send_wb_order(order_id, data=None, settings=None, use_project=False, str_order_id=True):
+    """Send an authenticated Anycubic Cloud order to the selected printer."""
+    with STATE.lock:
+        printer = dict(STATE.printer or {})
+        token = STATE.workbench_token
+        logged_in = STATE.is_logged_in()
+        project = dict(STATE.project) if isinstance(STATE.project, dict) else None
+    if not logged_in or not token:
+        return False, "Faça login na Anycubic Cloud primeiro."
+    pid = printer.get("id")
+    if not pid:
+        return False, "Nenhuma impressora selecionada."
+    ds = _as_int(printer.get("device_status"))
+    if ds is not None and ds != 1:
+        return False, "A impressora está offline na Anycubic Cloud."
+
+    body = {
+        "order_id": str(order_id) if str_order_id else int(order_id),
+        "printer_id": int(pid),
+    }
+    if use_project:
+        proj_id = _as_int(project.get("id")) if project else None
+        if proj_id is None:
+            try:
+                active = find_active_project(get_projects(), pid)
+                proj_id = _as_int(active.get("id")) if active else None
+            except Exception:
+                proj_id = None
+        if proj_id is None:
+            return False, "Nenhuma impressão ativa encontrada."
+        body["project_id"] = int(proj_id)
+        body["data"] = data
+        body["ams_info"] = None
+        body["settings"] = settings
+    else:
+        body["data"] = data
+
+    with _wb_cmd_lock:
+        try:
+            resp = _http_json("POST", SEND_ORDER_PATH, body, token=token, timeout=20)
+        except Exception as exc:
+            return False, "Erro ao enviar comando: %s" % exc
+    if resp.get("code") != 1:
+        return False, resp.get("msg") or ("Comando rejeitado (código %s)" % resp.get("code"))
+    return True, "OK"
+
+
+def wb_move_axis(axis, move_type, distance=0):
+    if _print_in_progress():
+        return False, "Movimentação bloqueada durante impressão ativa."
+    axis = int(axis)
+    move_type = int(move_type)
+    distance = int(distance or 0)
+    ok, msg = _send_wb_order(
+        201,
+        data={"axis": axis, "move_type": move_type, "distance": distance},
+        use_project=False,
+        str_order_id=True,
+    )
+    if not ok:
+        return False, msg
+    if move_type == 2:
+        names = {1: "X", 2: "Y", 3: "Z", 4: "todos os eixos"}
+        return True, "Home de %s enviado." % names.get(axis, "eixo")
+    ax_names = {1: "X", 2: "Y", 3: "Z"}
+    sign = "+" if move_type == 1 else "-"
+    return True, "Movendo %s %s%d mm." % (ax_names.get(axis, "eixo"), sign, distance)
+
+
+def wb_set_temperature(nozzle_temp=None, bed_temp=None):
+    printing = _print_in_progress()
+    if nozzle_temp is not None:
+        nozzle_temp = max(0, min(300, int(nozzle_temp)))
+    if bed_temp is not None:
+        bed_temp = max(0, min(110, int(bed_temp)))
+
+    if printing:
+        settings = {}
+        if nozzle_temp is not None:
+            settings["target_nozzle_temp"] = nozzle_temp
+        if bed_temp is not None:
+            settings["target_hotbed_temp"] = bed_temp
+        ok, msg = _send_wb_order(6, settings=settings, use_project=True, str_order_id=False)
+    else:
+        if nozzle_temp is not None and bed_temp is not None:
+            htype = 2
+        elif nozzle_temp is not None:
+            htype = 0
+        else:
+            htype = 1
+        ok, msg = _send_wb_order(
+            1216,
+            data={
+                "type": htype,
+                "target_nozzle_temp": int(nozzle_temp or 0),
+                "target_hotbed_temp": int(bed_temp or 0),
+            },
+            use_project=False,
+            str_order_id=True,
+        )
+    if not ok:
+        return False, msg
+    parts = []
+    if nozzle_temp is not None:
+        parts.append("Bocal %d°C" % nozzle_temp)
+    if bed_temp is not None:
+        parts.append("Mesa %d°C" % bed_temp)
+    return True, "Temperatura definida: %s." % ", ".join(parts)
+
+
+def wb_set_fan(pct):
+    global _wb_fan_pct
+    pct = max(0, min(100, int(pct)))
+    if _print_in_progress():
+        ok, msg = _send_wb_order(6, settings={"fan_speed_pct": pct}, use_project=True, str_order_id=False)
+    else:
+        ok, msg = _send_wb_order(1221, data={"fan_speed_pct": pct}, use_project=False, str_order_id=True)
+    if not ok:
+        return False, msg
+    _wb_fan_pct = pct
+    return True, "Ventoinha ajustada para %d%%." % pct
+
+
+def wb_set_speed_mode(mode):
+    global _wb_speed_mode
+    mode = max(1, min(3, int(mode)))
+    if not _print_in_progress():
+        return False, "Modo de velocidade só pode ser alterado durante uma impressão."
+    ok, msg = _send_wb_order(6, settings={"print_speed_mode": mode}, use_project=True, str_order_id=False)
+    if not ok:
+        return False, msg
+    _wb_speed_mode = mode
+    labels = {1: "Silencioso", 2: "Padrão", 3: "Esporte"}
+    return True, "Modo de velocidade: %s." % labels.get(mode, str(mode))
+
+
+def wb_set_light(on):
+    global _wb_light_on
+    on = bool(on)
+    # Kobra X uses type=3 for camera light
+    ok, msg = _send_wb_order(
+        1233,
+        data={"type": 3, "status": 1 if on else 0, "brightness": 100 if on else 0},
+        use_project=False,
+        str_order_id=True,
+    )
+    if not ok:
+        # Fallback to type=1 if firmware expects type 1
+        ok, msg = _send_wb_order(
+            1233,
+            data={"type": 1, "status": 1 if on else 0, "brightness": 100 if on else 0},
+            use_project=False,
+            str_order_id=True,
+        )
+    if not ok:
+        return False, msg
+    _wb_light_on = on
+    return True, "Luz da câmera %s." % ("ligada" if on else "desligada")
+
+
+def wb_extruder(action, slot_index=0):
+    if _print_in_progress():
+        return False, "Controle de extrusor bloqueado durante impressão ativa."
+    # feed_type: 1 = Feed, 2 = Retract, 3 = Finish
+    action = str(action or "").lower()
+    if action == "feed":
+        ftype = 1
+        idx = max(0, min(3, int(slot_index)))
+        label = "Carregando filamento (Slot %d)..." % (idx + 1)
+    elif action == "retract":
+        ftype = 2
+        idx = -1
+        label = "Recuando filamento da extrusora..."
+    else:
+        ftype = 3
+        idx = -1
+        label = "Finalizando operação de filamento..."
+    ok, msg = _send_wb_order(
+        1208,
+        data={"id": 0, "index": idx, "type": ftype},
+        use_project=False,
+        str_order_id=True,
+    )
+    return (True, label) if ok else (False, msg)
+
+
 def build_status():
     with STATE.lock:
         printer = dict(STATE.printer or {})
@@ -4383,6 +4685,24 @@ def build_status():
         "bridge": bridge_status(),
         "notice": notice,
         "notice_error": notice_error,
+        "device_info": {
+            "firmware": (printer.get("version") or {}).get("firmware_version") if isinstance(printer.get("version"), dict) else "",
+            "cn": printer.get("description") or "",
+            "total_time": (printer.get("print_totaltime") or "").replace("hour", "h ").replace("min", "m").strip(),
+            "print_count": printer.get("print_count"),
+            "material_used": printer.get("material_used") or "",
+        },
+        "filaments": _extract_filaments(printer, _parse_json_str(project.get("slice_param")) if project else {}),
+        "job_preview": _extract_job_preview(
+            project,
+            _parse_json_str(project.get("slice_param")) if project else {},
+            _parse_json_str(project.get("slice_result")) if project else {},
+        ),
+        "controls": {
+            "light_on": _wb_light_on,
+            "speed_mode": _as_int(one(["print_speed_mode"], payloads)) or _wb_speed_mode,
+            "fan_pct": _as_int(one(["fan_speed_pct", "fan_speed"], payloads)) if one(["fan_speed_pct", "fan_speed"], payloads) is not None else _wb_fan_pct,
+        },
         "raw": raw,
     }
 
@@ -4855,18 +5175,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   :root,
   [data-theme="dark"] {
     color-scheme: dark;
-    /* True OrcaSlicer / Bambu Studio neutral graphite — zero blue Tailwind slate */
-    --bg: #1e1e1e;
-    --sidebar: #252526;
-    --surface: #232324;
-    --surface-hover: #2d2d2f;
-    --surface-active: #333336;
-    --border: #343437;
-    --border-subtle: #2b2b2e;
-    --fg: #ececec;
-    --fg-secondary: #b4b4b8;
-    --fg-muted: #8e8e94;
-    /* Native OrcaSlicer teal (WCAG AA >= 5.1:1 with #fff) */
+    --bg: #1c1c1e;
+    --sidebar: #232325;
+    --surface: #222224;
+    --surface-hover: #2c2c2f;
+    --surface-active: #343438;
+    --border: #333337;
+    --border-subtle: #2a2a2e;
+    --fg: #ededef;
+    --fg-secondary: #b4b4ba;
+    --fg-muted: #8c8c94;
     --accent: #00796b;
     --accent-hover: #006458;
     --accent-fg: #ffffff;
@@ -4882,26 +5200,27 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     --danger-soft: rgba(201, 55, 55, 0.15);
     --danger-border: rgba(201, 55, 55, 0.44);
     --danger-text: #f28b8b;
-    --code-bg: #181819;
-    --cam-bg: #101011;
-    --scroll-track: #1e1e1e;
+    --input-bg: #171719;
+    --cam-bg: #0f0f10;
+    --spool-rim: #48484f;
+    --spool-empty: #2f2f34;
+    --scroll-track: #1c1c1e;
     --scroll-thumb: #3c3c40;
     --scroll-thumb-hover: #525258;
   }
 
   [data-theme="light"] {
     color-scheme: light;
-    /* Clean studio daylight matching Anycubic Slicer Next */
-    --bg: #f4f4f5;
-    --sidebar: #ececef;
+    --bg: #f3f3f5;
+    --sidebar: #eaeaeD;
     --surface: #ffffff;
-    --surface-hover: #f2f2f4;
-    --surface-active: #e8e8ec;
-    --border: #dcdce0;
-    --border-subtle: #e9e9ec;
+    --surface-hover: #f1f1f4;
+    --surface-active: #e6e6eb;
+    --border: #dcdce1;
+    --border-subtle: #e9e9ed;
     --fg: #18181b;
     --fg-secondary: #4a4a52;
-    --fg-muted: #666670;
+    --fg-muted: #64646e;
     --accent: #00796b;
     --accent-hover: #006458;
     --accent-fg: #ffffff;
@@ -4917,15 +5236,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     --danger-soft: rgba(198, 40, 40, 0.09);
     --danger-border: rgba(198, 40, 40, 0.34);
     --danger-text: #b71c1c;
-    --code-bg: #ededf0;
+    --input-bg: #f4f4f7;
     --cam-bg: #121214;
-    --scroll-track: #f4f4f5;
+    --spool-rim: #c4c4cc;
+    --spool-empty: #e4e4e9;
+    --scroll-track: #f3f3f5;
     --scroll-thumb: #c8c8ce;
-    --scroll-thumb-hover: #a6a6b0;
+    --scroll-thumb-hover: #a4a4ae;
   }
 
   * { box-sizing: border-box; }
-
   ::selection { background: var(--accent-soft); color: var(--fg); }
 
   ::-webkit-scrollbar { width: 7px; height: 7px; }
@@ -4936,7 +5256,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   html, body {
     margin: 0;
     padding: 0;
-    height: 100%;
+    min-height: 100%;
     background: var(--bg);
     color: var(--fg);
     font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
@@ -4948,16 +5268,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .num { font-variant-numeric: tabular-nums; }
   .muted { color: var(--fg-muted); font-size: 12px; }
   .secondary { color: var(--fg-secondary); font-size: 12px; }
-  .sr-hidden { display: none; }
+  .sr-hidden { display: none !important; }
 
-  /* ---- Native Studio Shell: Left Rail + Main Workspace ---- */
+  /* ---- Native Studio Shell ---- */
   .shell {
     display: grid;
-    grid-template-columns: 244px minmax(0, 1fr);
+    grid-template-columns: 236px minmax(0, 1fr);
     min-height: 100vh;
   }
 
-  /* ---- Left Sidebar (Device Rail) ---- */
+  /* ---- Left Sidebar ---- */
   .rail {
     background: var(--sidebar);
     border-right: 1px solid var(--border);
@@ -4991,20 +5311,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     display: flex;
     align-items: center;
     gap: 11px;
-    padding: 8px 0 4px;
+    padding: 4px 0;
   }
 
   .printer-thumb {
-    width: 52px;
-    height: 52px;
+    width: 54px;
+    height: 54px;
     object-fit: contain;
     flex-shrink: 0;
   }
 
-  .printer-meta {
-    min-width: 0;
-    flex: 1 1 auto;
-  }
+  .printer-meta { min-width: 0; flex: 1 1 auto; }
 
   h1#printerName {
     margin: 0;
@@ -5021,7 +5338,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     display: flex;
     align-items: center;
     gap: 6px;
-    margin-top: 4px;
+    margin-top: 5px;
   }
 
   .status-dot {
@@ -5031,14 +5348,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     background: var(--fg-muted);
     flex-shrink: 0;
   }
-  .status-dot.ok { background: var(--accent); }
+  .status-dot.ok { background: var(--accent-text); }
   .status-dot.warn { background: var(--warn-text); }
   .status-dot.err { background: var(--danger); }
 
-  .kv-list {
-    display: flex;
-    flex-direction: column;
-  }
+  .kv-list { display: flex; flex-direction: column; }
 
   .kv-row {
     display: flex;
@@ -5050,8 +5364,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     font-size: 12px;
   }
   .kv-row:last-child { border-bottom: 0; padding-bottom: 4px; }
-  .kv-k { color: var(--fg-muted); }
-  .kv-v { color: var(--fg); font-weight: 500; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .kv-k { color: var(--fg-muted); flex-shrink: 0; }
+  .kv-v {
+    color: var(--fg);
+    font-weight: 500;
+    text-align: right;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .kv-v.mono {
+    font-family: "Cascadia Mono", "Consolas", ui-monospace, monospace;
+    font-size: 12px;
+  }
 
   .rail-footer {
     margin-top: auto;
@@ -5059,34 +5384,38 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     border-top: 1px solid var(--border);
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 10px;
+  }
+
+  .bridge-mini {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
   }
 
   .account-line {
     font-size: 12px;
-    color: var(--fg-secondary);
+    color: var(--fg-muted);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
-  /* ---- Main Workspace ---- */
+  /* ---- Main Area ---- */
   .main {
     display: flex;
     flex-direction: column;
     min-width: 0;
-    background: var(--bg);
+    background: var(--surface);
   }
 
-  /* Notices & Pickers Strip */
-  .banner-zone {
-    padding: 0 20px;
-  }
+  .banner-zone { padding: 0 20px; }
 
   #notice {
     margin-top: 12px;
     padding: 9px 12px;
-    border-radius: 6px;
+    border-radius: 5px;
     font-size: 12.5px;
     display: none;
   }
@@ -5106,7 +5435,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   #picker, #signinBlock {
     margin: 12px 20px 0;
     padding: 12px 14px;
-    background: var(--surface);
+    background: var(--bg);
     border: 1px solid var(--border);
     border-radius: 6px;
     display: none;
@@ -5119,7 +5448,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     justify-content: space-between;
     padding: 8px 10px;
     margin-top: 6px;
-    background: transparent;
+    background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 5px;
     color: var(--fg);
@@ -5128,27 +5457,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
   .printer-choice:hover { background: var(--surface-hover); }
 
-  /* ---- Upper Workbench Stage: Camera (Left) + Telemetry & Job (Right) ---- */
-  .stage {
+  /* ---- Row 1: Camera (Left) + Active Print with 3D Preview (Right) ---- */
+  .row-top {
     display: grid;
-    grid-template-columns: minmax(0, 1.45fr) minmax(320px, 1fr);
+    grid-template-columns: minmax(0, 1.38fr) minmax(340px, 1fr);
     border-bottom: 1px solid var(--border);
-    background: var(--surface);
   }
 
-  .stage-cam {
+  .zone {
     padding: 16px 20px;
-    border-right: 1px solid var(--border);
+    min-width: 0;
     display: flex;
     flex-direction: column;
-    min-width: 0;
   }
 
-  .stage-telemetry {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-  }
+  .zone-cam { border-right: 1px solid var(--border); }
 
   .pane-head {
     display: flex;
@@ -5167,10 +5490,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     letter-spacing: -0.01em;
   }
 
-  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
   .row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 
-  /* Camera Viewport (Bambu Studio style) */
+  /* Camera */
   .cam-wrap {
     position: relative;
     background: var(--cam-bg);
@@ -5201,52 +5524,90 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     gap: 8px;
     text-align: center;
     padding: 20px;
-    color: #9e9ea6;
+    color: #9c9ca4;
     font-size: 12.5px;
   }
 
   .cam-foot {
-    margin-top: 9px;
+    margin-top: 8px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: 8px;
     flex-wrap: wrap;
   }
 
-  /* Telemetry Sub-sections (Separated by clean 1px hairlines — NO nested cards!) */
-  .telem-block {
-    padding: 16px 20px;
-    border-bottom: 1px solid var(--border-subtle);
-  }
-  .telem-block:last-child { border-bottom: 0; }
-
-  .job-header {
+  /* Active Job + Real 3D Model Thumbnail */
+  .job-hero {
     display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 8px;
+    align-items: center;
+    gap: 14px;
+    margin-bottom: 14px;
+  }
+
+  .job-thumb-box {
+    width: 92px;
+    height: 92px;
+    border-radius: 6px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    overflow: hidden;
+    position: relative;
+  }
+
+  #jobThumb {
+    width: 84px;
+    height: 84px;
+    object-fit: contain;
+    display: none;
+  }
+
+  .job-thumb-empty {
+    color: var(--fg-muted);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .job-main {
+    min-width: 0;
+    flex: 1 1 auto;
   }
 
   .job-file {
-    font-size: 13px;
+    font-size: 13.5px;
     font-weight: 600;
     color: var(--fg);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    min-width: 0;
-    flex: 1 1 auto;
+  }
+
+  .job-submeta {
+    margin-top: 3px;
+    font-size: 12px;
+    color: var(--fg-muted);
+  }
+
+  .job-pct-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 10px;
+    margin-bottom: 6px;
   }
 
   .job-pct {
-    font-size: 26px;
+    font-size: 24px;
     font-weight: 650;
     letter-spacing: -0.025em;
     line-height: 1;
     color: var(--fg);
-    flex-shrink: 0;
   }
 
   .bar {
@@ -5264,14 +5625,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   .job-stats {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 12px;
-    margin-top: 14px;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+    padding: 12px 0;
+    border-top: 1px solid var(--border-subtle);
+    border-bottom: 1px solid var(--border-subtle);
   }
 
-  .stat-item { min-width: 0; }
   .stat-k { font-size: 12px; color: var(--fg-muted); }
-  .stat-v { font-size: 14px; font-weight: 600; color: var(--fg); margin-top: 2px; }
+  .stat-v { font-size: 13.5px; font-weight: 600; color: var(--fg); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
   .job-controls {
     display: flex;
@@ -5281,137 +5643,196 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     flex-wrap: wrap;
   }
 
-  /* Thermal Instruments (Flush 2-column split, hairline divider, proportional heat gauge) */
+  /* ---- Row 2: 3 Native Control Zones (Control | Filaments | Axis & Home) ---- */
+  .row-bottom {
+    display: grid;
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) minmax(0, 1.05fr);
+    flex: 1 1 auto;
+  }
+
+  .zone-div { border-right: 1px solid var(--border); }
+
+  /* Zone A: Thermal & Print Controls */
   .thermals {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 20px;
+    gap: 16px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--border-subtle);
   }
 
-  .thermal-unit {
-    min-width: 0;
-  }
-
-  .thermal-top {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 6px;
-  }
-
-  .thermal-label {
-    font-size: 12px;
-    color: var(--fg-secondary);
-    font-weight: 500;
-  }
-
-  .thermal-target {
-    font-size: 12px;
-    color: var(--fg-muted);
-  }
-
+  .thermal-unit { min-width: 0; }
+  .thermal-top { display: flex; align-items: baseline; justify-content: space-between; gap: 4px; }
+  .thermal-label { font-size: 12px; color: var(--fg-secondary); font-weight: 500; }
   .thermal-val {
-    font-size: 24px;
+    font-size: 22px;
     font-weight: 650;
     letter-spacing: -0.02em;
     color: var(--fg);
-    margin: 4px 0 7px;
+    margin: 3px 0 6px;
     line-height: 1.1;
   }
-  .thermal-val small {
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--fg-muted);
-    margin-left: 1px;
-  }
+  .thermal-val small { font-size: 12.5px; font-weight: 500; color: var(--fg-muted); margin-left: 1px; }
 
   .thermal-track {
     height: 3px;
     border-radius: 2px;
     background: var(--border);
     overflow: hidden;
+    margin-bottom: 8px;
   }
-  .thermal-fill {
-    height: 100%;
-    width: 0%;
-    transition: width 260ms ease;
-  }
+  .thermal-fill { height: 100%; width: 0%; transition: width 260ms ease; }
   .thermal-fill.nozzle { background: var(--thermal-hot); }
   .thermal-fill.bed { background: var(--thermal-bed); }
 
-  /* ---- Lower Workbench Zone: Native Files Table ---- */
-  .files-zone {
-    padding: 16px 20px 20px;
-    display: flex;
-    flex-direction: column;
-    flex: 1 1 auto;
-    min-width: 0;
-  }
-
-  .watch-bar {
+  .temp-set-row {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 10px;
-    flex-wrap: wrap;
+    gap: 5px;
   }
 
-  .watch-meta {
-    display: flex;
-    align-items: baseline;
-    gap: 10px;
-    min-width: 0;
-    flex-wrap: wrap;
-  }
-
-  #watchDir {
-    font-family: "Cascadia Mono", "Consolas", ui-monospace, monospace;
-    font-size: 12px;
-    color: var(--fg-secondary);
-  }
-
-  #fileList {
-    border-top: 1px solid var(--border);
-    max-height: 260px;
-    overflow-y: auto;
-  }
-
-  .file {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto auto;
-    align-items: center;
-    gap: 14px;
-    padding: 8px 6px;
-    border-bottom: 1px solid var(--border-subtle);
-    transition: background 120ms ease;
-  }
-  .file:hover { background: var(--surface-hover); }
-
-  .file-name {
-    font-size: 12.5px;
-    font-weight: 500;
+  input[type="number"] {
+    width: 64px;
+    padding: 4px 7px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--input-bg);
     color: var(--fg);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    min-width: 0;
-  }
-
-  .file-meta {
+    font-family: inherit;
     font-size: 12px;
-    color: var(--fg-muted);
-    white-space: nowrap;
     font-variant-numeric: tabular-nums;
   }
 
-  .file-actions {
+  .ctrl-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 4px;
+    border-bottom: 1px solid var(--border-subtle);
+    flex-wrap: wrap;
+  }
+  .ctrl-row:last-child { border-bottom: 0; padding-bottom: 4px; }
+
+  .seg-group {
+    display: inline-flex;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    overflow: hidden;
+  }
+  .seg-group button {
+    border: 0;
+    border-right: 1px solid var(--border);
+    border-radius: 0;
+    padding: 5px 10px;
+    background: transparent;
+    color: var(--fg-secondary);
+  }
+  .seg-group button:last-child { border-right: 0; }
+  .seg-group button:hover:not(:disabled) { background: var(--surface-hover); color: var(--fg); }
+  .seg-group button.active {
+    background: var(--accent);
+    color: var(--accent-fg);
+  }
+
+  /* Zone B: Filaments (4 Real Kobra X Spools) */
+  .spools-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+    padding: 8px 0 14px;
+  }
+
+  .spool-slot {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    padding: 10px 6px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    cursor: pointer;
+    background: transparent;
+    transition: background 140ms ease, border-color 140ms ease;
+  }
+  .spool-slot:hover { background: var(--surface-hover); }
+  .spool-slot.selected { border-color: var(--accent); background: var(--accent-soft); }
+
+  .spool-svg { width: 48px; height: 58px; display: block; }
+  .spool-mat { font-size: 12px; font-weight: 600; color: var(--fg); }
+  .spool-idx {
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    border: 1px solid var(--border);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    color: var(--fg-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+  .spool-slot.active-feed .spool-idx {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-fg);
+    font-weight: 600;
+  }
+
+  .extruder-bar {
+    margin-top: auto;
+    padding-top: 12px;
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  /* Zone C: Axis Movement & Home Pad */
+  .motion-grid {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 16px;
+    align-items: center;
+    margin-top: 6px;
+  }
+
+  .xy-pad {
+    display: grid;
+    grid-template-columns: repeat(3, 44px);
+    grid-template-rows: repeat(3, 38px);
+    gap: 6px;
+    justify-content: center;
+  }
+
+  .z-pad {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    width: 56px;
+  }
+
+  .pad-btn {
+    padding: 0;
+    height: 38px;
+    width: 100%;
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .home-row {
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-subtle);
     display: flex;
     align-items: center;
     gap: 6px;
+    flex-wrap: wrap;
   }
 
-  /* ---- Badges & Buttons (Crisp Native Desktop Feel) ---- */
+  /* ---- Badges & Buttons ---- */
   .badge {
     display: inline-flex;
     align-items: center;
@@ -5494,53 +5915,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   button.btn-sm { padding: 4px 9px; font-size: 12px; }
   button:disabled { opacity: 0.4; cursor: not-allowed; }
 
-  code {
-    font-family: "Cascadia Mono", "Consolas", ui-monospace, monospace;
-    font-size: 12px;
-    padding: 2px 6px;
-    border-radius: 4px;
-    background: var(--code-bg);
-    border: 1px solid var(--border-subtle);
-    color: var(--fg-secondary);
-  }
-
-  #bridgeKey {
-    cursor: pointer;
-    max-width: 112px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    display: inline-block;
-    vertical-align: middle;
-  }
-
-  input[type="text"] {
-    flex: 1 1 220px;
-    min-width: 160px;
-    padding: 5px 9px;
-    border-radius: 5px;
-    border: 1px solid var(--border);
-    background: var(--code-bg);
-    color: var(--fg);
-    font-family: "Cascadia Mono", "Consolas", ui-monospace, monospace;
-    font-size: 12px;
-  }
-
   .confirm {
     margin-top: 10px;
     padding: 10px 12px;
     border: 1px solid var(--warn-border);
-    border-radius: 6px;
+    border-radius: 5px;
     background: var(--warn-soft);
     color: var(--fg);
     font-size: 12.5px;
   }
-  .confirm.stop {
-    border-color: var(--danger-border);
-    background: var(--danger-soft);
-  }
+  .confirm.stop { border-color: var(--danger-border); background: var(--danger-soft); }
 
-  #camError, #bridgeError, #watchEditError {
+  #camError, #bridgeError {
     margin-top: 8px;
     padding: 8px 10px;
     border-radius: 5px;
@@ -5552,17 +5938,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   #uploadBox {
-    margin-top: 10px;
+    margin: 10px 20px 0;
     padding: 10px 12px;
-    background: var(--surface);
+    background: var(--bg);
     border: 1px solid var(--border);
     border-radius: 6px;
   }
 
   details.diag {
-    margin-top: 14px;
+    padding: 10px 20px 14px;
     border-top: 1px solid var(--border-subtle);
-    padding-top: 10px;
+    background: var(--bg);
   }
   details.diag summary {
     cursor: pointer;
@@ -5576,21 +5962,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     margin: 8px 0 0;
     font-family: "Cascadia Mono", "Consolas", ui-monospace, monospace;
     font-size: 12px;
-    max-height: 200px;
+    max-height: 180px;
     overflow: auto;
-    background: var(--code-bg);
+    background: var(--input-bg);
     border: 1px solid var(--border-subtle);
     color: var(--fg-secondary);
     padding: 10px;
     border-radius: 5px;
   }
 
-  /* ---- Responsive collapse ---- */
-  @media (max-width: 1060px) {
+  @media (max-width: 1180px) {
     .shell { grid-template-columns: 1fr; }
     .rail { border-right: 0; border-bottom: 1px solid var(--border); }
-    .stage { grid-template-columns: 1fr; }
-    .stage-cam { border-right: 0; border-bottom: 1px solid var(--border); }
+    .row-top { grid-template-columns: 1fr; }
+    .zone-cam { border-right: 0; border-bottom: 1px solid var(--border); }
+    .row-bottom { grid-template-columns: 1fr; }
+    .zone-div { border-right: 0; border-bottom: 1px solid var(--border); }
   }
 </style>
 </head>
@@ -5601,7 +5988,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <aside class="rail">
     <div class="rail-section">
       <div class="rail-head">
-        <h2 class="rail-title">Dispositivo</h2>
+        <h2 class="rail-title">Impressora</h2>
         <button id="btnSelect" type="button" class="btn-sm ghost">Trocar</button>
       </div>
       <div class="printer-item">
@@ -5618,7 +6005,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     <div class="rail-section">
       <div class="rail-head">
-        <h2 class="rail-title">Especificações</h2>
+        <h2 class="rail-title">Info do dispositivo</h2>
       </div>
       <div class="kv-list">
         <div class="kv-row">
@@ -5626,12 +6013,24 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <span class="kv-v" id="printerModel">Anycubic Kobra X</span>
         </div>
         <div class="kv-row">
-          <span class="kv-k">Bico</span>
-          <span class="kv-v">0.4 mm Aço End.</span>
+          <span class="kv-k">Firmware</span>
+          <span class="kv-v mono" id="devFirmware">-</span>
         </div>
         <div class="kv-row">
-          <span class="kv-k">Modo</span>
-          <span class="kv-v">Anycubic Cloud</span>
+          <span class="kv-k">CN</span>
+          <span class="kv-v mono" id="devCn" title="">-</span>
+        </div>
+        <div class="kv-row">
+          <span class="kv-k">Placa</span>
+          <span class="kv-v" id="devBedType">PEI Texturizada</span>
+        </div>
+        <div class="kv-row">
+          <span class="kv-k">Bico</span>
+          <span class="kv-v" id="devNozzle">0.4 mm Aço End.</span>
+        </div>
+        <div class="kv-row">
+          <span class="kv-k">Uso total</span>
+          <span class="kv-v num" id="devUsage">-</span>
         </div>
         <div class="kv-row">
           <span class="kv-k">Sinal</span>
@@ -5640,33 +6039,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
     </div>
 
-    <div class="rail-section">
-      <div class="rail-head">
-        <h2 class="rail-title">Ponte OrcaSlicer</h2>
-        <span id="bridgeBadge" class="badge off">Iniciando...</span>
-      </div>
-      <div class="kv-list">
-        <div class="kv-row">
-          <span class="kv-k">Host</span>
-          <code id="bridgeHost">127.0.0.1:5766</code>
-          <span id="bridgePort" class="sr-hidden">5766</span>
-        </div>
-        <div class="kv-row">
-          <span class="kv-k">API Key</span>
-          <code id="bridgeKey" title="Clique para selecionar">-</code>
-        </div>
-      </div>
-      <div style="margin-top:10px;">
-        <button id="btnBridgeCopy" type="button" class="btn-sm" style="width:100%;">Copiar API Key</button>
+    <div class="rail-footer">
+      <div class="bridge-mini">
+        <span id="bridgeBadge" class="badge off">Ponte...</span>
+        <button id="btnBridgeCopy" type="button" class="btn-sm ghost" title="Copiar API Key da ponte local 127.0.0.1:5766">Copiar API</button>
+        <span id="bridgeHost" class="sr-hidden">127.0.0.1:5766</span>
+        <span id="bridgePort" class="sr-hidden">5766</span>
+        <span id="bridgeKey" class="sr-hidden">-</span>
+        <span id="bridgeLast" class="sr-hidden"></span>
       </div>
       <div id="bridgeError"></div>
-      <div class="muted" id="bridgeLast" style="margin-top:6px;"></div>
-    </div>
-
-    <div class="rail-footer">
       <div class="account-line" id="loginState">Verificando conta...</div>
       <div class="row-between">
-        <span class="muted">Aparência</span>
+        <span class="muted">Tema</span>
         <button id="btnTheme" type="button" class="btn-sm">
           <svg id="themeIcon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
           <span id="themeLabel">Claro</span>
@@ -5699,9 +6084,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
     </section>
 
-    <!-- UPPER STAGE: CAMERA + LIVE TELEMETRY -->
-    <div class="stage">
-      <section class="stage-cam">
+    <div id="uploadBox" style="display:none;">
+      <div class="row-between" style="margin-bottom:6px;">
+        <span class="secondary" id="uploadPhase">Enviando...</span>
+        <span class="secondary num" id="uploadPct">0%</span>
+      </div>
+      <div class="bar"><div id="uploadBar"></div></div>
+    </div>
+
+    <!-- ROW 1: CAMERA + ACTIVE PRINT WITH 3D THUMBNAIL -->
+    <div class="row-top">
+      <section class="zone zone-cam">
         <div class="pane-head">
           <div class="row">
             <h2 class="pane-title">Câmera</h2>
@@ -5709,6 +6102,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <span class="muted num" id="camStats"></span>
           </div>
           <div class="row">
+            <button id="btnLight" type="button" class="btn-sm ghost" title="Ligar/Desligar luz da câmera">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2z"/></svg>
+              <span id="lightLabel">Luz</span>
+            </button>
             <button id="btnCamStart" type="button" class="btn-sm primary">Iniciar</button>
             <button id="btnCamReconnect" type="button" class="btn-sm">Reconectar</button>
             <button id="btnCamStop" type="button" class="btn-sm ghost">Parar</button>
@@ -5732,132 +6129,191 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div id="camError"></div>
       </section>
 
-      <section class="stage-telemetry">
-        <!-- Print Progress Block -->
-        <div class="telem-block">
-          <div class="pane-head" style="margin-bottom:10px;">
-            <h2 class="pane-title">Impressão atual</h2>
-            <span id="printStateBadge" class="badge off"><span id="printState">Ociosa</span></span>
-          </div>
+      <section class="zone">
+        <div class="pane-head">
+          <h2 class="pane-title">Tarefa de impressão</h2>
+          <span id="printStateBadge" class="badge off"><span id="printState">Ociosa</span></span>
+        </div>
 
-          <div class="job-header">
+        <div class="job-hero">
+          <div class="job-thumb-box">
+            <img id="jobThumb" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="Prévia 3D da peça em impressão">
+            <div id="jobThumbEmpty" class="job-thumb-empty">
+              <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
+            </div>
+          </div>
+          <div class="job-main">
             <div id="file" class="job-file" title="">Nenhuma impressão ativa</div>
-            <div class="job-pct num"><span id="progress">0</span>%</div>
-          </div>
-
-          <div class="bar"><div id="bar"></div></div>
-
-          <div class="job-stats">
-            <div class="stat-item">
-              <div class="stat-k">Camadas</div>
-              <div class="stat-v num" id="layer">-</div>
+            <div id="jobSubMeta" class="job-submeta">Aguardando trabalho</div>
+            <div class="job-pct-row">
+              <span class="muted" id="jobHint">Controles disponíveis durante impressão.</span>
+              <span class="job-pct num"><span id="progress">0</span>%</span>
             </div>
-            <div class="stat-item">
-              <div class="stat-k">Restante</div>
-              <div class="stat-v num" id="remaining">-</div>
-            </div>
-            <div class="stat-item">
-              <div class="stat-k">Término</div>
-              <div class="stat-v num" id="eta">-</div>
-            </div>
-          </div>
-
-          <div class="job-controls">
-            <button id="btnPause" type="button">Pausar</button>
-            <button id="btnResume" type="button" class="primary">Retomar</button>
-            <button id="btnStopPrint" type="button" class="danger">Parar</button>
-          </div>
-          <div class="muted" id="jobHint" style="margin-top:8px;">Controles disponíveis durante impressão.</div>
-
-          <div id="controlConfirm" class="confirm" style="display:none">
-            <div id="controlConfirmText"></div>
-            <div class="row" style="margin-top:10px; justify-content:flex-end;">
-              <button id="controlConfirmCancel" type="button" class="btn-sm">Cancelar</button>
-              <button id="controlConfirmGo" type="button" class="btn-sm danger-solid">Parar impressão</button>
-            </div>
+            <div class="bar"><div id="bar"></div></div>
           </div>
         </div>
 
-        <!-- Thermal Telemetry Block -->
-        <div class="telem-block">
-          <div class="pane-head" style="margin-bottom:12px;">
-            <h2 class="pane-title">Temperaturas</h2>
+        <div class="job-stats">
+          <div>
+            <div class="stat-k">Camadas</div>
+            <div class="stat-v num" id="layer">-</div>
           </div>
+          <div>
+            <div class="stat-k">Restante</div>
+            <div class="stat-v num" id="remaining">-</div>
+          </div>
+          <div>
+            <div class="stat-k">Término</div>
+            <div class="stat-v num" id="eta">-</div>
+          </div>
+          <div>
+            <div class="stat-k">Filamento</div>
+            <div class="stat-v num" id="jobWeight">-</div>
+          </div>
+        </div>
 
-          <div class="thermals">
-            <div class="thermal-unit">
-              <div class="thermal-top">
-                <span class="thermal-label">Bocal</span>
-                <span class="thermal-target num">Alvo <span id="nozzleTarget">-</span>°C</span>
-              </div>
-              <div class="thermal-val num"><span id="nozzle">-</span><small>°C</small></div>
-              <div class="thermal-track"><div id="nozzleGauge" class="thermal-fill nozzle"></div></div>
-            </div>
+        <div class="job-controls">
+          <button id="btnPause" type="button">Pausar</button>
+          <button id="btnResume" type="button" class="primary">Retomar</button>
+          <button id="btnStopPrint" type="button" class="danger">Parar</button>
+        </div>
 
-            <div class="thermal-unit">
-              <div class="thermal-top">
-                <span class="thermal-label">Mesa</span>
-                <span class="thermal-target num">Alvo <span id="bedTarget">-</span>°C</span>
-              </div>
-              <div class="thermal-val num"><span id="bed">-</span><small>°C</small></div>
-              <div class="thermal-track"><div id="bedGauge" class="thermal-fill bed"></div></div>
-            </div>
+        <div id="controlConfirm" class="confirm" style="display:none">
+          <div id="controlConfirmText"></div>
+          <div class="row" style="margin-top:10px; justify-content:flex-end;">
+            <button id="controlConfirmCancel" type="button" class="btn-sm">Cancelar</button>
+            <button id="controlConfirmGo" type="button" class="btn-sm danger-solid">Parar impressão</button>
           </div>
         </div>
       </section>
     </div>
 
-    <!-- LOWER ZONE: NATIVE FILE EXPLORER TABLE -->
-    <section class="files-zone">
-      <div class="watch-bar">
-        <div class="watch-meta">
-          <h2 class="pane-title">Arquivos locais</h2>
-          <span id="watchDir">-</span>
-          <span class="muted" id="watchHint">Arquivos .gcode recentes</span>
+    <!-- ROW 2: PRINT CONTROLS | 4 FILAMENTS | AXIS & HOME -->
+    <div class="row-bottom">
+      <!-- Zone A: Controle de Impressão -->
+      <section class="zone zone-div">
+        <div class="pane-head">
+          <h2 class="pane-title">Controle de impressão</h2>
         </div>
-        <div class="row">
-          <button id="btnWatchEdit" type="button" class="btn-sm ghost">Alterar pasta</button>
-          <button id="btnRefreshFiles" type="button" class="btn-sm">Atualizar</button>
-        </div>
-      </div>
 
-      <div id="watchEdit" style="display:none; margin-bottom:10px;">
-        <div class="row">
-          <input id="watchPath" type="text" spellcheck="false" placeholder="~/Downloads">
-          <button id="watchSave" type="button" class="btn-sm primary">Salvar</button>
-          <button id="watchCancel" type="button" class="btn-sm ghost">Cancelar</button>
-        </div>
-        <div class="row" id="watchRoots" style="margin-top:8px;"></div>
-        <div class="muted" style="margin-top:6px;">
-          Use uma pasta dentro de Downloads, Área de Trabalho ou Documentos.
-        </div>
-        <div id="watchEditError"></div>
-      </div>
+        <div class="thermals">
+          <div class="thermal-unit">
+            <div class="thermal-top">
+              <span class="thermal-label">Bocal</span>
+              <span class="muted num">Alvo <span id="nozzleTarget">-</span>°C</span>
+            </div>
+            <div class="thermal-val num"><span id="nozzle">-</span><small>°C</small></div>
+            <div class="thermal-track"><div id="nozzleGauge" class="thermal-fill nozzle"></div></div>
+            <div class="temp-set-row">
+              <input id="inNozzle" type="number" min="0" max="300" step="5" placeholder="°C" aria-label="Temperatura alvo do bocal">
+              <button id="btnSetNozzle" type="button" class="btn-sm">Definir</button>
+            </div>
+          </div>
 
-      <div id="fileList"><div class="muted" style="padding:10px 0;">Carregando arquivos...</div></div>
-
-      <div id="uploadBox" style="display:none;">
-        <div class="row-between" style="margin-bottom:6px;">
-          <span class="secondary" id="uploadPhase">Enviando...</span>
-          <span class="secondary num" id="uploadPct">0%</span>
+          <div class="thermal-unit">
+            <div class="thermal-top">
+              <span class="thermal-label">Mesa</span>
+              <span class="muted num">Alvo <span id="bedTarget">-</span>°C</span>
+            </div>
+            <div class="thermal-val num"><span id="bed">-</span><small>°C</small></div>
+            <div class="thermal-track"><div id="bedGauge" class="thermal-fill bed"></div></div>
+            <div class="temp-set-row">
+              <input id="inBed" type="number" min="0" max="110" step="5" placeholder="°C" aria-label="Temperatura alvo da mesa">
+              <button id="btnSetBed" type="button" class="btn-sm">Definir</button>
+            </div>
+          </div>
         </div>
-        <div class="bar"><div id="uploadBar"></div></div>
-      </div>
 
-      <div id="confirmBox" class="confirm" style="display:none">
-        <div id="confirmText"></div>
-        <div class="row" style="margin-top:10px; justify-content:flex-end;">
-          <button id="confirmCancel" type="button" class="btn-sm">Cancelar</button>
-          <button id="confirmGo" type="button" class="btn-sm primary">Enviar e iniciar</button>
+        <div class="ctrl-row">
+          <span class="secondary">Modo de velocidade</span>
+          <div class="seg-group" id="speedGroup">
+            <button type="button" data-speed="1">Silencioso</button>
+            <button type="button" data-speed="2" class="active">Padrão</button>
+            <button type="button" data-speed="3">Esporte</button>
+          </div>
         </div>
-      </div>
 
-      <details class="diag">
-        <summary>Diagnóstico MQTT (payloads brutos)</summary>
-        <pre id="raw">-</pre>
-      </details>
-    </section>
+        <div class="ctrl-row">
+          <span class="secondary">Ventoinha <span id="fanDisplay" class="muted num"></span></span>
+          <div class="seg-group" id="fanGroup">
+            <button type="button" data-fan="0">0%</button>
+            <button type="button" data-fan="50">50%</button>
+            <button type="button" data-fan="100">100%</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Zone B: Gestão de Filamentos (4 Slots Kobra X) -->
+      <section class="zone zone-div">
+        <div class="pane-head">
+          <h2 class="pane-title">Gestão de materiais</h2>
+          <span class="muted" id="activeSlotLabel">Extrusora 4 canais</span>
+        </div>
+
+        <div id="spoolsGrid" class="spools-grid"></div>
+
+        <div class="extruder-bar">
+          <span class="muted" id="extruderHint">Selecione um canal para alimentar</span>
+          <div class="row">
+            <button id="btnFeed" type="button" class="btn-sm">Carregar</button>
+            <button id="btnRetract" type="button" class="btn-sm ghost">Recuar</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Zone C: Mover Eixo & Home -->
+      <section class="zone">
+        <div class="pane-head">
+          <h2 class="pane-title">Mover eixo</h2>
+          <div class="seg-group" id="stepGroup">
+            <button type="button" data-step="1">1mm</button>
+            <button type="button" data-step="15" class="active">15mm</button>
+            <button type="button" data-step="50">50mm</button>
+          </div>
+        </div>
+
+        <div class="motion-grid">
+          <div class="xy-pad">
+            <div></div>
+            <button type="button" class="pad-btn" data-axis="2" data-dir="1" title="Y+">Y+</button>
+            <div></div>
+            <button type="button" class="pad-btn" data-axis="1" data-dir="0" title="X-">X-</button>
+            <button type="button" class="pad-btn primary" data-axis="4" data-dir="2" title="Home X, Y e Z">Home</button>
+            <button type="button" class="pad-btn" data-axis="1" data-dir="1" title="X+">X+</button>
+            <div></div>
+            <button type="button" class="pad-btn" data-axis="2" data-dir="0" title="Y-">Y-</button>
+            <div></div>
+          </div>
+
+          <div class="z-pad">
+            <button type="button" class="pad-btn" data-axis="3" data-dir="1" title="Subir Z">Z+</button>
+            <button type="button" class="pad-btn" data-axis="3" data-dir="2" title="Home Z">Home Z</button>
+            <button type="button" class="pad-btn" data-axis="3" data-dir="0" title="Descer Z">Z-</button>
+          </div>
+        </div>
+
+        <div class="home-row">
+          <button type="button" class="btn-sm ghost" data-axis="1" data-dir="2">Home X</button>
+          <button type="button" class="btn-sm ghost" data-axis="2" data-dir="2">Home Y</button>
+          <span class="muted" id="motionHint" style="margin-left:auto;">Disponível quando parada</span>
+        </div>
+      </section>
+    </div>
+
+    <details class="diag">
+      <summary>Diagnóstico MQTT (payloads brutos)</summary>
+      <pre id="raw">-</pre>
+    </details>
   </main>
+</div>
+
+<!-- Hidden legacy watch DOM nodes kept off-screen so original bridge callbacks never throw -->
+<div class="sr-hidden" aria-hidden="true">
+  <span id="watchDir"></span><span id="watchHint"></span>
+  <button id="btnWatchEdit" type="button"></button><button id="btnRefreshFiles" type="button"></button>
+  <div id="watchEdit"><input id="watchPath" type="text"><button id="watchSave" type="button"></button><button id="watchCancel" type="button"></button><div id="watchRoots"></div><div id="watchEditError"></div></div>
+  <div id="fileList"></div>
+  <div id="confirmBox"><div id="confirmText"></div><button id="confirmCancel" type="button"></button><button id="confirmGo" type="button"></button></div>
 </div>
 
 <script>
@@ -5865,13 +6321,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   var hasOrca = !!(window.orca && window.orca.postMessage);
   var B = window.orca || { onMessage: function () {}, postMessage: function () {} };
   var lastStatus = null;
-  var fileRows = [];
-  var filesSig = null;
-  var watchAllowed = [];
-  var pending = null;
   var pendingControl = null;
   var currentUpload = null;
   var bridgeKey = "";
+  var moveStep = 15;
+  var selectedSlot = 0;
+  var lightOn = false;
+  var lastThumbUrl = "";
+  var lastSpoolsSig = "";
   var camPC = null;
   var camWS = null;
   var camTimer = null;
@@ -5896,18 +6353,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
   try { applyTheme(localStorage.getItem("acw-theme") || "dark"); } catch (e) { applyTheme("dark"); }
   $("btnTheme").onclick = function () {
-    var cur = document.documentElement.getAttribute("data-theme") || "dark";
-    applyTheme(cur === "dark" ? "light" : "dark");
+    applyTheme((document.documentElement.getAttribute("data-theme") || "dark") === "dark" ? "light" : "dark");
   };
 
   $("btnCamFs").onclick = function () {
     var el = $("camStage");
     if (!el) return;
-    if (document.fullscreenElement) {
-      try { document.exitFullscreen(); } catch (e) {}
-    } else if (el.requestFullscreen) {
-      try { el.requestFullscreen(); } catch (e) {}
-    }
+    if (document.fullscreenElement) { try { document.exitFullscreen(); } catch (e) {} }
+    else if (el.requestFullscreen) { try { el.requestFullscreen(); } catch (e) {} }
   };
 
   function set(id, value) {
@@ -5953,278 +6406,173 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     if (s === "error" || s === "fault") return { text: "Erro", cls: "err" };
     return { text: raw, cls: "off" };
   }
-  function uploadActive() {
-    return !!(currentUpload && !currentUpload.done);
+
+  /* ---- Render 4 Real Filament Spools (SVG matching Kobra X RGB colors) ---- */
+  function spoolSvg(rgb, empty, active) {
+    var fill = empty ? "var(--spool-empty)" : ("rgb(" + rgb[0] + "," + rgb[1] + "," + rgb[2] + ")");
+    var feedLine = active
+      ? '<line x1="24" y1="2" x2="24" y2="14" stroke="' + fill + '" stroke-width="2.5" stroke-linecap="round"/>'
+      : '';
+    var strokeCol = (!empty && rgb[0] > 220 && rgb[1] > 220 && rgb[2] > 220) ? "var(--border)" : "rgba(0,0,0,0.22)";
+    return '<svg class="spool-svg" viewBox="0 0 48 58" aria-hidden="true">'
+      + feedLine
+      + '<rect x="10" y="13" width="28" height="36" rx="5" fill="' + fill + '" stroke="' + strokeCol + '" stroke-width="1"/>'
+      + '<ellipse cx="10" cy="31" rx="4.5" ry="18" fill="var(--spool-rim)" opacity="0.85"/>'
+      + '<ellipse cx="38" cy="31" rx="4.5" ry="18" fill="var(--spool-rim)"/>'
+      + '<ellipse cx="38" cy="31" rx="1.8" ry="6.5" fill="var(--surface)"/>'
+      + '</svg>';
   }
-  function updateFileButtons() {
-    var d = lastStatus || {};
-    var hasPrinter = !!(d.printer && d.printer.name);
-    var online = !!(d.printer && d.printer.online);
-    var busy = !!(d.printing || uploadActive());
-    var canUpload = !!d.login && !uploadActive();
-    var canPrint = !!(d.login && hasPrinter && online && !d.printing) && !uploadActive();
-    fileRows.forEach(function (row) {
-      row.upload.disabled = !canUpload;
-      row.print.disabled = !canPrint;
-      row.print.title = !d.login ? "Faça login primeiro"
-        : !hasPrinter ? "Selecione uma impressora"
-        : !online ? "Impressora offline na Anycubic Cloud"
-        : d.printing ? "Já existe uma impressão em andamento"
-        : uploadActive() ? "Já existe um envio em andamento" : "";
-      row.upload.title = !d.login ? "Faça login primeiro"
-        : uploadActive() ? "Já existe um envio em andamento" : "";
+
+  function renderFilaments(fil) {
+    fil = fil || {};
+    var slots = fil.slots || [];
+    if (!slots.length) {
+      slots = [0, 1, 2, 3].map(function (i) {
+        return { index: i, number: i + 1, rgb: null, material: "Vazio", empty: true, active: false };
+      });
+    }
+    var sig = JSON.stringify(slots) + "|" + selectedSlot;
+    if (sig === lastSpoolsSig) return;
+    lastSpoolsSig = sig;
+
+    var grid = $("spoolsGrid");
+    grid.innerHTML = "";
+    var activeNum = null;
+    slots.forEach(function (s) {
+      if (s.active) activeNum = s.number;
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "spool-slot" + (s.active ? " active-feed" : "") + (selectedSlot === s.index ? " selected" : "");
+      btn.title = s.empty ? ("Slot " + s.number + ": vazio") : ("Slot " + s.number + ": " + s.material + (s.active ? " (ativo no bico)" : ""));
+      btn.innerHTML = spoolSvg(s.rgb, s.empty, s.active)
+        + '<span class="spool-mat">' + (s.empty ? "Vazio" : s.material) + '</span>'
+        + '<span class="spool-idx">' + s.number + '</span>';
+      btn.onclick = function () {
+        selectedSlot = s.index;
+        lastSpoolsSig = "";
+        renderFilaments(fil);
+      };
+      grid.appendChild(btn);
     });
-    $("confirmGo").disabled = !canPrint || !pending;
-    $("confirmGo").title = (busy && pending && d.printing) ? "Já existe uma impressão em andamento" : "";
-    updateJobControls();
+    $("activeSlotLabel").textContent = activeNum ? ("Canal " + activeNum + " ativo no bico") : "Extrusora 4 canais";
   }
-  function updateJobControls() {
+
+  function updateControlsState() {
     var d = lastStatus || {};
+    var online = !!(d.login && d.printer && d.printer.online);
+    var printing = !!d.printing;
+    var idleReady = online && !printing;
+
     var job = d.job || {};
     var busy = !!job.busy;
     $("btnPause").disabled = !(job.can_pause && !busy);
     $("btnResume").disabled = !(job.can_resume && !busy);
     $("btnStopPrint").disabled = !(job.can_stop && !busy);
+
     var hint;
-    if (!d.login) hint = "Faça login para controlar impressões.";
+    if (!d.login) hint = "Faça login para controlar.";
     else if (!d.printer || !d.printer.name) hint = "Selecione uma impressora.";
-    else if (!d.printer.online) hint = "Impressora offline na Anycubic Cloud.";
+    else if (!d.printer.online) hint = "Impressora offline na nuvem.";
     else if (busy) hint = "Enviando comando...";
-    else if (job.active) {
-      hint = job.paused ? "Impressão pausada." : "Job #" + (job.id == null ? "-" : job.id);
-      if (job.error) hint += " · " + job.error;
-    } else if (job.error) hint = "Status indisponível: " + job.error;
+    else if (job.active) hint = job.paused ? "Impressão pausada." : ("Job #" + (job.id == null ? "-" : job.id));
     else hint = "Controles disponíveis durante impressão.";
     $("jobHint").textContent = hint;
+
     if (pendingControl) {
       var stillAllowed = pendingControl === "pause" ? job.can_pause
         : pendingControl === "resume" ? job.can_resume : job.can_stop;
       if (!job.active || busy || !stillAllowed) hideControlConfirm();
     }
+
+    // Temperatures & fan & light work online (idle or printing)
+    $("btnSetNozzle").disabled = !online;
+    $("btnSetBed").disabled = !online;
+    $("btnLight").disabled = !online;
+    document.querySelectorAll("#fanGroup button").forEach(function (b) { b.disabled = !online; });
+
+    // Speed mode only during active print
+    document.querySelectorAll("#speedGroup button").forEach(function (b) { b.disabled = !(online && printing); });
+
+    // Motion / Home / Extruder only when IDLE (safety lock!)
+    document.querySelectorAll("[data-axis]").forEach(function (b) { b.disabled = !idleReady; });
+    $("btnFeed").disabled = !idleReady;
+    $("btnRetract").disabled = !idleReady;
+    $("motionHint").textContent = !online ? "Impressora offline"
+      : printing ? "Bloqueado durante impressão" : "Pronto para movimentar";
+    $("extruderHint").textContent = printing ? "Bloqueado durante impressão"
+      : ("Canal " + (selectedSlot + 1) + " selecionado");
   }
+
   function showControlConfirm(action) {
     var d = lastStatus || {};
     var job = d.job || {};
-    var allowed = action === "pause" ? job.can_pause
-      : action === "resume" ? job.can_resume : job.can_stop;
+    var allowed = action === "pause" ? job.can_pause : action === "resume" ? job.can_resume : job.can_stop;
     if (!job.active || job.busy || !allowed) return;
     pendingControl = action;
     var file = job.file || (d.print && d.print.file) || "a impressão atual";
     var printer = (d.printer && d.printer.name) || "a impressora";
-    var text, label;
-    if (action === "stop") {
-      text = "Parar '" + file + "' na " + printer + " agora? A impressão será cancelada definitivamente.";
-      label = "Parar impressão";
-    } else if (action === "pause") {
-      text = "Pausar '" + file + "' na " + printer + "?";
-      label = "Pausar";
-    } else {
-      text = "Retomar '" + file + "' na " + printer + "?";
-      label = "Retomar";
-    }
+    var text = action === "stop"
+      ? ("Parar '" + file + "' na " + printer + " agora? A impressão será cancelada definitivamente.")
+      : action === "pause" ? ("Pausar '" + file + "' na " + printer + "?")
+      : ("Retomar '" + file + "' na " + printer + "?");
     $("controlConfirmText").textContent = text;
     var go = $("controlConfirmGo");
-    go.textContent = label;
+    go.textContent = action === "stop" ? "Parar impressão" : action === "pause" ? "Pausar" : "Retomar";
     go.className = action === "stop" ? "btn-sm danger-solid" : "btn-sm primary";
     var box = $("controlConfirm");
     box.className = action === "stop" ? "confirm stop" : "confirm";
     box.style.display = "block";
   }
-  function hideControlConfirm() {
-    pendingControl = null;
-    $("controlConfirm").style.display = "none";
-  }
-  function watchRootName(path) {
-    var parts = String(path || "").split(/[\\\\/]/).filter(Boolean);
-    return parts.length ? parts[parts.length - 1] : String(path || "");
-  }
-  function showWatchEditor() {
-    var d = lastStatus || {};
-    var watch = d.watch || {};
-    $("watchEdit").style.display = "block";
-    $("watchPath").value = watch.dir || "";
-    $("watchEditError").style.display = "none";
-    $("watchEditError").textContent = "";
-    $("watchSave").disabled = false;
-    var roots = $("watchRoots");
-    roots.innerHTML = "";
-    watchAllowed.forEach(function (path) {
-      var button = document.createElement("button");
-      button.type = "button";
-      button.className = "btn-sm ghost";
-      button.textContent = watchRootName(path);
-      button.title = path;
-      button.onclick = function () { $("watchPath").value = path; $("watchPath").focus(); };
-      roots.appendChild(button);
-    });
-    $("watchPath").focus();
-  }
-  function hideWatchEditor() {
-    $("watchEdit").style.display = "none";
-    $("watchEditError").style.display = "none";
-    $("watchEditError").textContent = "";
-    $("watchSave").disabled = false;
-  }
-  function saveWatchDir() {
-    var path = ($("watchPath").value || "").trim();
-    $("watchEditError").style.display = "none";
-    $("watchEditError").textContent = "";
-    $("watchSave").disabled = true;
-    B.postMessage({ type: "set_watch_dir", path: path });
-  }
-  function renderFiles(watch) {
-    watch = watch || {};
-    if (watch.allowed && watch.allowed.length) watchAllowed = watch.allowed.slice();
-    var dir = watch.dir || "";
-    var scanning = !!watch.scanning;
-    var stalled = !!watch.stalled;
-    $("watchDir").textContent = dir || "-";
-    $("watchDir").title = dir || "";
-    var hint = $("watchHint");
-    if (stalled || watch.error) {
-      hint.textContent = watch.error || "Erro ao ler pasta monitorada.";
-      hint.style.color = "var(--danger-text)";
-    } else if (scanning) {
-      hint.textContent = "Lendo pasta...";
-      hint.style.color = "";
-    } else if (watch.status === "idle") {
-      hint.textContent = "Aguardando leitura...";
-      hint.style.color = "";
-    } else if (dir) {
-      var updated = (watch.scan_age == null) ? "" : "Atualizado " + age(watch.scan_age);
-      hint.textContent = updated || "Arquivos .gcode recentes";
-      hint.style.color = "";
-    }
-    $("btnRefreshFiles").disabled = scanning;
+  function hideControlConfirm() { pendingControl = null; $("controlConfirm").style.display = "none"; }
 
-    var items = watch.files || [];
-    var sig = items.map(function (f) { return f.name + "|" + f.size + "|" + f.mtime; }).join("\\n") + "|s=" + (scanning ? 1 : 0);
-    if (sig === filesSig) { updateFileButtons(); return; }
-    if (scanning && !items.length && fileRows.length) { filesSig = sig; updateFileButtons(); return; }
-    filesSig = sig;
-    var list = $("fileList");
-    list.innerHTML = "";
-    fileRows = [];
-    if (!items.length) {
-      list.innerHTML = '<div class="muted" style="padding:10px 4px;">' +
-        (scanning ? "Lendo pasta..." : "Nenhum arquivo .gcode encontrado.") + "</div>";
-      return;
-    }
-    items.forEach(function (f) {
-      var row = document.createElement("div");
-      row.className = "file";
-
-      var name = document.createElement("div");
-      name.className = "file-name";
-      name.textContent = f.name;
-      name.title = f.path || f.name;
-
-      var meta = document.createElement("div");
-      meta.className = "file-meta";
-      meta.textContent = (f.size_text || "") + " · " + age(f.age);
-
-      var actions = document.createElement("div");
-      actions.className = "file-actions";
-
-      var upload = document.createElement("button");
-      upload.type = "button";
-      upload.className = "btn-sm ghost";
-      upload.textContent = "Enviar";
-      upload.onclick = function () { B.postMessage({ type: "upload", path: f.path, start: false }); };
-
-      var print = document.createElement("button");
-      print.type = "button";
-      print.className = "btn-sm primary";
-      print.textContent = "Imprimir";
-      print.onclick = function () { showConfirm(f); };
-
-      actions.appendChild(upload);
-      actions.appendChild(print);
-      row.appendChild(name);
-      row.appendChild(meta);
-      row.appendChild(actions);
-      list.appendChild(row);
-      fileRows.push({ item: f, upload: upload, print: print });
-    });
-    updateFileButtons();
-  }
   function renderBridge(b) {
     b = b || {};
     bridgeKey = b.api_key || "";
     var badge = $("bridgeBadge");
-    if (b.running) { badge.textContent = "Ativa"; badge.className = "badge ok"; }
-    else if (b.error) { badge.textContent = "Erro"; badge.className = "badge err"; }
-    else { badge.textContent = "Iniciando..."; badge.className = "badge off"; }
+    if (b.running) { badge.textContent = "Ponte ativa"; badge.className = "badge ok"; }
+    else if (b.error) { badge.textContent = "Ponte erro"; badge.className = "badge err"; }
+    else { badge.textContent = "Ponte..."; badge.className = "badge off"; }
     $("bridgePort").textContent = b.port || 5766;
-    if ($("bridgeHost")) $("bridgeHost").textContent = (b.host || "127.0.0.1") + ":" + (b.port || 5766);
-    $("bridgeKey").textContent = bridgeKey || "iniciando...";
-    $("bridgeKey").title = bridgeKey ? "Clique para selecionar a API Key completa" : "";
+    $("bridgeHost").textContent = (b.host || "127.0.0.1") + ":" + (b.port || 5766);
+    $("bridgeKey").textContent = bridgeKey || "";
     var err = $("bridgeError");
     if (b.error) { err.textContent = b.error; err.style.display = "block"; }
     else { err.textContent = ""; err.style.display = "none"; }
-    var last = [];
-    if (b.last_job) last.push("Último envio: " + b.last_job);
-    if (b.last_error) last.push(b.last_error);
-    $("bridgeLast").textContent = last.join(" · ");
   }
+
   function copyBridgeKey() {
     if (!bridgeKey) { showNotice("A ponte local ainda está iniciando.", true); return; }
-    function done(ok) {
-      showNotice(ok ? "API Key copiada." : "Selecione a chave e copie manualmente.", !ok);
-    }
+    function done(ok) { showNotice(ok ? "API Key copiada." : "Não foi possível copiar a chave.", !ok); }
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(bridgeKey).then(function () { done(true); }, function () { done(false); });
       return;
     }
     var area = document.createElement("textarea");
-    area.value = bridgeKey;
-    area.style.position = "fixed";
-    area.style.opacity = "0";
-    document.body.appendChild(area);
-    area.select();
-    var ok = false;
-    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
-    document.body.removeChild(area);
-    done(ok);
+    area.value = bridgeKey; area.style.position = "fixed"; area.style.opacity = "0";
+    document.body.appendChild(area); area.select();
+    var ok = false; try { ok = document.execCommand("copy"); } catch (e) {}
+    document.body.removeChild(area); done(ok);
   }
+
   function renderUpload(up) {
     currentUpload = up || null;
     var box = $("uploadBox");
-    if (!up || (!up.phase && !up.done)) { box.style.display = "none"; updateFileButtons(); return; }
+    if (!up || (!up.phase && !up.done)) { box.style.display = "none"; return; }
     box.style.display = "block";
     var pct = (up.percent == null) ? 0 : Math.max(0, Math.min(100, up.percent));
     $("uploadBar").style.width = (up.done && up.ok !== false ? 100 : pct) + "%";
     $("uploadBar").style.background = up.phase === "error" ? "var(--danger)" : "";
     $("uploadPct").textContent = Math.round(up.done && up.ok !== false ? 100 : pct) + "%";
     var labels = {
-      lock: "Reservando espaço na nuvem",
-      upload: "Enviando G-code",
-      claim: "Registrando na nuvem",
-      unlock: "Finalizando envio",
-      start: "Iniciando impressão",
-      done: "Envio concluído",
-      error: "Falha no envio"
+      lock: "Reservando espaço na nuvem", upload: "Enviando G-code", claim: "Registrando na nuvem",
+      unlock: "Finalizando envio", start: "Iniciando impressão", done: "Envio concluído", error: "Falha no envio"
     };
-    var text = labels[up.phase] || "Processando";
-    if (up.name) text += ": " + up.name;
-    $("uploadPhase").textContent = text;
-    updateFileButtons();
+    $("uploadPhase").textContent = (labels[up.phase] || "Processando") + (up.name ? (": " + up.name) : "");
   }
-  function showConfirm(item) {
-    var d = lastStatus || {};
-    if (!item || !d.login) return;
-    pending = item;
-    var name = (d.printer && d.printer.name) || "a impressora selecionada";
-    $("confirmText").textContent = "Enviar '" + item.name + "' e iniciar a impressão na " + name + " agora?";
-    $("confirmBox").style.display = "block";
-    updateFileButtons();
-  }
-  function hideConfirm() { pending = null; $("confirmBox").style.display = "none"; }
+
   function renderPrinters(d) {
-    var box = $("picker");
-    box.style.display = "block";
-    var list = $("pickerList");
-    list.innerHTML = "";
+    var box = $("picker"); box.style.display = "block";
+    var list = $("pickerList"); list.innerHTML = "";
     if (d.error) { list.innerHTML = '<div class="muted">' + d.error.replace(/</g, "&lt;") + "</div>"; return; }
     var items = d.items;
     if (typeof items === "string") { try { items = JSON.parse(items); } catch (e) { items = []; } }
@@ -6234,112 +6582,72 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
     items.forEach(function (p) {
       var row = document.createElement("button");
-      row.type = "button";
-      row.className = "printer-choice";
-      row.setAttribute("aria-label", "Selecionar " + (p.name || "impressora"));
+      row.type = "button"; row.className = "printer-choice";
       var badge = p.online ? '<span class="badge ok">Online</span>' : '<span class="badge off">Offline</span>';
       row.innerHTML = '<span><b>' + (p.name || "Impressora").replace(/</g, "&lt;") + '</b> <span class="muted">' + (p.model || "") + "</span></span>" + badge;
-      row.onclick = function () {
-        list.innerHTML = '<div class="muted">Selecionando...</div>';
-        B.postMessage({ type: "pick_printer", id: p.id });
-      };
+      row.onclick = function () { list.innerHTML = '<div class="muted">Selecionando...</div>'; B.postMessage({ type: "pick_printer", id: p.id }); };
       list.appendChild(row);
     });
   }
-  function camSetBadge(text, cls) {
-    var badge = $("camBadge");
-    badge.textContent = text;
-    badge.className = "badge " + (cls || "off");
-  }
+
+  /* ---- Camera WebRTC (KVS + Agora) ---- */
+  function camSetBadge(text, cls) { var b = $("camBadge"); b.textContent = text; b.className = "badge " + (cls || "off"); }
   function camSetPlaceholder(msg) {
-    var ph = $("camPlaceholder");
-    if (!ph) return;
-    var span = ph.querySelector("span");
-    if (span) span.textContent = msg;
-    else ph.textContent = msg;
+    var ph = $("camPlaceholder"); if (!ph) return;
+    var span = ph.querySelector("span"); if (span) span.textContent = msg; else ph.textContent = msg;
   }
   function camCleanup() {
     if (camTimer) { clearTimeout(camTimer); camTimer = null; }
-    var pc = camPC; camPC = null;
-    if (pc) { try { pc.close(); } catch (e) {} }
-    var ws = camWS; camWS = null;
-    if (ws) { try { ws.close(); } catch (e) {} }
+    var pc = camPC; camPC = null; if (pc) { try { pc.close(); } catch (e) {} }
+    var ws = camWS; camWS = null; if (ws) { try { ws.close(); } catch (e) {} }
     var ag = camAG; camAG = null;
-    if (ag) {
-      if (ag.ping) { clearInterval(ag.ping); ag.ping = null; }
-      if (ag.ws) { try { ag.ws.close(); } catch (e) {} }
-    }
+    if (ag) { if (ag.ping) { clearInterval(ag.ping); ag.ping = null; } if (ag.ws) { try { ag.ws.close(); } catch (e) {} } }
     camPendingCandidates = [];
     var video = $("camVideo");
     try { video.pause(); } catch (e) {}
     try { video.srcObject = null; } catch (e) {}
   }
   function camIdle(text) {
-    camState = "idle";
-    camSetBadge("Desligada", "off");
+    camState = "idle"; camSetBadge("Desligada", "off");
     camSetPlaceholder(text || "Câmera desligada. Clique em Iniciar para abrir o vídeo ao vivo.");
-    $("camPlaceholder").style.display = "flex";
-    $("camStats").textContent = "";
-    updateCameraControls();
+    $("camPlaceholder").style.display = "flex"; $("camStats").textContent = ""; updateCameraControls();
   }
   function camFail(message) {
-    var wasError = camState === "error";
-    camCleanup();
-    camState = "error";
-    camSetBadge("Erro", "err");
-    camSetPlaceholder("Câmera indisponível.");
+    var wasError = camState === "error"; camCleanup(); camState = "error";
+    camSetBadge("Erro", "err"); camSetPlaceholder("Câmera indisponível.");
     $("camPlaceholder").style.display = "flex";
     $("camError").textContent = message || "Não foi possível abrir o vídeo.";
-    $("camError").style.display = "block";
-    updateCameraControls();
+    $("camError").style.display = "block"; updateCameraControls();
     if (!wasError) B.postMessage({ type: "webcam_failed" });
   }
   function camStart() {
     if (camState === "starting" || camState === "connecting") return;
-    camCleanup();
-    camState = "starting";
-    camSetBadge("Abrindo...", "warn");
+    camCleanup(); camState = "starting"; camSetBadge("Abrindo...", "warn");
     camSetPlaceholder("Abrindo câmera da impressora...");
-    $("camPlaceholder").style.display = "flex";
-    $("camError").style.display = "none";
-    $("camStats").textContent = "";
-    updateCameraControls();
-    B.postMessage({ type: "webcam_start" });
+    $("camPlaceholder").style.display = "flex"; $("camError").style.display = "none"; $("camStats").textContent = "";
+    updateCameraControls(); B.postMessage({ type: "webcam_start" });
   }
   function camStop(silent) {
-    var wasActive = camState !== "idle";
-    camCleanup();
+    var wasActive = camState !== "idle"; camCleanup();
     camIdle("Câmera desligada. Clique em Iniciar para abrir o vídeo ao vivo.");
     $("camError").style.display = "none";
     if (!silent && wasActive) B.postMessage({ type: "webcam_stop" });
   }
   function camSendIce(candidate) {
     if (!camWS || camWS.readyState !== 1) return;
-    try {
-      camWS.send(JSON.stringify({ action: "ICE_CANDIDATE", messagePayload: btoa(JSON.stringify(candidate)) }));
-    } catch (e) {}
+    try { camWS.send(JSON.stringify({ action: "ICE_CANDIDATE", messagePayload: btoa(JSON.stringify(candidate)) })); } catch (e) {}
   }
   async function camConnect(cfg) {
-    camCleanup();
-    camState = "connecting";
-    camSetBadge("Conectando...", "warn");
-    camSetPlaceholder("Conectando à câmera...");
-    $("camPlaceholder").style.display = "flex";
-    $("camError").style.display = "none";
-    $("camStats").textContent = "";
-    updateCameraControls();
-
+    camCleanup(); camState = "connecting"; camSetBadge("Conectando...", "warn");
+    camSetPlaceholder("Conectando à câmera..."); $("camPlaceholder").style.display = "flex";
+    $("camError").style.display = "none"; $("camStats").textContent = ""; updateCameraControls();
     var pc = new RTCPeerConnection({ iceServers: (cfg && cfg.ice_servers) || [], bundlePolicy: "max-bundle" });
-    camPC = pc;
-    var video = $("camVideo");
+    camPC = pc; var video = $("camVideo");
     video.onloadeddata = function () {
       if (camPC !== pc) return;
       if (camTimer) { clearTimeout(camTimer); camTimer = null; }
-      camState = "live";
-      camSetBadge("Ao vivo", "ok");
-      $("camPlaceholder").style.display = "none";
-      $("camStats").textContent = video.videoWidth + "×" + video.videoHeight;
-      updateCameraControls();
+      camState = "live"; camSetBadge("Ao vivo", "ok"); $("camPlaceholder").style.display = "none";
+      $("camStats").textContent = video.videoWidth + "×" + video.videoHeight; updateCameraControls();
       B.postMessage({ type: "webcam_viewing" });
     };
     pc.ontrack = function (ev) {
@@ -6347,100 +6655,64 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       var stream = (ev.streams && ev.streams.length) ? ev.streams[0] : null;
       if (!stream) { try { stream = new MediaStream([ev.track]); } catch (e) {} }
       if (!stream) return;
-      video.srcObject = stream;
-      var playing = video.play();
-      if (playing && playing.catch) playing.catch(function () {});
+      video.srcObject = stream; var p = video.play(); if (p && p.catch) p.catch(function () {});
     };
-    pc.onconnectionstatechange = function () {
-      if (camPC !== pc) return;
-      if (pc.connectionState === "failed") camFail("A conexão da câmera caiu. Clique em Reconectar.");
-    };
+    pc.onconnectionstatechange = function () { if (camPC === pc && pc.connectionState === "failed") camFail("Conexão perdida. Clique em Reconectar."); };
     try {
       var caps = RTCRtpReceiver.getCapabilities("video");
       var h264 = ((caps && caps.codecs) || []).filter(function (c) { return (c.mimeType || "").toLowerCase() === "video/h264"; });
-      var transceiver = pc.addTransceiver("video", { direction: "recvonly" });
-      if (h264.length && transceiver.setCodecPreferences) transceiver.setCodecPreferences(h264);
+      var tr = pc.addTransceiver("video", { direction: "recvonly" });
+      if (h264.length && tr.setCodecPreferences) tr.setCodecPreferences(h264);
     } catch (e) { try { pc.addTransceiver("video", { direction: "recvonly" }); } catch (e2) {} }
-
-    var ws = new WebSocket(cfg.wss_url);
-    camWS = ws;
-    var offerSent = false;
+    var ws = new WebSocket(cfg.wss_url); camWS = ws; var offerSent = false;
     ws.onmessage = async function (ev) {
       if (camWS !== ws) return;
       var msg; try { msg = JSON.parse(ev.data); } catch (e) { return; }
       var kind = msg.messageType || msg.action;
       if (kind === "SDP_ANSWER") {
-        try {
-          var body = JSON.parse(atob(msg.messagePayload));
-          await pc.setRemoteDescription({ type: body.type || "answer", sdp: body.sdp });
-        } catch (e) { camFail("Erro na resposta de vídeo: " + e.message); }
+        try { var b = JSON.parse(atob(msg.messagePayload)); await pc.setRemoteDescription({ type: b.type || "answer", sdp: b.sdp }); }
+        catch (e) { camFail("Erro vídeo: " + e.message); }
       } else if (kind === "ICE_CANDIDATE") {
-        try {
-          var candidate = JSON.parse(atob(msg.messagePayload));
-          if (candidate && candidate.candidate) await pc.addIceCandidate(candidate);
-        } catch (e) {}
+        try { var c = JSON.parse(atob(msg.messagePayload)); if (c && c.candidate) await pc.addIceCandidate(c); } catch (e) {}
       }
     };
-    ws.onclose = function () { if (camWS === ws && camState === "connecting") camFail("Sinalização encerrada. Clique em Reconectar."); };
-    ws.onerror = function () { if (camWS === ws && camState === "connecting") camFail("Falha na sinalização de vídeo."); };
+    ws.onclose = function () { if (camWS === ws && camState === "connecting") camFail("Sinalização encerrada."); };
+    ws.onerror = function () { if (camWS === ws && camState === "connecting") camFail("Falha de sinalização."); };
     try {
       await new Promise(function (resolve, reject) {
-        var timer = setTimeout(function () { reject(new Error("tempo limite")); }, 12000);
-        ws.onopen = function () { clearTimeout(timer); resolve(); };
+        var t = setTimeout(function () { reject(new Error("tempo limite")); }, 12000);
+        ws.onopen = function () { clearTimeout(t); resolve(); };
       });
-    } catch (e) { camFail("Erro ao conectar câmera: " + e.message); return; }
+    } catch (e) { camFail("Erro sinalização: " + e.message); return; }
     if (camWS !== ws) return;
-
-    pc.onicecandidate = function (ev) {
-      if (!ev.candidate) return;
-      var c = ev.candidate.toJSON();
-      if (offerSent) camSendIce(c); else camPendingCandidates.push(c);
-    };
+    pc.onicecandidate = function (ev) { if (!ev.candidate) return; var c = ev.candidate.toJSON(); if (offerSent) camSendIce(c); else camPendingCandidates.push(c); };
     var offer;
-    try { offer = await pc.createOffer(); await pc.setLocalDescription(offer); }
-    catch (e) { camFail("Erro na oferta de vídeo: " + e.message); return; }
+    try { offer = await pc.createOffer(); await pc.setLocalDescription(offer); } catch (e) { camFail("Erro oferta: " + e.message); return; }
     await new Promise(function (resolve) {
       if (pc.iceGatheringState === "complete") return resolve();
-      var done = false;
-      function finish() { if (!done) { done = true; resolve(); } }
-      pc.onicegatheringstatechange = function () { if (pc.iceGatheringState === "complete") finish(); };
-      setTimeout(finish, 8000);
+      var done = false; function fin() { if (!done) { done = true; resolve(); } }
+      pc.onicegatheringstatechange = function () { if (pc.iceGatheringState === "complete") fin(); };
+      setTimeout(fin, 8000);
     });
     if (camPC !== pc) return;
     try {
       offerSent = true;
-      ws.send(JSON.stringify({
-        action: "SDP_OFFER",
-        messagePayload: btoa(unescape(encodeURIComponent(JSON.stringify({ type: "offer", sdp: pc.localDescription.sdp }))))
-      }));
-    } catch (e) { camFail("Erro ao enviar oferta: " + e.message); return; }
-    camPendingCandidates.forEach(camSendIce);
-    camPendingCandidates = [];
-    camTimer = setTimeout(function () {
-      if (camPC === pc && camState !== "live") camFail("Sem vídeo. Verifique se a câmera não está aberta no celular.");
-    }, (cfg && cfg.first_frame_timeout) || 20000);
+      ws.send(JSON.stringify({ action: "SDP_OFFER", messagePayload: btoa(unescape(encodeURIComponent(JSON.stringify({ type: "offer", sdp: pc.localDescription.sdp })))) }));
+    } catch (e) { camFail("Erro oferta: " + e.message); return; }
+    camPendingCandidates.forEach(camSendIce); camPendingCandidates = [];
+    camTimer = setTimeout(function () { if (camPC === pc && camState !== "live") camFail("Sem vídeo. Verifique se a câmera não está aberta no celular."); }, (cfg && cfg.first_frame_timeout) || 20000);
   }
   async function camConnectAgora(cfg) {
-    camCleanup();
-    camState = "connecting";
-    camSetBadge("Conectando...", "warn");
-    camSetPlaceholder("Entrando no canal Agora da impressora...");
-    $("camPlaceholder").style.display = "flex";
-    $("camError").style.display = "none";
-    $("camStats").textContent = "";
-    updateCameraControls();
-
+    camCleanup(); camState = "connecting"; camSetBadge("Conectando...", "warn");
+    camSetPlaceholder("Entrando no canal Agora..."); $("camPlaceholder").style.display = "flex";
+    $("camError").style.display = "none"; $("camStats").textContent = ""; updateCameraControls();
     var pc = new RTCPeerConnection({ iceServers: [], bundlePolicy: "max-bundle" });
-    camPC = pc;
-    var video = $("camVideo");
+    camPC = pc; var video = $("camVideo");
     video.onloadeddata = function () {
       if (camPC !== pc) return;
       if (camTimer) { clearTimeout(camTimer); camTimer = null; }
-      camState = "live";
-      camSetBadge("Ao vivo", "ok");
-      $("camPlaceholder").style.display = "none";
-      $("camStats").textContent = video.videoWidth + "×" + video.videoHeight;
-      updateCameraControls();
+      camState = "live"; camSetBadge("Ao vivo", "ok"); $("camPlaceholder").style.display = "none";
+      $("camStats").textContent = video.videoWidth + "×" + video.videoHeight; updateCameraControls();
       B.postMessage({ type: "webcam_viewing" });
     };
     pc.ontrack = function (ev) {
@@ -6448,73 +6720,48 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       var stream = (ev.streams && ev.streams.length) ? ev.streams[0] : null;
       if (!stream) { try { stream = new MediaStream([ev.track]); } catch (e) {} }
       if (!stream) return;
-      video.srcObject = stream;
-      var playing = video.play();
-      if (playing && playing.catch) playing.catch(function () {});
+      video.srcObject = stream; var p = video.play(); if (p && p.catch) p.catch(function () {});
     };
-    pc.onconnectionstatechange = function () {
-      if (camPC !== pc) return;
-      if (pc.connectionState === "failed") camFail("A conexão da câmera caiu. Clique em Reconectar.");
-    };
+    pc.onconnectionstatechange = function () { if (camPC === pc && pc.connectionState === "failed") camFail("Conexão perdida. Clique em Reconectar."); };
     try {
       var caps = RTCRtpReceiver.getCapabilities("video");
-      var h264 = ((caps && caps.codecs) || []).filter(function (c) {
-        var m = (c.mimeType || "").toLowerCase();
-        return m === "video/h264" || m === "video/rtx";
-      });
-      var transceiver = pc.addTransceiver("video", { direction: "recvonly" });
-      if (h264.length && transceiver.setCodecPreferences) transceiver.setCodecPreferences(h264);
+      var h264 = ((caps && caps.codecs) || []).filter(function (c) { var m = (c.mimeType || "").toLowerCase(); return m === "video/h264" || m === "video/rtx"; });
+      var tr = pc.addTransceiver("video", { direction: "recvonly" });
+      if (h264.length && tr.setCodecPreferences) tr.setCodecPreferences(h264);
     } catch (e) { try { pc.addTransceiver("video", { direction: "recvonly" }); } catch (e2) {} }
-
     var offer;
-    try { offer = await pc.createOffer(); await pc.setLocalDescription(offer); }
-    catch (e) { camFail("Erro ao criar oferta: " + e.message); return; }
+    try { offer = await pc.createOffer(); await pc.setLocalDescription(offer); } catch (e) { camFail("Erro oferta: " + e.message); return; }
     await new Promise(function (resolve) {
       if (pc.iceGatheringState === "complete") return resolve();
-      var done = false;
-      function finish() { if (!done) { done = true; resolve(); } }
-      pc.onicegatheringstatechange = function () { if (pc.iceGatheringState === "complete") finish(); };
-      setTimeout(finish, 8000);
+      var done = false; function fin() { if (!done) { done = true; resolve(); } }
+      pc.onicegatheringstatechange = function () { if (pc.iceGatheringState === "complete") fin(); };
+      setTimeout(fin, 8000);
     });
     if (camPC !== pc) return;
     B.postMessage({ type: "webcam_agora_offer", sdp: pc.localDescription.sdp });
-    camTimer = setTimeout(function () {
-      if (camPC === pc && camState !== "live") camFail("Sem vídeo da câmera Agora. Verifique se ela não está aberta no celular.");
-    }, (cfg && cfg.first_frame_timeout) || 45000);
+    camTimer = setTimeout(function () { if (camPC === pc && camState !== "live") camFail("Sem vídeo Agora. Feche a câmera no app do celular e tente novamente."); }, (cfg && cfg.first_frame_timeout) || 45000);
   }
   function camAgoraJoin(d) {
     if (!camPC) return;
-    if (camAG) {
-      var old = camAG; camAG = null;
-      if (old.ping) { clearInterval(old.ping); old.ping = null; }
-      if (old.ws) { try { old.ws.close(); } catch (e) {} }
-    }
-    var ws;
-    try { ws = new WebSocket(d.ws_url); } catch (e) { camFail("Erro Agora: " + e.message); return; }
-    var ag = { ws: ws, ping: null, session: d.session };
-    camAG = ag;
+    if (camAG) { var old = camAG; camAG = null; if (old.ping) clearInterval(old.ping); if (old.ws) { try { old.ws.close(); } catch (e) {} } }
+    var ws; try { ws = new WebSocket(d.ws_url); } catch (e) { camFail("Erro Agora: " + e.message); return; }
+    var ag = { ws: ws, ping: null, session: d.session }; camAG = ag;
     ws.onopen = function () {
       if (camAG !== ag) return;
-      try { ws.send(d.join); } catch (e) { camFail("Erro ao entrar no canal Agora: " + e.message); return; }
+      try { ws.send(d.join); } catch (e) { camFail("Erro Agora: " + e.message); return; }
       ag.ping = setInterval(function () {
         if (camAG !== ag || ws.readyState !== 1) return;
         try { ws.send(JSON.stringify({ _id: Math.random().toString(16).slice(2, 8), _type: "ping" })); } catch (e) {}
       }, 3000);
     };
     ws.onmessage = function (ev) { if (camAG === ag) B.postMessage({ type: "webcam_agora_frame", data: ev.data }); };
-    ws.onclose = function () { if (camAG === ag) camFail("Conexão Agora encerrada. Clique em Reconectar."); };
+    ws.onclose = function () { if (camAG === ag) camFail("Conexão Agora encerrada."); };
   }
-  function camAgoraSend(d) {
-    if (!camAG || camAG.ws.readyState !== 1) return;
-    try { camAG.ws.send(d.message); } catch (e) {}
-  }
+  function camAgoraSend(d) { if (camAG && camAG.ws.readyState === 1) { try { camAG.ws.send(d.message); } catch (e) {} } }
   function camAgoraAnswer(d) {
-    if (!camPC) return;
-    if (camAG && d.session !== undefined && camAG.session !== d.session) return;
+    if (!camPC || (camAG && d.session !== undefined && camAG.session !== d.session)) return;
     var pc = camPC;
-    pc.setRemoteDescription({ type: "answer", sdp: d.sdp }).catch(function (e) {
-      if (camPC === pc) camFail("Erro na resposta Agora: " + (e && e.message ? e.message : e));
-    });
+    pc.setRemoteDescription({ type: "answer", sdp: d.sdp }).catch(function (e) { if (camPC === pc) camFail("Erro Agora: " + (e && e.message ? e.message : e)); });
   }
   function renderWebcam(d) {
     if (!d) return;
@@ -6526,51 +6773,30 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     if (d.state === "error") { camFail(d.error || "Não foi possível iniciar a câmera."); return; }
     if (d.state === "idle") { if (camState !== "idle") camIdle(); return; }
     if (d.state === "starting" && camState === "idle") {
-      camState = "starting";
-      camSetBadge("Abrindo...", "warn");
-      camSetPlaceholder("Abrindo câmera da impressora...");
-      $("camPlaceholder").style.display = "flex";
-      updateCameraControls();
+      camState = "starting"; camSetBadge("Abrindo...", "warn"); camSetPlaceholder("Abrindo câmera...");
+      $("camPlaceholder").style.display = "flex"; updateCameraControls();
     }
   }
   function updateCameraControls() {
     var d = lastStatus || {};
-    var hasPrinter = !!(d.printer && d.printer.name);
-    var online = !!(d.printer && d.printer.online);
-    var monitoring = !!d.monitoring;
+    var online = !!(d.login && d.printer && d.printer.name && d.printer.online && d.monitoring);
     var active = camState === "starting" || camState === "connecting" || camState === "live";
-    $("btnCamStart").disabled = !(d.login && hasPrinter && online && monitoring) || active;
+    $("btnCamStart").disabled = !online || active;
     $("btnCamReconnect").disabled = !active && camState !== "error";
     $("btnCamStop").disabled = !active && camState !== "error";
-    var hint;
-    if (!d.login) hint = "Faça login para usar a câmera.";
-    else if (!hasPrinter) hint = "Selecione uma impressora.";
-    else if (!online) hint = "Impressora offline na Anycubic Cloud.";
-    else if (!monitoring) hint = "Conectando à sessão em nuvem...";
-    else if (camState === "live") hint = "Transmissão ao vivo ativa. Não interfere na impressão.";
-    else if (camState === "starting" || camState === "connecting") hint = "Estabelecendo transmissão...";
-    else if (camState === "error") hint = "Câmera indisponível. Feche a câmera no app do celular e tente novamente.";
-    else hint = "Visualização via nuvem sem interferir na impressão ativa.";
+    var hint = !d.login ? "Faça login para usar a câmera."
+      : !(d.printer && d.printer.online) ? "Impressora offline na Anycubic Cloud."
+      : camState === "live" ? "Transmissão ao vivo ativa."
+      : (camState === "starting" || camState === "connecting") ? "Estabelecendo transmissão..."
+      : camState === "error" ? "Feche a câmera no app do celular e tente novamente."
+      : "Visualização via nuvem sem interferir na impressão ativa.";
     $("camHint").textContent = hint;
   }
+
   function render(d) {
     if (typeof d === "string") { try { d = JSON.parse(d); } catch (e) { return; } }
     if (d && d.type === "printers") { if (d.closed) { $("picker").style.display = "none"; return; } renderPrinters(d); return; }
-    if (d && d.type === "files") {
-      renderFiles({ dir: d.dir, files: d.items, error: d.error, allowed: d.allowed, scanning: d.scanning, stalled: d.stalled, scan_age: d.scan_age });
-      return;
-    }
-    if (d && d.type === "watch_config") {
-      $("watchSave").disabled = false;
-      if (d.ok) hideWatchEditor();
-      else { $("watchEditError").textContent = d.message || "Não foi possível alterar a pasta."; $("watchEditError").style.display = "block"; }
-      return;
-    }
-    if (d && d.type === "upload") {
-      renderUpload(d);
-      if (d.done) { if (d.ok !== false) hideConfirm(); if (d.message) showNotice(d.message, d.ok === false); }
-      return;
-    }
+    if (d && d.type === "upload") { renderUpload(d); if (d.done && d.message) showNotice(d.message, d.ok === false); return; }
     if (d && d.type === "webcam") { renderWebcam(d); return; }
     if (d && d.type === "webcam_agora_join") { camAgoraJoin(d); return; }
     if (d && d.type === "webcam_agora_answer") { camAgoraAnswer(d); return; }
@@ -6578,17 +6804,43 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     if (!d || d.type !== "status") { if (d && d.type === "notice") showNotice(d.text, !!d.error); return; }
 
     lastStatus = d;
-    renderFiles(d.watch || {});
     renderBridge(d.bridge || {});
     renderUpload(d.upload || null);
-    updateJobControls();
+    renderFilaments(d.filaments || {});
+    updateControlsState();
     updateCameraControls();
 
     var printer = d.printer || {};
     $("printerName").textContent = printer.name || "Sem impressora";
-    var modelText = printer.model || "Anycubic Kobra X";
-    if (printer.name && !printer.online) modelText += " (Offline)";
-    set("printerModel", modelText);
+    set("printerModel", printer.model || "Anycubic Kobra X");
+
+    var dev = d.device_info || {};
+    set("devFirmware", dev.firmware ? ("V " + dev.firmware) : "-");
+    set("devCn", dev.cn || "-");
+    $("devCn").title = dev.cn || "";
+    var usageParts = [];
+    if (dev.total_time) usageParts.push(dev.total_time);
+    if (dev.material_used) usageParts.push(dev.material_used);
+    set("devUsage", usageParts.length ? usageParts.join(" · ") : "-");
+
+    var prev = d.job_preview || {};
+    if (prev.bed_type) set("devBedType", prev.bed_type);
+    if (prev.nozzle_label) set("devNozzle", prev.nozzle_label);
+
+    // 3D Model Thumbnail
+    var imgUrl = prev.img || "";
+    var thumbEl = $("jobThumb");
+    var emptyEl = $("jobThumbEmpty");
+    if (imgUrl && imgUrl !== lastThumbUrl) {
+      lastThumbUrl = imgUrl;
+      thumbEl.onload = function () { thumbEl.style.display = "block"; emptyEl.style.display = "none"; };
+      thumbEl.onerror = function () { thumbEl.style.display = "none"; emptyEl.style.display = "flex"; };
+      thumbEl.src = imgUrl;
+    } else if (!imgUrl) {
+      lastThumbUrl = "";
+      thumbEl.style.display = "none";
+      emptyEl.style.display = "flex";
+    }
 
     var badge = $("conn");
     var dot = $("liveDot");
@@ -6605,37 +6857,51 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     $("signinBlock").style.display = d.login ? "none" : "block";
 
     var temps = d.temps || {};
+    var nt = temps.nozzle_target != null ? temps.nozzle_target : prev.slice_nozzle_temp;
+    var bt = temps.bed_target != null ? temps.bed_target : prev.slice_bed_temp;
     set("nozzle", temps.nozzle);
-    set("nozzleTarget", temps.nozzle_target);
+    set("nozzleTarget", nt);
     set("bed", temps.bed);
-    set("bedTarget", temps.bed_target);
-    var nVal = Number(temps.nozzle) || 0;
-    var bVal = Number(temps.bed) || 0;
-    if ($("nozzleGauge")) $("nozzleGauge").style.width = Math.max(0, Math.min(100, (nVal / 260) * 100)) + "%";
-    if ($("bedGauge")) $("bedGauge").style.width = Math.max(0, Math.min(100, (bVal / 100) * 100)) + "%";
+    set("bedTarget", bt);
+    if ($("nozzleGauge")) $("nozzleGauge").style.width = Math.max(0, Math.min(100, ((Number(temps.nozzle) || 0) / 260) * 100)) + "%";
+    if ($("bedGauge")) $("bedGauge").style.width = Math.max(0, Math.min(100, ((Number(temps.bed) || 0) / 100) * 100)) + "%";
+
+    var ctrl = d.controls || {};
+    lightOn = !!ctrl.light_on;
+    $("lightLabel").textContent = lightOn ? "Luz ON" : "Luz";
+    $("btnLight").className = lightOn ? "btn-sm primary" : "btn-sm ghost";
+    var fanVal = ctrl.fan_pct != null ? ctrl.fan_pct : prev.slice_fan_min;
+    $("fanDisplay").textContent = (fanVal != null) ? ("(" + fanVal + "%)") : "";
+    if (ctrl.speed_mode) {
+      document.querySelectorAll("#speedGroup button").forEach(function (b) {
+        b.classList.toggle("active", Number(b.getAttribute("data-speed")) === Number(ctrl.speed_mode));
+      });
+    }
 
     var p = d.print || {};
     var st = translateState(p.state);
     set("printState", st.text);
-    if ($("printStateBadge")) $("printStateBadge").className = "badge " + st.cls;
+    $("printStateBadge").className = "badge " + st.cls;
 
     var layerText = p.layer;
     if (p.layer != null && p.total_layers) layerText = (p.layer_estimated ? "~" : "") + p.layer + " / " + p.total_layers;
     else if (p.layer === 0 && p.progress > 0) layerText = null;
     set("layer", layerText);
-    $("layer").title = p.layer_estimated ? "Estimado pelo progresso e total de camadas." : "";
 
-    var pctVal = (p.progress == null) ? 0 : p.progress;
-    set("progress", pctVal);
+    set("progress", p.progress == null ? 0 : p.progress);
     var fileEl = $("file");
     fileEl.textContent = p.file || "Nenhuma impressão ativa";
     fileEl.title = p.file || "";
 
-    set("remaining", duration(p.remaining));
-    $("remaining").title = p.remaining_estimated ? "Estimado pelo tempo decorrido." : "";
-    set("eta", formatEta(p.remaining));
-    $("bar").style.width = (p.progress == null) ? "0%" : Math.max(0, Math.min(100, p.progress)) + "%";
+    var subParts = [];
+    if (prev.total_time) subParts.push("Total: " + prev.total_time);
+    if (prev.model_size) subParts.push(prev.model_size.replace(/,/g, " × ") + " mm");
+    $("jobSubMeta").textContent = subParts.length ? subParts.join(" · ") : (d.printing ? "Em andamento" : "Pronta para imprimir");
 
+    set("remaining", duration(p.remaining));
+    set("eta", formatEta(p.remaining));
+    set("jobWeight", prev.used_g ? (prev.used_g + " g") : "-");
+    $("bar").style.width = (p.progress == null) ? "0%" : Math.max(0, Math.min(100, p.progress)) + "%";
     set("lastMsg", hasData ? (age(mqtt.last_message) + (mqtt.stale ? " (antigo)" : "")) : "-");
 
     if (d.mqtt && d.mqtt.error) showNotice(d.mqtt.error, true);
@@ -6658,45 +6924,69 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   };
   $("pickerClose").onclick = function () { $("picker").style.display = "none"; };
   $("btnBridgeCopy").onclick = copyBridgeKey;
-  $("bridgeKey").onclick = function () {
-    var range = document.createRange();
-    range.selectNodeContents(this);
-    var sel = window.getSelection();
-    sel.removeAllRanges();
-    sel.addRange(range);
-  };
-  $("btnRefreshFiles").onclick = function () {
-    $("watchHint").textContent = "Lendo pasta...";
-    $("watchHint").style.color = "";
-    $("btnRefreshFiles").disabled = true;
-    B.postMessage({ type: "refresh_files" });
-  };
-  $("btnWatchEdit").onclick = showWatchEditor;
-  $("watchCancel").onclick = hideWatchEditor;
-  $("watchSave").onclick = saveWatchDir;
-  $("watchPath").onkeydown = function (ev) {
-    if (ev.key === "Enter") saveWatchDir();
-    else if (ev.key === "Escape") hideWatchEditor();
-  };
-  $("confirmCancel").onclick = hideConfirm;
-  $("confirmGo").onclick = function () {
-    if (!pending) return;
-    var path = pending.path, name = pending.name;
-    hideConfirm();
-    showNotice("Enviando " + name + " e iniciando impressão...", false);
-    B.postMessage({ type: "upload", path: path, start: true });
-  };
+
   $("btnPause").onclick = function () { showControlConfirm("pause"); };
   $("btnResume").onclick = function () { showControlConfirm("resume"); };
   $("btnStopPrint").onclick = function () { showControlConfirm("stop"); };
   $("controlConfirmCancel").onclick = hideControlConfirm;
   $("controlConfirmGo").onclick = function () {
     if (!pendingControl) return;
-    var action = pendingControl;
-    hideControlConfirm();
+    var action = pendingControl; hideControlConfirm();
     showNotice((action === "stop" ? "Parando" : action === "pause" ? "Pausando" : "Retomando") + " impressão...", false);
     B.postMessage({ type: action + "_print", confirm: true });
   };
+
+  /* ---- Live Controls Wire Events ---- */
+  $("btnSetNozzle").onclick = function () {
+    var v = parseInt($("inNozzle").value, 10);
+    if (isNaN(v)) return;
+    B.postMessage({ type: "wb_set_temp", nozzle: v });
+  };
+  $("btnSetBed").onclick = function () {
+    var v = parseInt($("inBed").value, 10);
+    if (isNaN(v)) return;
+    B.postMessage({ type: "wb_set_temp", bed: v });
+  };
+  $("inNozzle").onkeydown = function (e) { if (e.key === "Enter") $("btnSetNozzle").click(); };
+  $("inBed").onkeydown = function (e) { if (e.key === "Enter") $("btnSetBed").click(); };
+
+  document.querySelectorAll("#speedGroup button").forEach(function (btn) {
+    btn.onclick = function () {
+      var m = Number(btn.getAttribute("data-speed"));
+      B.postMessage({ type: "wb_set_speed", mode: m });
+    };
+  });
+
+  document.querySelectorAll("#fanGroup button").forEach(function (btn) {
+    btn.onclick = function () {
+      var pct = Number(btn.getAttribute("data-fan"));
+      B.postMessage({ type: "wb_set_fan", pct: pct });
+    };
+  });
+
+  $("btnLight").onclick = function () {
+    B.postMessage({ type: "wb_set_light", on: !lightOn });
+  };
+
+  document.querySelectorAll("#stepGroup button").forEach(function (btn) {
+    btn.onclick = function () {
+      moveStep = Number(btn.getAttribute("data-step")) || 15;
+      document.querySelectorAll("#stepGroup button").forEach(function (b) { b.classList.remove("active"); });
+      btn.classList.add("active");
+    };
+  });
+
+  document.querySelectorAll("[data-axis]").forEach(function (btn) {
+    btn.onclick = function () {
+      var axis = Number(btn.getAttribute("data-axis"));
+      var dir = Number(btn.getAttribute("data-dir"));
+      B.postMessage({ type: "wb_move_axis", axis: axis, move_type: dir, distance: dir === 2 ? 0 : moveStep });
+    };
+  });
+
+  $("btnFeed").onclick = function () { B.postMessage({ type: "wb_extruder", action: "feed", slot: selectedSlot }); };
+  $("btnRetract").onclick = function () { B.postMessage({ type: "wb_extruder", action: "retract", slot: selectedSlot }); };
+
   $("btnCamStart").onclick = camStart;
   $("btnCamReconnect").onclick = camStart;
   $("btnCamStop").onclick = function () { camStop(false); };
@@ -6704,6 +6994,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     if (camState !== "idle") { camCleanup(); B.postMessage({ type: "webcam_stop" }); }
   });
 
+  renderFilaments({});
   if (hasOrca) {
     function poll() { B.postMessage({ type: "poll" }); }
     poll();
@@ -7183,7 +7474,42 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
             self._post_status()
             return
 
+        if kind in ("wb_move_axis", "wb_set_temp", "wb_set_fan", "wb_set_speed", "wb_set_light", "wb_extruder"):
+            self._wb_command_async(kind, data)
+            return
+
     # ---- async work (on_message runs on the UI thread: never block it) ------
+
+    def _wb_command_async(self, kind, data):
+        page = self
+
+        def worker():
+            try:
+                if kind == "wb_move_axis":
+                    ok, msg = wb_move_axis(data.get("axis", 4), data.get("move_type", 2), data.get("distance", 0))
+                elif kind == "wb_set_temp":
+                    ok, msg = wb_set_temperature(data.get("nozzle"), data.get("bed"))
+                elif kind == "wb_set_fan":
+                    ok, msg = wb_set_fan(data.get("pct", 0))
+                elif kind == "wb_set_speed":
+                    ok, msg = wb_set_speed_mode(data.get("mode", 2))
+                elif kind == "wb_set_light":
+                    ok, msg = wb_set_light(bool(data.get("on")))
+                elif kind == "wb_extruder":
+                    ok, msg = wb_extruder(data.get("action"), data.get("slot", 0))
+                else:
+                    ok, msg = False, "Comando desconhecido."
+            except Exception as exc:
+                ok, msg = False, "Erro no comando: %s" % exc
+            STATE.set_notice(msg, error=not ok)
+            if ok and kind in ("wb_extruder", "wb_set_temp"):
+                refresh_printer(force=True)
+            try:
+                page._post_status()
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, name="anycubic-wb-cmd", daemon=True).start()
 
     def _webcam_async(self):
         """Open the camera on a worker thread, then hand the viewer config to the page."""

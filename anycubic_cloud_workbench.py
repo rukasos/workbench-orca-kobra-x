@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.1.1"
+# version = "1.1.2"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -190,7 +190,7 @@ WATCH_CACHE_SECONDS = 5.0
 # daemon watcher owns all filesystem access and publishes a cached snapshot;
 # build_status() only copies that snapshot. Set WATCH_BACKGROUND = False in
 # tests to use the old synchronous scanner.
-WATCH_BACKGROUND = True
+WATCH_BACKGROUND = False
 WATCH_SCAN_INTERVAL = 5.0
 WATCH_STALL_SECONDS = 20.0
 
@@ -4281,9 +4281,10 @@ def _send_wb_order(order_id, data=None, settings=None, use_project=False, str_or
         if proj_id is None:
             return False, "Nenhuma impressão ativa encontrada."
         body["project_id"] = int(proj_id)
-        body["data"] = data
-        body["ams_info"] = None
-        body["settings"] = settings
+        if settings is not None:
+            body["data"] = {"settings": settings}
+        else:
+            body["data"] = data if data is not None else {}
     else:
         body["data"] = data
 
@@ -4326,6 +4327,14 @@ def wb_set_temperature(nozzle_temp=None, bed_temp=None):
     if bed_temp is not None:
         bed_temp = max(0, min(110, int(bed_temp)))
 
+    if nozzle_temp is not None and bed_temp is not None:
+        htype = 2
+    elif nozzle_temp is not None:
+        htype = 0
+    else:
+        htype = 1
+
+    ok, msg = False, ""
     if printing:
         settings = {}
         if nozzle_temp is not None:
@@ -4333,13 +4342,9 @@ def wb_set_temperature(nozzle_temp=None, bed_temp=None):
         if bed_temp is not None:
             settings["target_hotbed_temp"] = bed_temp
         ok, msg = _send_wb_order(6, settings=settings, use_project=True, str_order_id=False)
-    else:
-        if nozzle_temp is not None and bed_temp is not None:
-            htype = 2
-        elif nozzle_temp is not None:
-            htype = 0
-        else:
-            htype = 1
+
+    if not ok:
+        # Order 1216 (SET_TEMPERATURE) works both idle and as fallback during print
         ok, msg = _send_wb_order(
             1216,
             data={
@@ -4363,9 +4368,10 @@ def wb_set_temperature(nozzle_temp=None, bed_temp=None):
 def wb_set_fan(pct):
     global _wb_fan_pct
     pct = max(0, min(100, int(pct)))
+    ok, msg = False, ""
     if _print_in_progress():
         ok, msg = _send_wb_order(6, settings={"fan_speed_pct": pct}, use_project=True, str_order_id=False)
-    else:
+    if not ok:
         ok, msg = _send_wb_order(1221, data={"fan_speed_pct": pct}, use_project=False, str_order_id=True)
     if not ok:
         return False, msg

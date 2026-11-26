@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.2.0"
+# version = "1.2.1"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -2273,7 +2273,7 @@ def select_printer(printer: dict):
 # and it is a snapshot: cached at login it would keep saying "offline" forever
 # after the printer comes back. Re-fetch it in the background, at most every
 # two minutes, so the dashboard and the MQTT badge agree.
-REFRESH_INTERVAL = 120.0
+REFRESH_INTERVAL = 15.0
 _refresh_lock = threading.Lock()
 _refresh_ts = 0.0
 _refresh_thread = None
@@ -2595,6 +2595,7 @@ class MqttService:
                     "ts": round(_now(), 1),
                 })
                 del STATE.recent_messages[:-10]
+                global _wb_mqtt_temp, _wb_mqtt_temp_ts, _wb_mqtt_fan, _wb_mqtt_light, _wb_mqtt_mcb, _wb_light_on, _wb_fan_pct
                 if "status/report" in topic:
                     STATE.status_payload = payload
                 elif "print/report" in topic:
@@ -2602,6 +2603,21 @@ class MqttService:
                 elif "video/report" in topic:
                     STATE.video_payload = payload
                     STATE.video_ts = _now()
+                elif "tempature/report" in topic or "temperature/report" in topic or "temp/report" in topic:
+                    _wb_mqtt_temp = payload
+                    _wb_mqtt_temp_ts = _now()
+                elif "fan/report" in topic:
+                    _wb_mqtt_fan = payload
+                    fv = _as_int(_find([payload], ["fan_speed_pct", "fan_speed"]))
+                    if fv is not None:
+                        _wb_fan_pct = fv
+                elif "light/report" in topic:
+                    _wb_mqtt_light = payload
+                    lv = _as_int(_find([payload], ["status"]))
+                    if lv is not None:
+                        _wb_light_on = bool(lv)
+                elif "multiColorBox/report" in topic:
+                    _wb_mqtt_mcb = payload
         except Exception:
             pass
 
@@ -4144,6 +4160,12 @@ _wb_cmd_lock = threading.Lock()
 _wb_light_on = False
 _wb_speed_mode = 2
 _wb_fan_pct = None
+_wb_mqtt_temp = None
+_wb_mqtt_temp_ts = 0.0
+_wb_mqtt_fan = None
+_wb_mqtt_light = None
+_wb_mqtt_mcb = None
+_wb_printer_refresh_ts = 0.0
 
 
 def _parse_json_str(raw):
@@ -4541,7 +4563,13 @@ def build_status():
     # Fall back to the temps the cloud recorded in the printer list, so the
     # dashboard is not empty before the first status/report arrives.
     parameter = printer.get("parameter")
-    temp_payloads = payloads + [parameter if isinstance(parameter, dict) else None]
+    param_dict = parameter if isinstance(parameter, dict) else None
+    temp_payloads = []
+    if _wb_mqtt_temp is not None:
+        temp_payloads.append(_wb_mqtt_temp)
+    if param_dict is not None:
+        temp_payloads.append(param_dict)
+    temp_payloads.extend(payloads)
     notice, notice_error, _ = STATE.take_notice()
     watch = watch_snapshot()
 
@@ -7723,6 +7751,7 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
                 ok, msg = False, "Erro no comando: %s" % exc
             STATE.set_notice(msg, error=not ok)
             if ok and kind in ("wb_extruder", "wb_set_temp", "wb_set_slot"):
+                time.sleep(1.5)
                 refresh_printer(force=True)
             try:
                 page._post_status()

@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.2.1"
+# version = "1.2.2"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -2596,10 +2596,20 @@ class MqttService:
                 })
                 del STATE.recent_messages[:-10]
                 global _wb_mqtt_temp, _wb_mqtt_temp_ts, _wb_mqtt_fan, _wb_mqtt_light, _wb_mqtt_mcb, _wb_light_on, _wb_fan_pct
+                _idle_words = {"free", "idle", "ready", "stop", "stopped", "cancel", "cancelled", "canceled", "complete", "completed", "done", "finish", "finished"}
                 if "status/report" in topic:
                     STATE.status_payload = payload
+                    st_val = _find([payload], ["state", "status", "print_status"])
+                    if st_val is not None and str(st_val).strip().lower() in _idle_words:
+                        STATE.print_payload = None
+                        STATE.project = None
                 elif "print/report" in topic:
-                    STATE.print_payload = payload
+                    act_val = _find([payload], ["action", "state", "print_status"])
+                    if act_val is not None and str(act_val).strip().lower() in _idle_words:
+                        STATE.print_payload = None
+                        STATE.project = None
+                    else:
+                        STATE.print_payload = payload
                 elif "video/report" in topic:
                     STATE.video_payload = payload
                     STATE.video_ts = _now()
@@ -3348,9 +3358,13 @@ def _live_print_running(payloads):
     # Finished job (progress >= 100) is never "running", regardless of state string.
     if progress is not None and progress >= 100:
         return False
+    IDLE_STATES = {"free", "idle", "ready", "stop", "stopped", "cancel", "cancelled", "canceled", "complete", "completed", "done", "finish", "finished", "failed"}
     state = _find(payloads, ["print_status", "state", "status"])
     if state is not None and not isinstance(state, bool):
-        if str(state).strip().lower() in BUSY_STATES:
+        s_low = str(state).strip().lower()
+        if s_low in IDLE_STATES:
+            return False
+        if s_low in BUSY_STATES:
             return True
     return progress is not None and 0 < progress < 100
 
@@ -4633,11 +4647,25 @@ def build_status():
     job_total = _metric_int(job_settings.get("total_layers"), minimum=1)
     job_elapsed = _metric_float(job_settings.get("print_time"))
 
-    # The HTTP project record fills gaps in the MQTT snapshot.
-    if progress is None and job_progress is not None:
+    # Never let a 5-min stale status_payload drag progress below fresh print_payload or HTTP project
+    live_print_pct = _progress_percent([print_payload])
+    if live_print_pct is not None:
+        progress = live_print_pct
+    elif job_progress is not None:
         progress = round(job_progress, 1)
+    if progress is not None and job_progress is not None and printing:
+        if job_progress > progress and live_print_pct is None:
+            progress = round(job_progress, 1)
     if not filename and job_file:
         filename = job_file
+    if not printing:
+        progress = 0
+        layer = None
+        total_layers = None
+        filename = ""
+        remaining = None
+        if str(print_state or "").strip().lower() in ("busy", "printing", "print", "1"):
+            print_state = "free"
     if remaining is None:
         remaining = job_remaining
     if layer is None:
@@ -4797,10 +4825,19 @@ def build_status():
             "material_used": printer.get("material_used") or "",
         },
         "filaments": _extract_filaments(printer, _parse_json_str(project.get("slice_param")) if project else {}),
-        "job_preview": _extract_job_preview(
-            project,
-            _parse_json_str(project.get("slice_param")) if project else {},
-            _parse_json_str(project.get("slice_result")) if project else {},
+        "job_preview": (
+            _extract_job_preview(
+                project,
+                _parse_json_str(project.get("slice_param")) if project else {},
+                _parse_json_str(project.get("slice_result")) if project else {},
+            ) if printing else {
+                "img": "",
+                "used_g": None,
+                "total_time": "",
+                "model_size": "",
+                "bed_type": _extract_job_preview(project, _parse_json_str(project.get("slice_param")) if project else {}, {}).get("bed_type", "") if project else "",
+                "nozzle_label": _extract_job_preview(project, _parse_json_str(project.get("slice_param")) if project else {}, {}).get("nozzle_label", "") if project else "",
+            }
         ),
         "controls": {
             "light_on": _wb_light_on,
@@ -5843,16 +5880,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .spools-grid {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 10px;
-    padding: 8px 0 14px;
+    gap: 8px;
+    padding: 4px 0 8px;
   }
 
   .spool-slot {
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 6px;
-    padding: 10px 6px;
+    gap: 5px;
+    padding: 6px 4px;
     border-radius: 6px;
     border: 1px solid transparent;
     cursor: pointer;
@@ -5913,10 +5950,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     padding: 4px 8px;
     border-radius: 5px;
     border: 1px solid var(--border);
-    background: var(--input-bg);
+    background-color: var(--input-bg);
     color: var(--fg);
     font-family: inherit;
     font-size: 12px;
+  }
+  select option {
+    background-color: var(--surface);
+    color: var(--fg);
   }
 
   .swatches {

@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.1.2"
+# version = "1.2.0"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -4416,15 +4416,90 @@ def wb_set_light(on):
     return True, "Luz da câmera %s." % ("ligada" if on else "desligada")
 
 
+def _get_box_id():
+    with STATE.lock:
+        printer = dict(STATE.printer or {})
+    boxes = printer.get("multi_color_box")
+    if isinstance(boxes, list) and boxes and isinstance(boxes[0], dict):
+        bid = _as_int(boxes[0].get("id"))
+        if bid is not None:
+            return bid
+    return 0
+
+
+def _send_box_order(order_id, box_payload):
+    with STATE.lock:
+        printer = dict(STATE.printer or {})
+        token = STATE.workbench_token
+        logged_in = STATE.is_logged_in()
+    if not logged_in or not token:
+        return False, "Faça login na Anycubic Cloud primeiro."
+    pid = printer.get("id")
+    if not pid:
+        return False, "Nenhuma impressora selecionada."
+    ds = _as_int(printer.get("device_status"))
+    if ds is not None and ds != 1:
+        return False, "A impressora está offline na Anycubic Cloud."
+
+    box_id = _get_box_id()
+    # Try reported box_id first (e.g. -1 on Kobra X built-in or 0 on ACE), fallback to 0 if rejected
+    candidates = [box_id] if box_id == 0 else [box_id, 0]
+    last_err = "Comando rejeitado."
+    for bid in candidates:
+        item = dict(box_payload)
+        item["id"] = bid
+        body = {
+            "order_id": int(order_id),
+            "printer_id": int(pid),
+            "project_id": 0,
+            "data": {"multi_color_box": [item]},
+        }
+        with _wb_cmd_lock:
+            try:
+                resp = _http_json("POST", SEND_ORDER_PATH, body, token=token, timeout=20)
+            except Exception as exc:
+                last_err = "Erro ao enviar comando: %s" % exc
+                continue
+        if resp.get("code") == 1:
+            return True, "OK"
+        last_err = resp.get("msg") or ("Comando rejeitado (código %s)" % resp.get("code"))
+    return False, last_err
+
+
+def wb_set_slot(slot_index, rgb, material="PLA"):
+    slot_index = max(0, min(3, int(slot_index)))
+    if not (isinstance(rgb, list) and len(rgb) >= 3):
+        return False, "Cor RGB inválida."
+    rgb_clean = [max(0, min(255, int(rgb[0]))), max(0, min(255, int(rgb[1]))), max(0, min(255, int(rgb[2])))]
+    material = str(material or "PLA").strip() or "PLA"
+    ok, msg = _send_box_order(
+        1211,
+        {"slots": [{"color": rgb_clean, "index": slot_index, "type": material}]},
+    )
+    if not ok:
+        return False, msg
+    # Patch local cache immediately for instant UI feedback
+    with STATE.lock:
+        if isinstance(STATE.printer, dict):
+            boxes = STATE.printer.get("multi_color_box")
+            if isinstance(boxes, list) and boxes and isinstance(boxes[0], dict):
+                slots = boxes[0].get("slots")
+                if isinstance(slots, list) and slot_index < len(slots) and isinstance(slots[slot_index], dict):
+                    slots[slot_index]["color"] = rgb_clean
+                    slots[slot_index]["type"] = material
+                    if slots[slot_index].get("status") == 4:
+                        slots[slot_index]["status"] = 5
+    return True, "Canal %d atualizado (%s)." % (slot_index + 1, material)
+
+
 def wb_extruder(action, slot_index=0):
     if _print_in_progress():
         return False, "Controle de extrusor bloqueado durante impressão ativa."
-    # feed_type: 1 = Feed, 2 = Retract, 3 = Finish
     action = str(action or "").lower()
     if action == "feed":
         ftype = 1
         idx = max(0, min(3, int(slot_index)))
-        label = "Carregando filamento (Slot %d)..." % (idx + 1)
+        label = "Carregando filamento (Canal %d)..." % (idx + 1)
     elif action == "retract":
         ftype = 2
         idx = -1
@@ -4433,12 +4508,7 @@ def wb_extruder(action, slot_index=0):
         ftype = 3
         idx = -1
         label = "Finalizando operação de filamento..."
-    ok, msg = _send_wb_order(
-        1208,
-        data={"id": 0, "index": idx, "type": ftype},
-        use_project=False,
-        str_order_id=True,
-    )
+    ok, msg = _send_box_order(1208, {"feed_status": {"slot_index": idx, "type": ftype}})
     return (True, label) if ok else (False, msg)
 
 
@@ -5787,14 +5857,57 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   .extruder-bar {
     margin-top: auto;
-    padding-top: 12px;
+    padding-top: 10px;
     border-top: 1px solid var(--border-subtle);
     display: flex;
-    align-items: center;
-    justify-content: space-between;
+    flex-direction: column;
     gap: 8px;
+  }
+
+  .slot-editor {
+    display: flex;
+    align-items: center;
+    gap: 6px;
     flex-wrap: wrap;
   }
+
+  input[type="color"] {
+    width: 30px;
+    height: 28px;
+    padding: 2px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    background: var(--input-bg);
+    cursor: pointer;
+  }
+
+  select {
+    padding: 4px 8px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    background: var(--input-bg);
+    color: var(--fg);
+    font-family: inherit;
+    font-size: 12px;
+  }
+
+  .swatches {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  .swatch {
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border-radius: 50%;
+    border: 1px solid var(--border);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .swatch:hover { transform: scale(1.12); }
 
   /* Zone C: Axis Movement & Home Pad */
   .motion-grid {
@@ -6264,10 +6377,27 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div id="spoolsGrid" class="spools-grid"></div>
 
         <div class="extruder-bar">
-          <span class="muted" id="extruderHint">Selecione um canal para alimentar</span>
-          <div class="row">
-            <button id="btnFeed" type="button" class="btn-sm">Carregar</button>
-            <button id="btnRetract" type="button" class="btn-sm ghost">Recuar</button>
+          <div class="slot-editor">
+            <span class="muted" id="extruderHint">Canal 1</span>
+            <input id="slotColorPicker" type="color" value="#ffffff" title="Escolher cor do filamento" aria-label="Cor do filamento">
+            <select id="slotMatSelect" aria-label="Tipo de filamento">
+              <option value="PLA">PLA</option>
+              <option value="PLA+">PLA+</option>
+              <option value="PLA Silk">PLA Silk</option>
+              <option value="PLA Matte">PLA Matte</option>
+              <option value="PETG">PETG</option>
+              <option value="TPU">TPU</option>
+              <option value="ABS">ABS</option>
+              <option value="ASA">ASA</option>
+            </select>
+            <button id="btnSaveSlot" type="button" class="btn-sm primary">Salvar cor</button>
+          </div>
+          <div class="row-between">
+            <div class="swatches" id="colorSwatches" aria-label="Cores rápidas"></div>
+            <div class="row">
+              <button id="btnFeed" type="button" class="btn-sm">Carregar</button>
+              <button id="btnRetract" type="button" class="btn-sm ghost">Recuar</button>
+            </div>
           </div>
         </div>
       </section>
@@ -6434,6 +6564,48 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       + '</svg>';
   }
 
+  function rgbToHex(rgb) {
+    if (!rgb || rgb.length < 3) return "#ffffff";
+    return "#" + [rgb[0], rgb[1], rgb[2]].map(function (v) {
+      return Math.max(0, Math.min(255, Number(v) || 0)).toString(16).padStart(2, "0");
+    }).join("");
+  }
+  function hexToRgb(hex) {
+    var h = String(hex || "").replace("#", "");
+    if (h.length !== 6) return [255, 255, 255];
+    return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+  }
+  var QUICK_COLORS = [
+    ["#ffffff", "Branco"], ["#1f2328", "Preto"], ["#009639", "Verde"],
+    ["#ff7f32", "Laranja"], ["#d62828", "Vermelho"], ["#1d63dc", "Azul"],
+    ["#f2c94c", "Amarelo"], ["#c9a227", "Dourado"], ["#7f8c8d", "Cinza"], ["#e0569c", "Rosa"]
+  ];
+  (function initSwatches() {
+    var box = $("colorSwatches");
+    if (!box) return;
+    QUICK_COLORS.forEach(function (pair) {
+      var b = document.createElement("button");
+      b.type = "button";
+      b.className = "swatch";
+      b.style.background = pair[0];
+      b.title = pair[1];
+      b.setAttribute("aria-label", "Cor " + pair[1]);
+      b.onclick = function () { $("slotColorPicker").value = pair[0]; };
+      box.appendChild(b);
+    });
+  })();
+
+  function syncSlotEditor(slots) {
+    var s = slots[selectedSlot];
+    if (!s) return;
+    if (s.rgb && !s.empty) $("slotColorPicker").value = rgbToHex(s.rgb);
+    var sel = $("slotMatSelect");
+    var mat = (!s.empty && s.material) ? s.material : "PLA";
+    var exists = Array.prototype.some.call(sel.options, function (o) { return o.value === mat; });
+    if (exists) sel.value = mat;
+    else sel.value = "PLA";
+  }
+
   function renderFilaments(fil) {
     fil = fil || {};
     var slots = fil.slots || [];
@@ -6454,7 +6626,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       var btn = document.createElement("button");
       btn.type = "button";
       btn.className = "spool-slot" + (s.active ? " active-feed" : "") + (selectedSlot === s.index ? " selected" : "");
-      btn.title = s.empty ? ("Slot " + s.number + ": vazio") : ("Slot " + s.number + ": " + s.material + (s.active ? " (ativo no bico)" : ""));
+      btn.title = s.empty ? ("Canal " + s.number + ": vazio") : ("Canal " + s.number + ": " + s.material + (s.active ? " (ativo no bico)" : ""));
       btn.innerHTML = spoolSvg(s.rgb, s.empty, s.active)
         + '<span class="spool-mat">' + (s.empty ? "Vazio" : s.material) + '</span>'
         + '<span class="spool-idx">' + s.number + '</span>';
@@ -6462,9 +6634,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         selectedSlot = s.index;
         lastSpoolsSig = "";
         renderFilaments(fil);
+        syncSlotEditor(slots);
+        updateControlsState();
       };
       grid.appendChild(btn);
     });
+    syncSlotEditor(slots);
     $("activeSlotLabel").textContent = activeNum ? ("Canal " + activeNum + " ativo no bico") : "Extrusora 4 canais";
   }
 
@@ -6508,10 +6683,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     document.querySelectorAll("[data-axis]").forEach(function (b) { b.disabled = !idleReady; });
     $("btnFeed").disabled = !idleReady;
     $("btnRetract").disabled = !idleReady;
+    $("btnSaveSlot").disabled = !online;
     $("motionHint").textContent = !online ? "Impressora offline"
       : printing ? "Bloqueado durante impressão" : "Pronto para movimentar";
-    $("extruderHint").textContent = printing ? "Bloqueado durante impressão"
-      : ("Canal " + (selectedSlot + 1) + " selecionado");
+    $("extruderHint").textContent = "Canal " + (selectedSlot + 1);
   }
 
   function showControlConfirm(action) {
@@ -7002,6 +7177,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     };
   });
 
+  $("btnSaveSlot").onclick = function () {
+    var rgb = hexToRgb($("slotColorPicker").value);
+    var mat = $("slotMatSelect").value || "PLA";
+    B.postMessage({ type: "wb_set_slot", slot: selectedSlot, rgb: rgb, material: mat });
+  };
   $("btnFeed").onclick = function () { B.postMessage({ type: "wb_extruder", action: "feed", slot: selectedSlot }); };
   $("btnRetract").onclick = function () { B.postMessage({ type: "wb_extruder", action: "retract", slot: selectedSlot }); };
 
@@ -7492,7 +7672,7 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
             self._post_status()
             return
 
-        if kind in ("wb_move_axis", "wb_set_temp", "wb_set_fan", "wb_set_speed", "wb_set_light", "wb_extruder", "wb_refresh_all"):
+        if kind in ("wb_move_axis", "wb_set_temp", "wb_set_fan", "wb_set_speed", "wb_set_light", "wb_extruder", "wb_set_slot", "wb_refresh_all"):
             self._wb_command_async(kind, data)
             return
 
@@ -7535,12 +7715,14 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
                     ok, msg = wb_set_light(bool(data.get("on")))
                 elif kind == "wb_extruder":
                     ok, msg = wb_extruder(data.get("action"), data.get("slot", 0))
+                elif kind == "wb_set_slot":
+                    ok, msg = wb_set_slot(data.get("slot", 0), data.get("rgb"), data.get("material", "PLA"))
                 else:
                     ok, msg = False, "Comando desconhecido."
             except Exception as exc:
                 ok, msg = False, "Erro no comando: %s" % exc
             STATE.set_notice(msg, error=not ok)
-            if ok and kind in ("wb_extruder", "wb_set_temp"):
+            if ok and kind in ("wb_extruder", "wb_set_temp", "wb_set_slot"):
                 refresh_printer(force=True)
             try:
                 page._post_status()

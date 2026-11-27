@@ -204,8 +204,19 @@ STALE_AFTER = 2 * STATUS_INTERVAL
 # Printer states that mean "do not start another job".
 BUSY_STATES = {
     "printing", "working", "busy", "paused", "pausing", "resuming",
-    "heating", "leveling", "preparing", "starting", "calibrating",
+    "heating", "preheating", "leveling", "preparing", "starting", "calibrating",
+    "downloading", "checking", "slicing",
+    "filament_change", "change_filament", "changing_filament", "changing",
+    "color_change", "material_change", "feeding", "retracting", "flushing",
+    "purging", "cutting", "loading", "unloading", "wiping", "cleaning",
+    "switching", "extruding", "auto_leveling", "vibration",
 }
+BUSY_STATE_SUBSTRINGS = (
+    "print", "work", "busy", "paus", "resum", "heat", "level", "calib",
+    "prepar", "start", "download", "check", "slic",
+    "filament", "color", "material", "feed", "retract", "flush", "purg",
+    "cut", "load", "wipe", "clean", "switch", "extrud", "chang",
+)
 
 # Print-task states from /work/project/getProjects. 1=printing, 2=complete,
 # 3=cancelled, 4=downloading, 5=checking, 6=preheating, 7=slicing.
@@ -2596,20 +2607,45 @@ class MqttService:
                 })
                 del STATE.recent_messages[:-10]
                 global _wb_mqtt_temp, _wb_mqtt_temp_ts, _wb_mqtt_fan, _wb_mqtt_light, _wb_mqtt_mcb, _wb_light_on, _wb_fan_pct
-                _idle_words = {"free", "idle", "ready", "stop", "stopped", "cancel", "cancelled", "canceled", "complete", "completed", "done", "finish", "finished"}
+                _hard_idle_words = {"free", "idle", "ready", "stop", "stopped", "cancel", "cancelled", "canceled"}
+                _finish_words = {"complete", "completed", "finish", "finished"}
                 if "status/report" in topic:
                     STATE.status_payload = payload
                     st_val = _find([payload], ["state", "status", "print_status"])
-                    if st_val is not None and str(st_val).strip().lower() in _idle_words:
+                    st_low = str(st_val).strip().lower() if st_val is not None else ""
+                    if st_low in _hard_idle_words or st_low in _finish_words:
                         STATE.print_payload = None
                         STATE.project = None
                 elif "print/report" in topic:
-                    act_val = _find([payload], ["action", "state", "print_status"])
-                    if act_val is not None and str(act_val).strip().lower() in _idle_words:
+                    act_val = _find([payload], ["action"])
+                    st_val = _find([payload], ["state", "print_status"])
+                    act_low = str(act_val).strip().lower() if act_val is not None else ""
+                    st_low = str(st_val).strip().lower() if st_val is not None else ""
+                    p_pct = _progress_percent([payload])
+                    is_job_end = (
+                        act_low in _hard_idle_words
+                        or st_low in _hard_idle_words
+                        or act_low in _finish_words
+                        or (st_low in _finish_words and (p_pct is None or p_pct >= 99))
+                    )
+                    if is_job_end:
                         STATE.print_payload = None
                         STATE.project = None
                     else:
-                        STATE.print_payload = payload
+                        # Preserve last known job fields (progress/layer/filename/remain_time)
+                        # across transient sub-events like color change / feeding / flushing
+                        if isinstance(payload, dict) and isinstance(STATE.print_payload, dict):
+                            merged = dict(STATE.print_payload)
+                            merged.update(payload)
+                            if isinstance(STATE.print_payload.get("data"), dict) and isinstance(payload.get("data"), dict):
+                                mdata = dict(STATE.print_payload["data"])
+                                for dk, dv in payload["data"].items():
+                                    if dv is not None and dv != "":
+                                        mdata[dk] = dv
+                                merged["data"] = mdata
+                            STATE.print_payload = merged
+                        else:
+                            STATE.print_payload = payload
                 elif "video/report" in topic:
                     STATE.video_payload = payload
                     STATE.video_ts = _now()
@@ -3358,13 +3394,13 @@ def _live_print_running(payloads):
     # Finished job (progress >= 100) is never "running", regardless of state string.
     if progress is not None and progress >= 100:
         return False
-    IDLE_STATES = {"free", "idle", "ready", "stop", "stopped", "cancel", "cancelled", "canceled", "complete", "completed", "done", "finish", "finished", "failed"}
+    IDLE_STATES = {"free", "idle", "ready", "stop", "stopped", "cancel", "cancelled", "canceled", "complete", "completed", "finish", "finished", "failed"}
     state = _find(payloads, ["print_status", "state", "status"])
     if state is not None and not isinstance(state, bool):
         s_low = str(state).strip().lower()
         if s_low in IDLE_STATES:
             return False
-        if s_low in BUSY_STATES:
+        if s_low in BUSY_STATES or any(sub in s_low for sub in BUSY_STATE_SUBSTRINGS):
             return True
     return progress is not None and 0 < progress < 100
 
@@ -3384,9 +3420,19 @@ def _print_in_progress(printer=None):
         payloads = [STATE.print_payload, STATE.status_payload]
         project = dict(STATE.project) if isinstance(STATE.project, dict) else None
 
+    IDLE_STATES = {"free", "idle", "ready", "stop", "stopped", "cancel", "cancelled", "canceled", "complete", "completed", "finish", "finished", "failed"}
     age = round(_now() - last_message, 1) if last_message else None
     if connected and age is not None and age <= STALE_AFTER:
-        return _live_print_running(payloads)
+        if _live_print_running(payloads):
+            return True
+        # Only trust MQTT "not running" as authoritative if state is explicitly idle/finished;
+        # during transient color-change / sub-action events, fall through to active cloud project check.
+        live_state = _find(payloads, ["print_status", "state", "status"])
+        live_pct = _progress_percent(payloads)
+        if live_pct is not None and live_pct >= 100:
+            return False
+        if live_state is not None and str(live_state).strip().lower() in IDLE_STATES:
+            return False
 
     if not project:
         return False
@@ -3434,6 +3480,7 @@ def print_preflight(refresh=False):
 
 
 def _start_print_body(file_id, printer_id):
+    prefs = _get_wb_print_prefs()
     return {
         "order_id": 1,
         "printer_id": int(printer_id),
@@ -3442,7 +3489,13 @@ def _start_print_body(file_id, printer_id):
             "filetype": 0,
             "file_key": "",
             "file_name": "",
-            "task_settings": {"ai_detect": 0, "camera_timelapse": 0},
+            "task_settings": {
+                "ai_detect": 1 if (prefs.get("ai_spaghetti") or prefs.get("ai_foreign")) else 0,
+                "camera_timelapse": 0,
+                "auto_leveling": 1 if prefs.get("auto_leveling") else 0,
+                "vibration_compensation": 1 if prefs.get("vibration_compensation") else 0,
+                "flow_calibration": 1 if prefs.get("flow_calibration") else 0,
+            },
             "file_id": int(file_id),
             "hollow_param": None,
             "is_delete_file": 0,
@@ -3499,6 +3552,7 @@ def start_print(file_id, printer_id=None):
             return False, "Start print request failed: %s" % exc
 
         if resp.get("code") == 1:
+            _on_print_started_prefs()
             return True, "Print started on %s." % name
         last_message = str(resp.get("msg") or "code %s" % resp.get("code"))
         if last_message.strip() != "No file found" or attempt == START_PRINT_RETRIES - 1:
@@ -4180,6 +4234,238 @@ _wb_mqtt_fan = None
 _wb_mqtt_light = None
 _wb_mqtt_mcb = None
 _wb_printer_refresh_ts = 0.0
+WB_PREFS_PATH = os.path.join(PLUGIN_DIR, "wb_prefs.json")
+_wb_prefs_lock = threading.Lock()
+_wb_print_prefs = None
+
+PLATE_LABELS = {
+    "Textured PEI Plate": "PEI Texturizada",
+    "Cool Plate": "Low-Temp / Fria",
+    "Smooth PEI Plate": "PEI Lisa / Transfer",
+}
+
+
+def _default_wb_print_prefs():
+    return {
+        "plate_type": "Textured PEI Plate",
+        "last_calibrated_plate": "Textured PEI Plate",
+        "nozzle_id": "0.4_hardened",
+        "nozzle_label": "0.4mm Aço end.",
+        "auto_leveling": False,
+        "vibration_compensation": False,
+        "flow_calibration": False,
+        "calib_pid": False,
+        "calib_noise": False,
+        "ai_spaghetti": False,
+        "ai_foreign": False,
+        "assist_runout": True,
+        "assist_clog": True,
+        "assist_auto_feed": False,
+        "assist_belt": True,
+    }
+
+
+def _get_wb_print_prefs():
+    global _wb_print_prefs
+    with _wb_prefs_lock:
+        if _wb_print_prefs is None:
+            prefs = _default_wb_print_prefs()
+            try:
+                if os.path.exists(WB_PREFS_PATH):
+                    with open(WB_PREFS_PATH, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        prefs.update({k: loaded[k] for k in prefs if k in loaded})
+            except Exception:
+                pass
+            _wb_print_prefs = prefs
+        out = dict(_wb_print_prefs)
+    out["plate_label"] = PLATE_LABELS.get(out.get("plate_type"), out.get("plate_type") or "PEI Texturizada")
+    out["plate_changed"] = out.get("plate_type") != out.get("last_calibrated_plate")
+    return out
+
+
+def _save_wb_print_prefs_locked():
+    try:
+        os.makedirs(os.path.dirname(WB_PREFS_PATH), exist_ok=True)
+        with open(WB_PREFS_PATH, "w", encoding="utf-8") as f:
+            json.dump(_wb_print_prefs, f, indent=2, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _on_print_started_prefs():
+    prefs = _get_wb_print_prefs()
+    if prefs.get("auto_leveling"):
+        with _wb_prefs_lock:
+            _wb_print_prefs["last_calibrated_plate"] = _wb_print_prefs.get("plate_type", "Textured PEI Plate")
+            _save_wb_print_prefs_locked()
+
+
+def wb_set_print_prefs(payload):
+    _get_wb_print_prefs()
+    if not isinstance(payload, dict):
+        return False, "Dados inválidos."
+    section = str(payload.get("_section") or "")
+    auto_triggered = False
+    auto_feed_changed = None
+    plate_material_val = None
+    nozzle_hw_val = None
+    with _wb_prefs_lock:
+        plate_type = payload.get("plate_type")
+        if plate_type is not None and plate_type in PLATE_LABELS:
+            old_plate = _wb_print_prefs.get("plate_type")
+            _wb_print_prefs["plate_type"] = plate_type
+            plate_map = {"Textured PEI Plate": 1, "Smooth PEI Plate": 2, "Cool Plate": 3}
+            plate_material_val = plate_map.get(plate_type, 1)
+            if plate_type != _wb_print_prefs.get("last_calibrated_plate") and plate_type != old_plate:
+                _wb_print_prefs["auto_leveling"] = True
+                auto_triggered = True
+        if payload.get("nozzle_id") is not None:
+            nid = str(payload["nozzle_id"])
+            _wb_print_prefs["nozzle_id"] = nid
+            # Parse diameter & material (1=brass, 2=hardened steel)
+            parts = nid.split("_")
+            try:
+                diam = float(parts[0])
+            except Exception:
+                diam = 0.4
+            mat = 2 if ("hardened" in nid or "steel" in nid) else 1
+            nozzle_hw_val = {"diameter": diam, "material": mat}
+        if payload.get("nozzle_label") is not None:
+            _wb_print_prefs["nozzle_label"] = str(payload["nozzle_label"])
+        bool_keys = (
+            "auto_leveling", "vibration_compensation", "flow_calibration",
+            "calib_pid", "calib_noise",
+            "ai_spaghetti", "ai_foreign",
+            "assist_runout", "assist_clog", "assist_auto_feed", "assist_belt",
+        )
+        for bk in bool_keys:
+            if bk in payload and payload[bk] is not None:
+                new_val = bool(payload[bk])
+                if bk == "assist_auto_feed" and new_val != _wb_print_prefs.get("assist_auto_feed"):
+                    auto_feed_changed = new_val
+                _wb_print_prefs[bk] = new_val
+        _save_wb_print_prefs_locked()
+        prefs_snap = dict(_wb_print_prefs)
+        cur_plate = PLATE_LABELS.get(_wb_print_prefs["plate_type"], _wb_print_prefs["plate_type"])
+
+    with STATE.lock:
+        printer_snap = dict(STATE.printer or {})
+    hcc = _as_int(printer_snap.get("head_channel_count")) or 4
+    idle_now = not _print_in_progress()
+
+    # 1. Print Assist -> order 1253 (assistant_settings) + order 1212 (auto_feed)
+    if section == "assist":
+        assist_items = [
+            {"option": 0, "value": 1 if prefs_snap.get("assist_belt") else 0},
+            {"option": 3, "value": 1 if prefs_snap.get("assist_runout") else 0},
+            {"option": 4, "value": 1 if prefs_snap.get("assist_clog") else 0},
+        ]
+        ok_a, msg_a = _send_wb_order(
+            1253,
+            data={"assistant_settings": assist_items},
+            use_project=False,
+            str_order_id=False,
+        )
+        if auto_feed_changed is not None:
+            _send_box_order(1212, {"auto_feed": 1 if auto_feed_changed else 0})
+        if ok_a:
+            return True, "Assistência de impressão enviada para a Kobra X."
+        return True, "Assistência salva localmente (nuvem: %s)." % msg_a
+
+    # 2. AI Detection -> order 1243 (ai_settings)
+    if section == "ai":
+        sp = bool(prefs_snap.get("ai_spaghetti"))
+        fo = bool(prefs_snap.get("ai_foreign"))
+        status_bits = (1 if sp else 0) | (2 if fo else 0)
+        has_img = sp or fo
+        ai_payload = {
+            "ai_settings": {
+                "status": status_bits,
+                "type": 2 if has_img else 1,
+                "count": 60 if has_img else 1,
+                "sensitivity_level": [2 if fo else 0, 2 if sp else 0, 0],
+                "notice_type": [0, 1 if sp else 0, 0],
+            }
+        }
+        ok_ai, msg_ai = _send_wb_order(1243, data=ai_payload, use_project=False, str_order_id=False)
+        if ok_ai:
+            return True, "Detecção de IA aplicada na Kobra X."
+        return True, "Detecção de IA salva para a próxima impressão (nuvem: %s)." % msg_ai
+
+    # 3. Standalone Calibration -> order 1259 (calibration_start)
+    if section == "calib":
+        targets = []
+        if prefs_snap.get("calib_pid"):
+            targets.append("pid_calibration")
+        if prefs_snap.get("vibration_compensation"):
+            targets.append("shaper_calibration")
+        if prefs_snap.get("auto_leveling"):
+            targets.append("auto_leveling")
+        if prefs_snap.get("calib_noise"):
+            targets.append("active_noise_reduction")
+        if not targets:
+            return True, "Nenhuma calibração selecionada."
+        if idle_now:
+            ok_c, msg_c = _send_wb_order(
+                1259,
+                data={"target_items": targets},
+                use_project=False,
+                str_order_id=False,
+            )
+            if ok_c:
+                return True, "Calibração iniciada na Kobra X (%d rotina(s))." % len(targets)
+            return False, "Erro ao iniciar calibração: %s" % msg_c
+        return True, "Calibração programada para a próxima impressão (impressora ocupada)."
+
+    # 4. Build Plate -> order 1253 (hotbed_settings) + optional immediate auto_leveling (1259)
+    if section == "plate" and plate_material_val is not None:
+        ok_p, msg_p = _send_wb_order(
+            1253,
+            data={"hotbed_settings": {"material": plate_material_val}, "head_channel_count": hcc},
+            use_project=False,
+            str_order_id=False,
+        )
+        if auto_triggered and idle_now:
+            ok_lvl, _ = _send_wb_order(
+                1259,
+                data={"target_items": ["auto_leveling"]},
+                use_project=False,
+                str_order_id=False,
+            )
+            if ok_lvl:
+                with _wb_prefs_lock:
+                    _wb_print_prefs["last_calibrated_plate"] = prefs_snap.get("plate_type")
+                    _save_wb_print_prefs_locked()
+                return True, "Placa alterada para %s e Auto Leveling iniciado na Kobra X!" % cur_plate
+        if ok_p:
+            if auto_triggered:
+                return True, "Placa %s aplicada na Kobra X — Auto Leveling marcado para a próxima impressão." % cur_plate
+            return True, "Placa %s aplicada na Kobra X." % cur_plate
+        return True, "Placa salva localmente: %s (nuvem: %s)." % (cur_plate, msg_p)
+
+    # 5. Nozzle -> order 1253 (hardware_settings)
+    if section == "nozzle" and nozzle_hw_val is not None:
+        ok_n, msg_n = _send_wb_order(
+            1253,
+            data={"hardware_settings": nozzle_hw_val, "head_channel_count": hcc},
+            use_project=False,
+            str_order_id=False,
+        )
+        if ok_n:
+            return True, "Bico atualizado na Kobra X: %s." % _wb_print_prefs.get("nozzle_label")
+        return True, "Bico salvo localmente: %s (nuvem: %s)." % (_wb_print_prefs.get("nozzle_label"), msg_n)
+
+    # Fallback auto_feed push if changed outside section
+    if auto_feed_changed is not None:
+        try:
+            _send_box_order(1212, {"auto_feed": 1 if auto_feed_changed else 0})
+        except Exception:
+            pass
+    if auto_triggered:
+        return True, "Placa alterada para %s — Auto Leveling ativado para a próxima impressão." % cur_plate
+    return True, "Configurações salvas."
 
 
 def _parse_json_str(raw):
@@ -4533,10 +4819,28 @@ def wb_extruder(action, slot_index=0):
         return False, "Controle de extrusor bloqueado durante impressão ativa."
     action = str(action or "").lower()
     if action == "feed":
+        # Try Kobra X native extruder control (order 1261: operate_type=1, move_type=1 extrude) first
+        ok1261, _ = _send_wb_order(
+            1261,
+            data={"operate_type": 1, "move_type": 1},
+            use_project=False,
+            str_order_id=False,
+        )
+        if ok1261:
+            return True, "Extrudindo filamento no bico..."
         ftype = 1
         idx = max(0, min(3, int(slot_index)))
         label = "Carregando filamento (Canal %d)..." % (idx + 1)
     elif action == "retract":
+        # Try Kobra X native extruder control (order 1261: operate_type=1, move_type=0 retract) first
+        ok1261, _ = _send_wb_order(
+            1261,
+            data={"operate_type": 1, "move_type": 0},
+            use_project=False,
+            str_order_id=False,
+        )
+        if ok1261:
+            return True, "Recuando filamento na extrusora..."
         ftype = 2
         idx = -1
         label = "Recuando filamento da extrusora..."
@@ -4844,6 +5148,7 @@ def build_status():
             "speed_mode": _as_int(one(["print_speed_mode"], payloads)) or _wb_speed_mode,
             "fan_pct": _as_int(one(["fan_speed_pct", "fan_speed"], payloads)) if one(["fan_speed_pct", "fan_speed"], payloads) is not None else _wb_fan_pct,
         },
+        "print_prefs": _get_wb_print_prefs(),
         "raw": raw,
     }
 
@@ -5411,11 +5716,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .secondary { color: var(--fg-secondary); font-size: 12px; }
   .sr-hidden { display: none !important; }
 
-  /* ---- Native Studio Shell ---- */
+  /* ---- Native Studio Shell (Zero-Scroll Full HD) ---- */
   .shell {
     display: grid;
-    grid-template-columns: 236px minmax(0, 1fr);
-    min-height: 100vh;
+    grid-template-columns: 222px minmax(0, 1fr);
+    height: 100vh;
+    overflow: hidden;
   }
 
   /* ---- Left Sidebar ---- */
@@ -5425,10 +5731,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     display: flex;
     flex-direction: column;
     min-width: 0;
+    min-height: 0;
+    overflow-y: auto;
   }
 
   .rail-section {
-    padding: 14px 16px;
+    padding: 11px 14px;
     border-bottom: 1px solid var(--border-subtle);
   }
   .rail-section:last-child { border-bottom: 0; }
@@ -5437,8 +5745,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    margin-bottom: 10px;
+    gap: 6px;
+    margin-bottom: 8px;
   }
 
   .rail-title {
@@ -5451,13 +5759,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .printer-item {
     display: flex;
     align-items: center;
-    gap: 11px;
-    padding: 4px 0;
+    gap: 10px;
+    padding: 2px 0;
   }
 
   .printer-thumb {
-    width: 54px;
-    height: 54px;
+    width: 48px;
+    height: 48px;
     object-fit: contain;
     flex-shrink: 0;
   }
@@ -5466,7 +5774,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   h1#printerName {
     margin: 0;
-    font-size: 14px;
+    font-size: 13.5px;
     font-weight: 650;
     color: var(--fg);
     line-height: 1.25;
@@ -5479,7 +5787,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     display: flex;
     align-items: center;
     gap: 6px;
-    margin-top: 5px;
+    margin-top: 4px;
   }
 
   .status-dot {
@@ -5500,11 +5808,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 8px 4px;
+    padding: 6px 2px;
     border-bottom: 1px solid var(--border-subtle);
     font-size: 12px;
   }
-  .kv-row:last-child { border-bottom: 0; padding-bottom: 4px; }
+  .kv-row:last-child { border-bottom: 0; padding-bottom: 2px; }
   .kv-k { color: var(--fg-muted); flex-shrink: 0; }
   .kv-v {
     color: var(--fg);
@@ -5516,16 +5824,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
   .kv-v.mono {
     font-family: "Cascadia Mono", "Consolas", ui-monospace, monospace;
-    font-size: 12px;
+    font-size: 11.5px;
   }
 
   .rail-footer {
     margin-top: auto;
-    padding: 12px 16px;
+    padding: 10px 14px;
     border-top: 1px solid var(--border);
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 7px;
   }
 
   .bridge-mini {
@@ -5536,7 +5844,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   .account-line {
-    font-size: 12px;
+    font-size: 11.5px;
     color: var(--fg-muted);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -5548,16 +5856,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     display: flex;
     flex-direction: column;
     min-width: 0;
+    min-height: 0;
+    height: 100vh;
+    overflow: hidden;
     background: var(--surface);
   }
 
-  .banner-zone { padding: 0 20px; }
+  .banner-zone { padding: 0 16px; flex-shrink: 0; }
 
   #notice {
-    margin-top: 12px;
-    padding: 9px 12px;
+    margin-top: 8px;
+    padding: 7px 11px;
     border-radius: 5px;
-    font-size: 12.5px;
+    font-size: 12px;
     display: none;
   }
   #notice.info {
@@ -5574,12 +5885,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   #picker, #signinBlock {
-    margin: 12px 20px 0;
-    padding: 12px 14px;
+    margin: 8px 16px 0;
+    padding: 10px 12px;
     background: var(--bg);
     border: 1px solid var(--border);
     border-radius: 6px;
     display: none;
+    flex-shrink: 0;
   }
 
   .printer-choice {
@@ -5587,8 +5899,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 8px 10px;
-    margin-top: 6px;
+    padding: 7px 10px;
+    margin-top: 5px;
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 5px;
@@ -5598,40 +5910,73 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
   .printer-choice:hover { background: var(--surface-hover); }
 
-  /* ---- Row 1: Camera (Left) + Active Print with 3D Preview (Right) ---- */
-  .row-top {
+  /* ---- 2-Column Zero-Scroll Studio Workspace ---- */
+  .workspace-grid {
+    flex: 1 1 auto;
+    min-height: 0;
     display: grid;
-    grid-template-columns: minmax(0, 1.38fr) minmax(340px, 1fr);
-    border-bottom: 1px solid var(--border);
+    grid-template-columns: minmax(0, 1.34fr) minmax(375px, 1fr);
+    overflow: hidden;
+  }
+
+  .col-left {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    border-right: 1px solid var(--border);
+    overflow: hidden;
+  }
+
+  .col-right {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    overflow-y: auto;
   }
 
   .zone {
-    padding: 16px 20px;
+    padding: 12px 16px;
     min-width: 0;
     display: flex;
     flex-direction: column;
   }
 
-  .zone-cam { border-right: 1px solid var(--border); }
+  .zone-cam {
+    flex: 1 1 auto;
+    min-height: 0;
+    padding: 11px 16px 9px;
+  }
+
+  .left-bottom {
+    display: grid;
+    grid-template-columns: minmax(0, 1.04fr) minmax(0, 1fr);
+    border-top: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+
+  .zone-div { border-right: 1px solid var(--border); }
+  .zone-sep { border-bottom: 1px solid var(--border); }
 
   .pane-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    margin-bottom: 12px;
+    gap: 8px;
+    margin-bottom: 8px;
     flex-wrap: wrap;
   }
 
   .pane-title {
     margin: 0;
-    font-size: 13.5px;
+    font-size: 13px;
     font-weight: 600;
     color: var(--fg);
     letter-spacing: -0.01em;
   }
 
-  .row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 
   /* Camera */
@@ -5641,7 +5986,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     border: 1px solid var(--border);
     border-radius: 6px;
     overflow: hidden;
-    aspect-ratio: 16 / 9;
+    flex: 1 1 auto;
+    min-height: 180px;
     width: 100%;
     display: flex;
     align-items: center;
@@ -5664,31 +6010,32 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     justify-content: center;
     gap: 8px;
     text-align: center;
-    padding: 20px;
+    padding: 16px;
     color: #9c9ca4;
-    font-size: 12.5px;
+    font-size: 12px;
   }
 
   .cam-foot {
-    margin-top: 8px;
+    margin-top: 6px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
     flex-wrap: wrap;
+    flex-shrink: 0;
   }
 
   /* Active Job + Real 3D Model Thumbnail */
   .job-hero {
     display: flex;
     align-items: center;
-    gap: 14px;
-    margin-bottom: 14px;
+    gap: 12px;
+    margin-bottom: 10px;
   }
 
   .job-thumb-box {
-    width: 92px;
-    height: 92px;
+    width: 72px;
+    height: 72px;
     border-radius: 6px;
     background: var(--bg);
     border: 1px solid var(--border);
@@ -5701,8 +6048,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   #jobThumb {
-    width: 84px;
-    height: 84px;
+    width: 66px;
+    height: 66px;
     object-fit: contain;
     display: none;
   }
@@ -5720,7 +6067,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   .job-file {
-    font-size: 13.5px;
+    font-size: 13px;
     font-weight: 600;
     color: var(--fg);
     overflow: hidden;
@@ -5729,8 +6076,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   .job-submeta {
-    margin-top: 3px;
-    font-size: 12px;
+    margin-top: 2px;
+    font-size: 11.5px;
     color: var(--fg-muted);
   }
 
@@ -5738,13 +6085,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     display: flex;
     align-items: baseline;
     justify-content: space-between;
-    gap: 10px;
-    margin-top: 10px;
-    margin-bottom: 6px;
+    gap: 8px;
+    margin-top: 6px;
+    margin-bottom: 4px;
   }
 
   .job-pct {
-    font-size: 24px;
+    font-size: 20px;
     font-weight: 650;
     letter-spacing: -0.025em;
     line-height: 1;
@@ -5767,38 +6114,29 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .job-stats {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 10px;
-    padding: 12px 0;
+    gap: 8px;
+    padding: 8px 0;
     border-top: 1px solid var(--border-subtle);
     border-bottom: 1px solid var(--border-subtle);
   }
 
-  .stat-k { font-size: 12px; color: var(--fg-muted); }
-  .stat-v { font-size: 13.5px; font-weight: 600; color: var(--fg); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .stat-k { font-size: 11px; color: var(--fg-muted); }
+  .stat-v { font-size: 13px; font-weight: 600; color: var(--fg); margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
   .job-controls {
     display: flex;
     align-items: center;
-    gap: 8px;
-    margin-top: 14px;
+    gap: 7px;
+    margin-top: 10px;
     flex-wrap: wrap;
   }
 
-  /* ---- Row 2: 3 Native Control Zones (Control | Filaments | Axis & Home) ---- */
-  .row-bottom {
-    display: grid;
-    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) minmax(0, 1.05fr);
-    flex: 1 1 auto;
-  }
-
-  .zone-div { border-right: 1px solid var(--border); }
-
-  /* Zone A: Thermal & Print Controls */
+  /* Thermal & Print Controls (Right Column Middle) */
   .thermals {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 16px;
-    padding-bottom: 14px;
+    gap: 14px;
+    padding-bottom: 10px;
     border-bottom: 1px solid var(--border-subtle);
   }
 
@@ -5806,21 +6144,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .thermal-top { display: flex; align-items: baseline; justify-content: space-between; gap: 4px; }
   .thermal-label { font-size: 12px; color: var(--fg-secondary); font-weight: 500; }
   .thermal-val {
-    font-size: 22px;
+    font-size: 19px;
     font-weight: 650;
     letter-spacing: -0.02em;
     color: var(--fg);
-    margin: 3px 0 6px;
+    margin: 2px 0 4px;
     line-height: 1.1;
   }
-  .thermal-val small { font-size: 12.5px; font-weight: 500; color: var(--fg-muted); margin-left: 1px; }
+  .thermal-val small { font-size: 12px; font-weight: 500; color: var(--fg-muted); margin-left: 1px; }
 
   .thermal-track {
     height: 3px;
     border-radius: 2px;
     background: var(--border);
     overflow: hidden;
-    margin-bottom: 8px;
+    margin-bottom: 6px;
   }
   .thermal-fill { height: 100%; width: 0%; transition: width 260ms ease; }
   .thermal-fill.nozzle { background: var(--thermal-hot); }
@@ -5833,8 +6171,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   input[type="number"] {
-    width: 64px;
-    padding: 4px 7px;
+    width: 60px;
+    padding: 3px 6px;
     border-radius: 4px;
     border: 1px solid var(--border);
     background: var(--input-bg);
@@ -5848,12 +6186,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    padding: 12px 4px;
+    gap: 8px;
+    padding: 8px 2px;
     border-bottom: 1px solid var(--border-subtle);
     flex-wrap: wrap;
   }
-  .ctrl-row:last-child { border-bottom: 0; padding-bottom: 4px; }
+  .ctrl-row:last-child { border-bottom: 0; padding-bottom: 2px; }
 
   .seg-group {
     display: inline-flex;
@@ -5865,9 +6203,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     border: 0;
     border-right: 1px solid var(--border);
     border-radius: 0;
-    padding: 5px 10px;
+    padding: 4px 9px;
     background: transparent;
     color: var(--fg-secondary);
+    font-size: 11.5px;
   }
   .seg-group button:last-child { border-right: 0; }
   .seg-group button:hover:not(:disabled) { background: var(--surface-hover); color: var(--fg); }
@@ -5876,20 +6215,82 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     color: var(--accent-fg);
   }
 
-  /* Zone B: Filaments (4 Real Kobra X Spools) */
+  /* Plate & Calibration Zone (Right Column Bottom) */
+  .plate-seg {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    overflow: hidden;
+    margin-bottom: 9px;
+  }
+  .plate-seg button {
+    border: 0;
+    border-right: 1px solid var(--border);
+    border-radius: 0;
+    padding: 5px 6px;
+    background: transparent;
+    color: var(--fg-secondary);
+    font-size: 11.5px;
+  }
+  .plate-seg button:last-child { border-right: 0; }
+  .plate-seg button:hover:not(:disabled) { background: var(--surface-hover); color: var(--fg); }
+  .plate-seg button.active {
+    background: var(--accent);
+    color: var(--accent-fg);
+  }
+
+  .calib-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .calib-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 6px 6px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--fg-secondary);
+    font-size: 11.5px;
+    font-weight: 550;
+    cursor: pointer;
+    user-select: none;
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+  }
+  .calib-toggle:hover { background: var(--surface-hover); color: var(--fg); }
+  .calib-toggle.active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent-text);
+  }
+  .calib-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--border);
+    flex-shrink: 0;
+  }
+  .calib-toggle.active .calib-dot { background: var(--accent-text); }
+
+  /* Filaments (4 Real Kobra X Spools — Clean, Modal-Edited) */
   .spools-grid {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 8px;
-    padding: 4px 0 8px;
+    gap: 6px;
+    padding: 2px 0 6px;
   }
 
   .spool-slot {
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 5px;
-    padding: 6px 4px;
+    gap: 3px;
+    padding: 5px 3px;
     border-radius: 6px;
     border: 1px solid transparent;
     cursor: pointer;
@@ -5899,17 +6300,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .spool-slot:hover { background: var(--surface-hover); }
   .spool-slot.selected { border-color: var(--accent); background: var(--accent-soft); }
 
-  .spool-svg { width: 48px; height: 58px; display: block; }
-  .spool-mat { font-size: 12px; font-weight: 600; color: var(--fg); }
+  .spool-svg { width: 42px; height: 50px; display: block; }
+  .spool-mat { font-size: 11.5px; font-weight: 600; color: var(--fg); }
   .spool-idx {
-    width: 20px;
-    height: 20px;
+    width: 18px;
+    height: 18px;
     border-radius: 50%;
     border: 1px solid var(--border);
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    font-size: 12px;
+    font-size: 11px;
     color: var(--fg-secondary);
     font-variant-numeric: tabular-nums;
   }
@@ -5922,23 +6323,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   .extruder-bar {
     margin-top: auto;
-    padding-top: 10px;
+    padding-top: 8px;
     border-top: 1px solid var(--border-subtle);
     display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .slot-editor {
-    display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 6px;
     flex-wrap: wrap;
   }
 
   input[type="color"] {
-    width: 30px;
-    height: 28px;
+    width: 34px;
+    height: 30px;
     padding: 2px;
     border-radius: 5px;
     border: 1px solid var(--border);
@@ -5947,7 +6343,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   select {
-    padding: 4px 8px;
+    padding: 5px 9px;
     border-radius: 5px;
     border: 1px solid var(--border);
     background-color: var(--input-bg);
@@ -5963,61 +6359,496 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .swatches {
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 7px;
     flex-wrap: wrap;
   }
 
   .swatch {
-    width: 18px;
-    height: 18px;
+    width: 22px;
+    height: 22px;
     padding: 0;
     border-radius: 50%;
-    border: 1px solid var(--border);
+    border: 1.5px solid var(--border);
     cursor: pointer;
     flex-shrink: 0;
   }
-  .swatch:hover { transform: scale(1.12); }
+  .swatch:hover { transform: scale(1.12); border-color: var(--fg); }
 
-  /* Zone C: Axis Movement & Home Pad */
+  /* Axis Movement & Home Pad (Compact) */
   .motion-grid {
     display: grid;
     grid-template-columns: 1fr auto;
-    gap: 16px;
+    gap: 12px;
     align-items: center;
-    margin-top: 6px;
+    margin-top: 2px;
   }
 
   .xy-pad {
     display: grid;
-    grid-template-columns: repeat(3, 44px);
-    grid-template-rows: repeat(3, 38px);
-    gap: 6px;
+    grid-template-columns: repeat(3, 40px);
+    grid-template-rows: repeat(3, 31px);
+    gap: 5px;
     justify-content: center;
   }
 
   .z-pad {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    width: 56px;
+    gap: 5px;
+    width: 52px;
   }
 
   .pad-btn {
     padding: 0;
-    height: 38px;
+    height: 31px;
     width: 100%;
-    font-size: 12px;
+    font-size: 11.5px;
     font-weight: 600;
   }
 
   .home-row {
-    margin-top: 12px;
-    padding-top: 10px;
+    margin-top: 8px;
+    padding-top: 7px;
     border-top: 1px solid var(--border-subtle);
     display: flex;
     align-items: center;
     gap: 6px;
     flex-wrap: wrap;
+  }
+
+  /* ---- Clickable Device Cards (Placa & Bocal in Left Rail) ---- */
+  .dev-cards {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .dev-card {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--fg);
+    text-align: left;
+    cursor: pointer;
+    transition: background 140ms ease, border-color 140ms ease;
+  }
+  .dev-card:hover { background: var(--surface-hover); border-color: var(--accent); }
+  .dev-card-meta { min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; }
+  .dev-card-lbl {
+    font-size: 11px;
+    color: var(--fg-muted);
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .dev-card-val {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--fg);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .dev-card-chev { color: var(--fg-muted); font-size: 15px; line-height: 1; flex-shrink: 0; }
+
+  /* ---- 3 Feature Nav Buttons under Print Controls ---- */
+  .ctrl-actions {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px dashed var(--border);
+  }
+  .ctrl-nav-btn {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 9px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--fg);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: left;
+    min-width: 0;
+  }
+  .ctrl-nav-btn:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--accent); }
+  .ctrl-nav-btn.has-active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-text); }
+  .ctrl-nav-btn span.lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ctrl-nav-btn span.chev { color: var(--fg-muted); font-size: 14px; flex-shrink: 0; }
+
+  /* ---- Circular Anycubic D-Pad + Z Pill + Extruder Column ---- */
+  .motion-wrap {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 4px;
+    flex: 1 1 auto;
+  }
+  .motion-left {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    flex: 1 1 auto;
+  }
+  .side-home-col {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .round-icon-btn {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    border-radius: 50%;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--accent-text);
+    font-size: 10.5px;
+    font-weight: 700;
+  }
+  .round-icon-btn:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--accent); }
+
+  .dpad-ring {
+    position: relative;
+    width: 118px;
+    height: 118px;
+    border-radius: 50%;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    flex-shrink: 0;
+    box-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.22);
+  }
+  .dpad-btn {
+    position: absolute;
+    background: transparent;
+    border: 0;
+    color: var(--fg-secondary);
+    font-size: 11px;
+    font-weight: 650;
+    padding: 0;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: color 120ms ease, background 120ms ease;
+  }
+  .dpad-btn:hover:not(:disabled) { color: var(--fg); background: var(--surface-hover); }
+  .dpad-up    { top: 2px; left: 32px; width: 52px; height: 34px; border-radius: 26px 26px 8px 8px; }
+  .dpad-down  { bottom: 2px; left: 32px; width: 52px; height: 34px; border-radius: 8px 8px 26px 26px; }
+  .dpad-left  { left: 2px; top: 32px; width: 34px; height: 52px; border-radius: 26px 8px 8px 26px; }
+  .dpad-right { right: 2px; top: 32px; width: 34px; height: 52px; border-radius: 8px 26px 26px 8px; }
+  .dpad-center {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    padding: 0;
+    background: var(--surface);
+    border: 1.5px solid var(--border);
+    color: var(--accent-text);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.24);
+  }
+  .dpad-center:hover:not(:disabled) { background: var(--accent); border-color: var(--accent); color: #ffffff; }
+
+  .z-pill {
+    display: flex;
+    flex-direction: column;
+    border-radius: 18px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    overflow: hidden;
+    width: 38px;
+    flex-shrink: 0;
+  }
+  .z-pill button {
+    border: 0;
+    border-bottom: 1px solid var(--border-subtle);
+    border-radius: 0;
+    background: transparent;
+    color: var(--fg-secondary);
+    height: 36px;
+    padding: 0;
+    font-size: 11px;
+    font-weight: 650;
+  }
+  .z-pill button:last-child { border-bottom: 0; }
+  .z-pill button:hover:not(:disabled) { background: var(--surface-hover); color: var(--fg); }
+  .z-pill button.z-home { color: var(--accent-text); }
+
+  .extruder-col {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding-left: 12px;
+    border-left: 1px dashed var(--border);
+    min-width: 68px;
+    flex-shrink: 0;
+  }
+  .extruder-title { font-size: 11px; font-weight: 600; color: var(--fg-secondary); margin-bottom: 1px; }
+  .extruder-btn {
+    width: 40px;
+    height: 28px;
+    padding: 0;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--fg);
+  }
+  .extruder-btn:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--accent); color: var(--accent-text); }
+  .extruder-head {
+    width: 32px;
+    height: 44px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* ---- Toggle Switches, Calibration Cards, Plate & Nozzle Cards ---- */
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 11px 13px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg);
+  }
+  .toggle-info { min-width: 0; flex: 1 1 auto; }
+  .toggle-title { font-size: 12.5px; font-weight: 600; color: var(--fg); display: flex; align-items: center; gap: 6px; }
+  .toggle-desc { font-size: 11.5px; color: var(--fg-muted); margin-top: 3px; line-height: 1.35; }
+
+  .switch {
+    position: relative;
+    display: inline-block;
+    width: 38px;
+    height: 22px;
+    flex-shrink: 0;
+    cursor: pointer;
+  }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute;
+    inset: 0;
+    background: var(--border);
+    border-radius: 22px;
+    transition: background 160ms ease;
+  }
+  .slider:before {
+    content: "";
+    position: absolute;
+    width: 16px;
+    height: 16px;
+    left: 3px;
+    top: 3px;
+    border-radius: 50%;
+    background: #ffffff;
+    transition: transform 160ms ease;
+  }
+  .switch input:checked + .slider { background: var(--accent); }
+  .switch input:checked + .slider:before { transform: translateX(16px); }
+
+  .calib-item {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 11px 13px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg);
+    cursor: pointer;
+    transition: border-color 140ms ease, background 140ms ease;
+  }
+  .calib-item:hover { background: var(--surface-hover); }
+  .calib-item.checked { border-color: var(--accent); background: var(--accent-soft); }
+  .calib-time {
+    display: inline-block;
+    padding: 1px 7px;
+    border-radius: 10px;
+    background: rgba(56, 139, 253, 0.16);
+    color: #58a6ff;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .calib-check {
+    width: 18px;
+    height: 18px;
+    accent-color: var(--accent);
+    margin-top: 2px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .plate-cards {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .plate-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    padding: 14px 10px;
+    border-radius: 10px;
+    border: 1.5px solid var(--border);
+    background: var(--bg);
+    color: var(--fg);
+    cursor: pointer;
+    text-align: center;
+    transition: border-color 140ms ease, background 140ms ease;
+  }
+  .plate-card:hover { background: var(--surface-hover); }
+  .plate-card.selected { border-color: var(--accent); background: var(--accent-soft); }
+  .plate-visual {
+    width: 96px;
+    height: 96px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    position: relative;
+  }
+  .plate-visual.textured { background: radial-gradient(circle at 30% 30%, #3a342c, #25221e); }
+  .plate-visual.cool     { background: linear-gradient(135deg, #567da8, #456a94); }
+  .plate-visual.smooth   { background: linear-gradient(135deg, #403e3c, #2b2928); }
+  .plate-name { font-size: 12px; font-weight: 600; line-height: 1.3; }
+
+  .nozzle-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .nozzle-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    padding: 10px 6px;
+    border-radius: 9px;
+    border: 1.5px solid var(--border);
+    background: var(--bg);
+    color: var(--fg);
+    cursor: pointer;
+    text-align: center;
+  }
+  .nozzle-card:hover { background: var(--surface-hover); }
+  .nozzle-card.selected { border-color: var(--accent); background: var(--accent-soft); }
+  .nozzle-card .nz-size { font-size: 12.5px; font-weight: 700; }
+  .nozzle-card .nz-mat  { font-size: 11px; color: var(--fg-secondary); }
+
+  .check-badge {
+    position: absolute;
+    top: 7px;
+    right: 7px;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: var(--accent);
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 700;
+    display: none;
+    align-items: center;
+    justify-content: center;
+  }
+  .plate-card.selected .check-badge,
+  .nozzle-card.selected .check-badge { display: flex; }
+
+  /* ---- Native Studio Modal (Filament Editor, Assist, AI, Calib, Plate, Nozzle, MQTT) ---- */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.58);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 1000;
+    padding: 16px;
+  }
+  .modal-backdrop.open { display: flex; }
+
+  .modal-card {
+    width: 100%;
+    max-width: 380px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+    overflow: hidden;
+  }
+  .modal-card.wide { max-width: 680px; }
+
+  .modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--sidebar);
+  }
+  .modal-head h3 {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--fg);
+  }
+
+  .modal-body {
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .modal-preview-row {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 10px 12px;
+    background: var(--bg);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+  }
+
+  .modal-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .modal-field label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--fg-secondary);
+  }
+
+  .modal-foot {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 10px 16px;
+    border-top: 1px solid var(--border-subtle);
+    background: var(--sidebar);
   }
 
   /* ---- Badges & Buttons ---- */
@@ -6160,11 +6991,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   @media (max-width: 1180px) {
-    .shell { grid-template-columns: 1fr; }
+    .shell { grid-template-columns: 1fr; height: auto; overflow: visible; }
+    .main { height: auto; overflow: visible; }
     .rail { border-right: 0; border-bottom: 1px solid var(--border); }
-    .row-top { grid-template-columns: 1fr; }
-    .zone-cam { border-right: 0; border-bottom: 1px solid var(--border); }
-    .row-bottom { grid-template-columns: 1fr; }
+    .workspace-grid { grid-template-columns: 1fr; overflow: visible; }
+    .col-left { border-right: 0; border-bottom: 1px solid var(--border); overflow: visible; }
+    .col-right { overflow: visible; }
+    .cam-wrap { aspect-ratio: 16 / 9; }
+    .left-bottom { grid-template-columns: 1fr; }
     .zone-div { border-right: 0; border-bottom: 1px solid var(--border); }
   }
 </style>
@@ -6214,14 +7048,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <span class="kv-v mono" id="devCn" title="">-</span>
         </div>
         <div class="kv-row">
-          <span class="kv-k">Placa</span>
-          <span class="kv-v" id="devBedType">PEI Texturizada</span>
-        </div>
-        <div class="kv-row">
-          <span class="kv-k">Bico</span>
-          <span class="kv-v" id="devNozzle">0.4 mm Aço End.</span>
-        </div>
-        <div class="kv-row">
           <span class="kv-k">Uso total</span>
           <span class="kv-v num" id="devUsage">-</span>
         </div>
@@ -6229,6 +7055,23 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <span class="kv-k">Sinal</span>
           <span class="kv-v num" id="lastMsg">-</span>
         </div>
+      </div>
+
+      <div class="dev-cards">
+        <button id="btnOpenPlate" type="button" class="dev-card" title="Configurações da mesa aquecida / placa">
+          <span class="dev-card-meta">
+            <span class="dev-card-lbl">Placa de impressão</span>
+            <span class="dev-card-val" id="devBedType">PEI Texturizada</span>
+          </span>
+          <span class="dev-card-chev">›</span>
+        </button>
+        <button id="btnOpenNozzle" type="button" class="dev-card" title="Configurações do bico">
+          <span class="dev-card-meta">
+            <span class="dev-card-lbl">Bocal</span>
+            <span class="dev-card-val" id="devNozzle">0.4mm Aço end.</span>
+          </span>
+          <span class="dev-card-chev">›</span>
+        </button>
       </div>
     </div>
 
@@ -6249,6 +7092,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <svg id="themeIcon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
           <span id="themeLabel">Claro</span>
         </button>
+      </div>
+      <div class="row-between">
+        <span class="muted">Diagnóstico</span>
+        <button id="btnOpenDiag" type="button" class="btn-sm ghost">MQTT</button>
       </div>
     </div>
   </aside>
@@ -6285,236 +7132,495 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="bar"><div id="uploadBar"></div></div>
     </div>
 
-    <!-- ROW 1: CAMERA + ACTIVE PRINT WITH 3D THUMBNAIL -->
-    <div class="row-top">
-      <section class="zone zone-cam">
-        <div class="pane-head">
-          <div class="row">
-            <h2 class="pane-title">Câmera</h2>
-            <span id="camBadge" class="badge off">Desligada</span>
-            <span class="muted num" id="camStats"></span>
-          </div>
-          <div class="row">
-            <button id="btnLight" type="button" class="btn-sm ghost" title="Ligar/Desligar luz da câmera">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2z"/></svg>
-              <span id="lightLabel">Luz</span>
-            </button>
-            <button id="btnCamStart" type="button" class="btn-sm primary">Iniciar</button>
-            <button id="btnCamReconnect" type="button" class="btn-sm">Reconectar</button>
-            <button id="btnCamStop" type="button" class="btn-sm ghost">Parar</button>
-            <button id="btnCamFs" type="button" class="btn-sm ghost" title="Tela cheia" aria-label="Expandir câmera em tela cheia">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
-            </button>
-          </div>
-        </div>
-
-        <div id="camStage" class="cam-wrap">
-          <video id="camVideo" autoplay muted playsinline></video>
-          <div id="camPlaceholder" class="cam-placeholder">
-            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
-            <span>Câmera desligada. Clique em <b>Iniciar</b> para abrir o vídeo ao vivo.</span>
-          </div>
-        </div>
-
-        <div class="cam-foot">
-          <span class="muted" id="camHint">Visualização via nuvem sem interferir na impressão ativa.</span>
-        </div>
-        <div id="camError"></div>
-      </section>
-
-      <section class="zone">
-        <div class="pane-head">
-          <h2 class="pane-title">Tarefa de impressão</h2>
-          <span id="printStateBadge" class="badge off"><span id="printState">Ociosa</span></span>
-        </div>
-
-        <div class="job-hero">
-          <div class="job-thumb-box">
-            <img id="jobThumb" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="Prévia 3D da peça em impressão">
-            <div id="jobThumbEmpty" class="job-thumb-empty">
-              <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
-            </div>
-          </div>
-          <div class="job-main">
-            <div id="file" class="job-file" title="">Nenhuma impressão ativa</div>
-            <div id="jobSubMeta" class="job-submeta">Aguardando trabalho</div>
-            <div class="job-pct-row">
-              <span class="muted" id="jobHint">Controles disponíveis durante impressão.</span>
-              <span class="job-pct num"><span id="progress">0</span>%</span>
-            </div>
-            <div class="bar"><div id="bar"></div></div>
-          </div>
-        </div>
-
-        <div class="job-stats">
-          <div>
-            <div class="stat-k">Camadas</div>
-            <div class="stat-v num" id="layer">-</div>
-          </div>
-          <div>
-            <div class="stat-k">Restante</div>
-            <div class="stat-v num" id="remaining">-</div>
-          </div>
-          <div>
-            <div class="stat-k">Término</div>
-            <div class="stat-v num" id="eta">-</div>
-          </div>
-          <div>
-            <div class="stat-k">Filamento</div>
-            <div class="stat-v num" id="jobWeight">-</div>
-          </div>
-        </div>
-
-        <div class="job-controls">
-          <button id="btnPause" type="button">Pausar</button>
-          <button id="btnResume" type="button" class="primary">Retomar</button>
-          <button id="btnStopPrint" type="button" class="danger">Parar</button>
-        </div>
-
-        <div id="controlConfirm" class="confirm" style="display:none">
-          <div id="controlConfirmText"></div>
-          <div class="row" style="margin-top:10px; justify-content:flex-end;">
-            <button id="controlConfirmCancel" type="button" class="btn-sm">Cancelar</button>
-            <button id="controlConfirmGo" type="button" class="btn-sm danger-solid">Parar impressão</button>
-          </div>
-        </div>
-      </section>
-    </div>
-
-    <!-- ROW 2: PRINT CONTROLS | 4 FILAMENTS | AXIS & HOME -->
-    <div class="row-bottom">
-      <!-- Zone A: Controle de Impressão -->
-      <section class="zone zone-div">
-        <div class="pane-head">
-          <h2 class="pane-title">Controle de impressão</h2>
-        </div>
-
-        <div class="thermals">
-          <div class="thermal-unit">
-            <div class="thermal-top">
-              <span class="thermal-label">Bocal</span>
-              <span class="muted num">Alvo <span id="nozzleTarget">-</span>°C</span>
-            </div>
-            <div class="thermal-val num"><span id="nozzle">-</span><small>°C</small></div>
-            <div class="thermal-track"><div id="nozzleGauge" class="thermal-fill nozzle"></div></div>
-            <div class="temp-set-row">
-              <input id="inNozzle" type="number" min="0" max="300" step="5" placeholder="°C" aria-label="Temperatura alvo do bocal">
-              <button id="btnSetNozzle" type="button" class="btn-sm">Definir</button>
-            </div>
-          </div>
-
-          <div class="thermal-unit">
-            <div class="thermal-top">
-              <span class="thermal-label">Mesa</span>
-              <span class="muted num">Alvo <span id="bedTarget">-</span>°C</span>
-            </div>
-            <div class="thermal-val num"><span id="bed">-</span><small>°C</small></div>
-            <div class="thermal-track"><div id="bedGauge" class="thermal-fill bed"></div></div>
-            <div class="temp-set-row">
-              <input id="inBed" type="number" min="0" max="110" step="5" placeholder="°C" aria-label="Temperatura alvo da mesa">
-              <button id="btnSetBed" type="button" class="btn-sm">Definir</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="ctrl-row">
-          <span class="secondary">Modo de velocidade</span>
-          <div class="seg-group" id="speedGroup">
-            <button type="button" data-speed="1">Silencioso</button>
-            <button type="button" data-speed="2" class="active">Padrão</button>
-            <button type="button" data-speed="3">Esporte</button>
-          </div>
-        </div>
-
-        <div class="ctrl-row">
-          <span class="secondary">Ventoinha <span id="fanDisplay" class="muted num"></span></span>
-          <div class="seg-group" id="fanGroup">
-            <button type="button" data-fan="0">0%</button>
-            <button type="button" data-fan="50">50%</button>
-            <button type="button" data-fan="100">100%</button>
-          </div>
-        </div>
-      </section>
-
-      <!-- Zone B: Gestão de Filamentos (4 Slots Kobra X) -->
-      <section class="zone zone-div">
-        <div class="pane-head">
-          <h2 class="pane-title">Gestão de materiais</h2>
-          <span class="muted" id="activeSlotLabel">Extrusora 4 canais</span>
-        </div>
-
-        <div id="spoolsGrid" class="spools-grid"></div>
-
-        <div class="extruder-bar">
-          <div class="slot-editor">
-            <span class="muted" id="extruderHint">Canal 1</span>
-            <input id="slotColorPicker" type="color" value="#ffffff" title="Escolher cor do filamento" aria-label="Cor do filamento">
-            <select id="slotMatSelect" aria-label="Tipo de filamento">
-              <option value="PLA">PLA</option>
-              <option value="PLA+">PLA+</option>
-              <option value="PLA Silk">PLA Silk</option>
-              <option value="PLA Matte">PLA Matte</option>
-              <option value="PETG">PETG</option>
-              <option value="TPU">TPU</option>
-              <option value="ABS">ABS</option>
-              <option value="ASA">ASA</option>
-            </select>
-            <button id="btnSaveSlot" type="button" class="btn-sm primary">Salvar cor</button>
-          </div>
-          <div class="row-between">
-            <div class="swatches" id="colorSwatches" aria-label="Cores rápidas"></div>
+    <!-- 2-COLUMN ZERO-SCROLL WORKSPACE -->
+    <div class="workspace-grid">
+      <!-- LEFT COLUMN: CAMERA + (FILAMENTS | MOTION) -->
+      <div class="col-left">
+        <section class="zone zone-cam">
+          <div class="pane-head">
             <div class="row">
-              <button id="btnFeed" type="button" class="btn-sm">Carregar</button>
-              <button id="btnRetract" type="button" class="btn-sm ghost">Recuar</button>
+              <h2 class="pane-title">Câmera</h2>
+              <span id="camBadge" class="badge off">Desligada</span>
+              <span class="muted num" id="camStats"></span>
+            </div>
+            <div class="row">
+              <button id="btnLight" type="button" class="btn-sm ghost" title="Ligar/Desligar luz da câmera">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2z"/></svg>
+                <span id="lightLabel">Luz</span>
+              </button>
+              <button id="btnCamStart" type="button" class="btn-sm primary">Iniciar</button>
+              <button id="btnCamReconnect" type="button" class="btn-sm">Reconectar</button>
+              <button id="btnCamStop" type="button" class="btn-sm ghost">Parar</button>
+              <button id="btnCamFs" type="button" class="btn-sm ghost" title="Tela cheia" aria-label="Expandir câmera em tela cheia">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+              </button>
             </div>
           </div>
-        </div>
-      </section>
 
-      <!-- Zone C: Mover Eixo & Home -->
-      <section class="zone">
-        <div class="pane-head">
-          <h2 class="pane-title">Mover eixo</h2>
-          <div class="seg-group" id="stepGroup">
-            <button type="button" data-step="1">1mm</button>
-            <button type="button" data-step="15" class="active">15mm</button>
-            <button type="button" data-step="50">50mm</button>
-          </div>
-        </div>
-
-        <div class="motion-grid">
-          <div class="xy-pad">
-            <div></div>
-            <button type="button" class="pad-btn" data-axis="2" data-dir="1" title="Y+">Y+</button>
-            <div></div>
-            <button type="button" class="pad-btn" data-axis="1" data-dir="0" title="X-">X-</button>
-            <button type="button" class="pad-btn primary" data-axis="4" data-dir="2" title="Home X, Y e Z">Home</button>
-            <button type="button" class="pad-btn" data-axis="1" data-dir="1" title="X+">X+</button>
-            <div></div>
-            <button type="button" class="pad-btn" data-axis="2" data-dir="0" title="Y-">Y-</button>
-            <div></div>
+          <div id="camStage" class="cam-wrap">
+            <video id="camVideo" autoplay muted playsinline></video>
+            <div id="camPlaceholder" class="cam-placeholder">
+              <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
+              <span>Câmera desligada. Clique em <b>Iniciar</b> para abrir o vídeo ao vivo.</span>
+            </div>
           </div>
 
-          <div class="z-pad">
-            <button type="button" class="pad-btn" data-axis="3" data-dir="1" title="Subir Z">Z+</button>
-            <button type="button" class="pad-btn" data-axis="3" data-dir="2" title="Home Z">Home Z</button>
-            <button type="button" class="pad-btn" data-axis="3" data-dir="0" title="Descer Z">Z-</button>
+          <div class="cam-foot">
+            <span class="muted" id="camHint">Visualização via nuvem sem interferir na impressão ativa.</span>
           </div>
-        </div>
+          <div id="camError"></div>
+        </section>
 
-        <div class="home-row">
-          <button type="button" class="btn-sm ghost" data-axis="1" data-dir="2">Home X</button>
-          <button type="button" class="btn-sm ghost" data-axis="2" data-dir="2">Home Y</button>
-          <span class="muted" id="motionHint" style="margin-left:auto;">Disponível quando parada</span>
+        <div class="left-bottom">
+          <!-- Gestão de Filamentos (4 Slots Kobra X — Modal Edit) -->
+          <section class="zone zone-div">
+            <div class="pane-head">
+              <h2 class="pane-title">Gestão de materiais</h2>
+              <span class="muted" id="activeSlotLabel">4 canais</span>
+            </div>
+
+            <div id="spoolsGrid" class="spools-grid"></div>
+
+            <div class="extruder-bar">
+              <span class="muted" style="font-size:11px;">Clique no filamento para selecionar</span>
+              <button id="btnEditSlot" type="button" class="btn-sm primary" title="Editar cor e material do filamento selecionado">Editar</button>
+            </div>
+          </section>
+
+          <!-- Mover Eixo (D-pad circular) + Extrusor -->
+          <section class="zone">
+            <div class="pane-head">
+              <h2 class="pane-title">Mover eixo</h2>
+              <div class="seg-group" id="stepGroup">
+                <button type="button" data-step="1">1mm</button>
+                <button type="button" data-step="15" class="active">15mm</button>
+                <button type="button" data-step="50">50mm</button>
+              </div>
+            </div>
+
+            <div class="motion-wrap">
+              <div class="motion-left">
+                <div class="side-home-col">
+                  <button type="button" class="round-icon-btn" data-axis="1" data-dir="2" title="Home X">HX</button>
+                  <button type="button" class="round-icon-btn" data-axis="2" data-dir="2" title="Home Y">HY</button>
+                </div>
+
+                <div class="dpad-ring" aria-label="Controle X e Y">
+                  <button type="button" class="dpad-btn dpad-up" data-axis="2" data-dir="1" title="Mover Y+">▲ Y</button>
+                  <button type="button" class="dpad-btn dpad-down" data-axis="2" data-dir="0" title="Mover Y-">▼ Y</button>
+                  <button type="button" class="dpad-btn dpad-left" data-axis="1" data-dir="0" title="Mover X-">◀ X</button>
+                  <button type="button" class="dpad-btn dpad-right" data-axis="1" data-dir="1" title="Mover X+">X ▶</button>
+                  <button type="button" class="dpad-center" data-axis="4" data-dir="2" title="Home todos os eixos (X, Y, Z)" aria-label="Home X Y Z">
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 10v10h14V10"/><path d="M9 20v-6h6v6"/></svg>
+                  </button>
+                </div>
+
+                <div class="z-pill" aria-label="Controle eixo Z">
+                  <button type="button" data-axis="3" data-dir="1" title="Subir Z">▲ Z</button>
+                  <button type="button" class="z-home" data-axis="3" data-dir="2" title="Home Z" aria-label="Home Z">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 10v10h14V10"/></svg>
+                  </button>
+                  <button type="button" data-axis="3" data-dir="0" title="Descer Z">▼ Z</button>
+                </div>
+              </div>
+
+              <div class="extruder-col">
+                <span class="extruder-title">Extrusor</span>
+                <button id="btnRetract" type="button" class="extruder-btn" title="Recuar filamento da extrusora" aria-label="Recuar filamento">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 7v7a4 4 0 0 0 8 0V5"/><polyline points="13 9 17 5 21 9"/></svg>
+                </button>
+                <div class="extruder-head" title="Cabeçote da extrusora">
+                  <svg width="30" height="44" viewBox="0 0 36 52" aria-hidden="true">
+                    <rect x="13" y="2" width="10" height="5" rx="1.5" fill="var(--fg-muted)"/>
+                    <rect x="4" y="7" width="28" height="36" rx="5" fill="var(--surface-active)" stroke="var(--border)" stroke-width="1.5"/>
+                    <rect x="9" y="13" width="18" height="20" rx="3" fill="#121214"/>
+                    <text id="extruderSlotNum" x="18" y="27" text-anchor="middle" fill="#ededef" font-size="11" font-weight="700" font-family="Segoe UI, sans-serif">1</text>
+                    <polygon points="13,43 23,43 18,50" fill="var(--fg-muted)"/>
+                  </svg>
+                </div>
+                <button id="btnFeed" type="button" class="extruder-btn" title="Carregar / Extrudar canal selecionado" aria-label="Carregar filamento">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 6h3a4 4 0 0 1 4 4v9"/><polyline points="11 15 15 19 19 15"/></svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="row-between" style="margin-top:6px;">
+              <span class="muted" id="motionHint" style="font-size:11px;">Disponível quando parada</span>
+            </div>
+          </section>
         </div>
-      </section>
+      </div>
+
+      <!-- RIGHT COLUMN: ACTIVE PRINT + PRINT CONTROLS + PLATE & CALIBRATION -->
+      <div class="col-right">
+        <!-- Tarefa de impressão -->
+        <section class="zone zone-sep">
+          <div class="pane-head">
+            <h2 class="pane-title">Tarefa de impressão</h2>
+            <span id="printStateBadge" class="badge off"><span id="printState">Ociosa</span></span>
+          </div>
+
+          <div class="job-hero">
+            <div class="job-thumb-box">
+              <img id="jobThumb" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="Prévia 3D da peça em impressão">
+              <div id="jobThumbEmpty" class="job-thumb-empty">
+                <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
+              </div>
+            </div>
+            <div class="job-main">
+              <div id="file" class="job-file" title="">Nenhuma impressão ativa</div>
+              <div id="jobSubMeta" class="job-submeta">Aguardando trabalho</div>
+              <div class="job-pct-row">
+                <span class="muted" id="jobHint">Controles disponíveis durante impressão.</span>
+                <span class="job-pct num"><span id="progress">0</span>%</span>
+              </div>
+              <div class="bar"><div id="bar"></div></div>
+            </div>
+          </div>
+
+          <div class="job-stats">
+            <div>
+              <div class="stat-k">Camadas</div>
+              <div class="stat-v num" id="layer">-</div>
+            </div>
+            <div>
+              <div class="stat-k">Restante</div>
+              <div class="stat-v num" id="remaining">-</div>
+            </div>
+            <div>
+              <div class="stat-k">Término</div>
+              <div class="stat-v num" id="eta">-</div>
+            </div>
+            <div>
+              <div class="stat-k">Filamento</div>
+              <div class="stat-v num" id="jobWeight">-</div>
+            </div>
+          </div>
+
+          <div class="job-controls">
+            <button id="btnPause" type="button">Pausar</button>
+            <button id="btnResume" type="button" class="primary">Retomar</button>
+            <button id="btnStopPrint" type="button" class="danger">Parar</button>
+          </div>
+
+          <div id="controlConfirm" class="confirm" style="display:none">
+            <div id="controlConfirmText"></div>
+            <div class="row" style="margin-top:8px; justify-content:flex-end;">
+              <button id="controlConfirmCancel" type="button" class="btn-sm">Cancelar</button>
+              <button id="controlConfirmGo" type="button" class="btn-sm danger-solid">Parar impressão</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Controle de impressão (abaixo da Tarefa de impressão) -->
+        <section class="zone zone-sep">
+          <div class="pane-head">
+            <h2 class="pane-title">Controle de impressão</h2>
+          </div>
+
+          <div class="thermals">
+            <div class="thermal-unit">
+              <div class="thermal-top">
+                <span class="thermal-label">Bocal</span>
+                <span class="muted num">Alvo <span id="nozzleTarget">-</span>°C</span>
+              </div>
+              <div class="thermal-val num"><span id="nozzle">-</span><small>°C</small></div>
+              <div class="thermal-track"><div id="nozzleGauge" class="thermal-fill nozzle"></div></div>
+              <div class="temp-set-row">
+                <input id="inNozzle" type="number" min="0" max="300" step="5" placeholder="°C" aria-label="Temperatura alvo do bocal">
+                <button id="btnSetNozzle" type="button" class="btn-sm">Definir</button>
+              </div>
+            </div>
+
+            <div class="thermal-unit">
+              <div class="thermal-top">
+                <span class="thermal-label">Mesa</span>
+                <span class="muted num">Alvo <span id="bedTarget">-</span>°C</span>
+              </div>
+              <div class="thermal-val num"><span id="bed">-</span><small>°C</small></div>
+              <div class="thermal-track"><div id="bedGauge" class="thermal-fill bed"></div></div>
+              <div class="temp-set-row">
+                <input id="inBed" type="number" min="0" max="110" step="5" placeholder="°C" aria-label="Temperatura alvo da mesa">
+                <button id="btnSetBed" type="button" class="btn-sm">Definir</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="ctrl-row">
+            <span class="secondary">Modo de velocidade</span>
+            <div class="seg-group" id="speedGroup">
+              <button type="button" data-speed="1">Silencioso</button>
+              <button type="button" data-speed="2" class="active">Padrão</button>
+              <button type="button" data-speed="3">Esporte</button>
+            </div>
+          </div>
+
+          <div class="ctrl-row">
+            <span class="secondary">Ventoinha <span id="fanDisplay" class="muted num"></span></span>
+            <div class="seg-group" id="fanGroup">
+              <button type="button" data-fan="0">0%</button>
+              <button type="button" data-fan="50">50%</button>
+              <button type="button" data-fan="100">100%</button>
+            </div>
+          </div>
+
+          <div class="ctrl-actions">
+            <button id="btnOpenAssist" type="button" class="ctrl-nav-btn" title="Assistência de impressão">
+              <span class="lbl">Assistência</span><span class="chev">›</span>
+            </button>
+            <button id="btnOpenAI" type="button" class="ctrl-nav-btn" title="Configurações de Detecção IA">
+              <span class="lbl">Detecção IA</span><span class="chev">›</span>
+            </button>
+            <button id="btnOpenCalib" type="button" class="ctrl-nav-btn" title="Calibração da impressora">
+              <span class="lbl">Calibração</span><span class="chev">›</span>
+            </button>
+          </div>
+          <div class="muted" id="calibHint" style="margin-top:8px; font-size:11px;">
+            Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.
+          </div>
+        </section>
+      </div>
     </div>
-
-    <details class="diag">
-      <summary>Diagnóstico MQTT (payloads brutos)</summary>
-      <pre id="raw">-</pre>
-    </details>
   </main>
+</div>
+
+<!-- MODAL: ASSISTÊNCIA DE IMPRESSÃO -->
+<div id="assistModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="assistModalTitle">
+  <div class="modal-card wide" style="max-width:540px;">
+    <div class="modal-head">
+      <h3 id="assistModalTitle">Assistência de impressão</h3>
+      <button id="assistModalClose" type="button" class="btn-sm ghost" aria-label="Fechar">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="toggle-row">
+        <div class="toggle-info">
+          <div class="toggle-title">Alerta de ruptura de filamento</div>
+          <div class="toggle-desc">Alerta e pausa a impressão ao detectar fim ou ruptura de filamento, evitando impressão vazia.</div>
+        </div>
+        <label class="switch"><input id="swRunout" type="checkbox"><span class="slider"></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-info">
+          <div class="toggle-title">Alerta de entupimento de filamento</div>
+          <div class="toggle-desc">Alerta e pausa a impressão ao detectar obstrução anormal do bocal, evitando impressão vazia.</div>
+        </div>
+        <label class="switch"><input id="swClog" type="checkbox"><span class="slider"></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-info">
+          <div class="toggle-title">Alimentação automática</div>
+          <div class="toggle-desc">Quando o filamento acabar, troca automaticamente para outro slot do mesmo tipo e cor para continuar a impressão.</div>
+        </div>
+        <label class="switch"><input id="swAutoFeed" type="checkbox"><span class="slider"></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-info">
+          <div class="toggle-title">Detecção de correia</div>
+          <div class="toggle-desc">Monitora o estado da correia e alerta ao detectar folga, deslizamento ou anomalias.</div>
+        </div>
+        <label class="switch"><input id="swBelt" type="checkbox"><span class="slider"></span></label>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button id="assistModalCancel" type="button" class="btn-sm">Cancelar</button>
+      <button id="btnSaveAssist" type="button" class="btn-sm primary">Salvar</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: CONFIGURAÇÕES DE DETECÇÃO IA -->
+<div id="aiModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="aiModalTitle">
+  <div class="modal-card" style="max-width:460px;">
+    <div class="modal-head">
+      <h3 id="aiModalTitle">Configurações de Detecção IA</h3>
+      <button id="aiModalClose" type="button" class="btn-sm ghost" aria-label="Fechar">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="toggle-row">
+        <div class="toggle-info">
+          <div class="toggle-title">Detecção de Espaguete</div>
+          <div class="toggle-desc">Monitora falhas de extrusão via câmera durante a impressão.</div>
+        </div>
+        <label class="switch"><input id="swAiSpaghetti" type="checkbox"><span class="slider"></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-info">
+          <div class="toggle-title">Detecção de Objetos Estranhos</div>
+          <div class="toggle-desc">Verifica a mesa antes de iniciar a impressão.</div>
+        </div>
+        <label class="switch"><input id="swAiForeign" type="checkbox"><span class="slider"></span></label>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button id="aiModalCancel" type="button" class="btn-sm">Cancelar</button>
+      <button id="btnSaveAI" type="button" class="btn-sm primary">Salvar</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: CALIBRAÇÃO -->
+<div id="calibModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="calibModalTitle">
+  <div class="modal-card" style="max-width:470px;">
+    <div class="modal-head">
+      <h3 id="calibModalTitle">Calibração</h3>
+      <button id="calibModalClose" type="button" class="btn-sm ghost" aria-label="Fechar">✕</button>
+    </div>
+    <div class="modal-body">
+      <label class="calib-item" id="rowCalibPid">
+        <div class="toggle-info">
+          <div class="toggle-title">PID Calibration <span class="calib-time">Tempo estimado 12min</span></div>
+          <div class="toggle-desc">Otimiza o controle de temperatura do bocal e da mesa para evitar flutuações.</div>
+        </div>
+        <input id="chkCalibPid" type="checkbox" class="calib-check" data-mins="12">
+      </label>
+      <label class="calib-item" id="rowCalibRes">
+        <div class="toggle-info">
+          <div class="toggle-title">Resonance Compensation <span class="calib-time">Tempo estimado 2min</span></div>
+          <div class="toggle-desc">Mede e compensa vibrações mecânicas (Input Shaper) para maior precisão e velocidade.</div>
+        </div>
+        <input id="chkCalibRes" type="checkbox" class="calib-check" data-mins="2">
+      </label>
+      <label class="calib-item" id="rowCalibLevel">
+        <div class="toggle-info">
+          <div class="toggle-title">Auto Leveling <span class="calib-time">Tempo estimado 5min</span></div>
+          <div class="toggle-desc">LeviQ 3.0 mede e compensa desvios da placa de impressão. Ativado automaticamente ao trocar a placa.</div>
+        </div>
+        <input id="chkCalibLevel" type="checkbox" class="calib-check" data-mins="5">
+      </label>
+      <label class="calib-item" id="rowCalibNoise">
+        <div class="toggle-info">
+          <div class="toggle-title">Active Noise Cancellation <span class="calib-time">Tempo estimado 16min</span></div>
+          <div class="toggle-desc">Medição ativa de ruído dos motores para reduzir barulho durante a impressão.</div>
+        </div>
+        <input id="chkCalibNoise" type="checkbox" class="calib-check" data-mins="16">
+      </label>
+      <div style="text-align:center; margin-top:2px;">
+        <div class="muted num" id="calibTotalMins" style="margin-bottom:8px;">Tempo estimado 0 minutos</div>
+        <button id="btnSaveCalib" type="button" class="primary" style="width:100%; padding:8px 14px; border-radius:20px;">Aplicar calibração no próximo envio</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: CONFIGURAÇÕES DA MESA AQUECIDA (PLACA) -->
+<div id="plateModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="plateModalTitle">
+  <div class="modal-card wide" style="max-width:540px;">
+    <div class="modal-head">
+      <h3 id="plateModalTitle">Configurações da mesa aquecida</h3>
+      <button id="plateModalClose" type="button" class="btn-sm ghost" aria-label="Fechar">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="plate-cards" id="plateCards">
+        <button type="button" class="plate-card" data-plate="Textured PEI Plate">
+          <span class="check-badge">✓</span>
+          <div class="plate-visual textured"></div>
+          <span class="plate-name">Textured PEI Build Plate</span>
+        </button>
+        <button type="button" class="plate-card" data-plate="Cool Plate">
+          <span class="check-badge">✓</span>
+          <div class="plate-visual cool"></div>
+          <span class="plate-name">Low-Temp Build Plate</span>
+        </button>
+        <button type="button" class="plate-card" data-plate="Smooth PEI Plate">
+          <span class="check-badge">✓</span>
+          <div class="plate-visual smooth"></div>
+          <span class="plate-name">Smooth Plate / Transfer Plate</span>
+        </button>
+      </div>
+      <div class="muted" style="font-size:11.5px;">Ao selecionar uma placa diferente da última calibrada, o <b>Auto Leveling</b> será ativado automaticamente na próxima impressão.</div>
+    </div>
+    <div class="modal-foot">
+      <button id="plateModalCancel" type="button" class="btn-sm">Cancelar</button>
+      <button id="btnSavePlate" type="button" class="btn-sm primary">Salvar</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: CONFIGURAÇÕES DO BICO -->
+<div id="nozzleModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="nozzleModalTitle">
+  <div class="modal-card wide" style="max-width:560px;">
+    <div class="modal-head">
+      <h3 id="nozzleModalTitle">Configurações do bico</h3>
+      <button id="nozzleModalClose" type="button" class="btn-sm ghost" aria-label="Fechar">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="nozzle-grid" id="nozzleCards">
+        <button type="button" class="nozzle-card" data-nz="0.4_hardened" data-label="0.4mm Aço end."><span class="check-badge">✓</span><span class="nz-size">0.4mm</span><span class="nz-mat">Aço endurecido</span></button>
+        <button type="button" class="nozzle-card" data-nz="0.6_hardened" data-label="0.6mm Aço end."><span class="check-badge">✓</span><span class="nz-size">0.6mm</span><span class="nz-mat">Aço endurecido</span></button>
+        <button type="button" class="nozzle-card" data-nz="0.8_hardened" data-label="0.8mm Aço end."><span class="check-badge">✓</span><span class="nz-size">0.8mm</span><span class="nz-mat">Aço endurecido</span></button>
+        <button type="button" class="nozzle-card" data-nz="0.2_brass" data-label="0.2mm Latão"><span class="check-badge">✓</span><span class="nz-size">0.2mm</span><span class="nz-mat">Latão</span></button>
+        <button type="button" class="nozzle-card" data-nz="0.25_brass" data-label="0.25mm Latão"><span class="check-badge">✓</span><span class="nz-size">0.25mm</span><span class="nz-mat">Latão</span></button>
+        <button type="button" class="nozzle-card" data-nz="0.4_brass" data-label="0.4mm Latão"><span class="check-badge">✓</span><span class="nz-size">0.4mm</span><span class="nz-mat">Latão</span></button>
+        <button type="button" class="nozzle-card" data-nz="0.6_brass" data-label="0.6mm Latão"><span class="check-badge">✓</span><span class="nz-size">0.6mm</span><span class="nz-mat">Latão</span></button>
+        <button type="button" class="nozzle-card" data-nz="0.8_brass" data-label="0.8mm Latão"><span class="check-badge">✓</span><span class="nz-size">0.8mm</span><span class="nz-mat">Latão</span></button>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button id="nozzleModalCancel" type="button" class="btn-sm">Cancelar</button>
+      <button id="btnSaveNozzle" type="button" class="btn-sm primary">Salvar</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: EDITAR FILAMENTO -->
+<div id="slotModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="slotModalTitle">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3 id="slotModalTitle">Editar Filamento — Canal 1</h3>
+      <button id="slotModalClose" type="button" class="btn-sm ghost" aria-label="Fechar">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="modal-preview-row">
+        <div id="slotModalPreview"></div>
+        <div style="flex:1; min-width:0;">
+          <div style="font-weight:600; font-size:13px;" id="slotModalSub">Canal 1</div>
+          <div class="muted num" id="slotModalHex" style="margin-top:2px;">#ffffff</div>
+        </div>
+      </div>
+
+      <div class="modal-field">
+        <label>Cores rápidas</label>
+        <div class="swatches" id="colorSwatches" aria-label="Cores rápidas"></div>
+      </div>
+
+      <div class="row-between">
+        <div class="modal-field" style="flex:0 0 auto;">
+          <label for="slotColorPicker">Cor personalizada</label>
+          <input id="slotColorPicker" type="color" value="#ffffff" aria-label="Cor personalizada do filamento">
+        </div>
+        <div class="modal-field" style="flex:1 1 auto;">
+          <label for="slotMatSelect">Material</label>
+          <select id="slotMatSelect" aria-label="Tipo de filamento">
+            <option value="PLA">PLA</option>
+            <option value="PLA+">PLA+</option>
+            <option value="PLA Silk">PLA Silk</option>
+            <option value="PLA Matte">PLA Matte</option>
+            <option value="PETG">PETG</option>
+            <option value="TPU">TPU</option>
+            <option value="ABS">ABS</option>
+            <option value="ASA">ASA</option>
+          </select>
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button id="slotModalCancel" type="button" class="btn-sm">Cancelar</button>
+      <button id="btnSaveSlot" type="button" class="btn-sm primary">Salvar</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: DIAGNÓSTICO MQTT -->
+<div id="diagModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="diagModalTitle">
+  <div class="modal-card wide">
+    <div class="modal-head">
+      <h3 id="diagModalTitle">Diagnóstico MQTT (payloads brutos)</h3>
+      <button id="diagModalClose" type="button" class="btn-sm ghost" aria-label="Fechar">✕</button>
+    </div>
+    <div class="modal-body">
+      <pre id="raw" style="max-height:360px; margin:0;">-</pre>
+    </div>
+  </div>
 </div>
 
 <!-- Hidden legacy watch DOM nodes kept off-screen so original bridge callbacks never throw -->
@@ -6611,7 +7717,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     if (!raw) return { text: "Ociosa", cls: "off" };
     var s = String(raw).toLowerCase();
     if (s === "busy" || s === "printing" || s === "print") return { text: "Imprimindo", cls: "ok" };
-    if (s === "paused" || s === "pause") return { text: "Pausada", cls: "warn" };
+    if (s === "paused" || s === "pause" || s === "pausing") return { text: "Pausada", cls: "warn" };
+    if (s.indexOf("filament") >= 0 || s.indexOf("color") >= 0 || s.indexOf("feed") >= 0 || s.indexOf("retract") >= 0 || s.indexOf("flush") >= 0 || s.indexOf("purg") >= 0 || s.indexOf("chang") >= 0 || s.indexOf("cut") >= 0 || s.indexOf("switch") >= 0) return { text: "Trocando cor", cls: "warn" };
+    if (s.indexOf("heat") >= 0) return { text: "Aquecendo", cls: "warn" };
+    if (s.indexOf("level") >= 0) return { text: "Nivelando", cls: "warn" };
+    if (s.indexOf("calib") >= 0) return { text: "Calibrando", cls: "warn" };
     if (s === "free" || s === "idle" || s === "ready") return { text: "Pronta", cls: "off" };
     if (s === "error" || s === "fault") return { text: "Erro", cls: "err" };
     return { text: raw, cls: "off" };
@@ -6649,30 +7759,94 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     ["#ff7f32", "Laranja"], ["#d62828", "Vermelho"], ["#1d63dc", "Azul"],
     ["#f2c94c", "Amarelo"], ["#c9a227", "Dourado"], ["#7f8c8d", "Cinza"], ["#e0569c", "Rosa"]
   ];
-  (function initSwatches() {
-    var box = $("colorSwatches");
-    if (!box) return;
-    QUICK_COLORS.forEach(function (pair) {
-      var b = document.createElement("button");
-      b.type = "button";
-      b.className = "swatch";
-      b.style.background = pair[0];
-      b.title = pair[1];
-      b.setAttribute("aria-label", "Cor " + pair[1]);
-      b.onclick = function () { $("slotColorPicker").value = pair[0]; };
-      box.appendChild(b);
-    });
-  })();
+  var lastSlots = [];
+  var lastPrefs = {
+    plate_type: "Textured PEI Plate",
+    plate_label: "PEI Texturizada",
+    plate_changed: false,
+    auto_leveling: false,
+    vibration_compensation: false,
+    flow_calibration: false
+  };
 
-  function syncSlotEditor(slots) {
-    var s = slots[selectedSlot];
-    if (!s) return;
-    if (s.rgb && !s.empty) $("slotColorPicker").value = rgbToHex(s.rgb);
+  function updateModalPreview() {
+    var hex = $("slotColorPicker").value || "#ffffff";
+    var rgb = hexToRgb(hex);
+    var mat = $("slotMatSelect").value || "PLA";
+    $("slotModalPreview").innerHTML = spoolSvg(rgb, false, false);
+    $("slotModalHex").textContent = hex.toUpperCase() + " · " + mat;
+  }
+
+  function openSlotModal(slotIdx) {
+    if (slotIdx !== undefined && slotIdx !== null) selectedSlot = slotIdx;
+    var s = lastSlots[selectedSlot];
+    var hex = (s && s.rgb && !s.empty) ? rgbToHex(s.rgb) : "#ffffff";
+    var mat = (s && !s.empty && s.material) ? s.material : "PLA";
+    $("slotColorPicker").value = hex;
     var sel = $("slotMatSelect");
-    var mat = (!s.empty && s.material) ? s.material : "PLA";
     var exists = Array.prototype.some.call(sel.options, function (o) { return o.value === mat; });
-    if (exists) sel.value = mat;
-    else sel.value = "PLA";
+    sel.value = exists ? mat : "PLA";
+    $("slotModalTitle").textContent = "Editar Filamento — Canal " + (selectedSlot + 1);
+    $("slotModalSub").textContent = "Canal " + (selectedSlot + 1) + (s && s.active ? " (ativo no bico)" : "");
+    updateModalPreview();
+    $("slotModal").classList.add("open");
+  }
+
+  function closeSlotModal() {
+    $("slotModal").classList.remove("open");
+  }
+
+  var pendingPlate = "Textured PEI Plate";
+  var pendingNozzleId = "0.4_hardened";
+  var pendingNozzleLabel = "0.4mm Aço end.";
+
+  function openModal(id) { $(id).classList.add("open"); }
+  function closeModal(id) { $(id).classList.remove("open"); }
+  function closeAllModals() {
+    ["slotModal", "diagModal", "assistModal", "aiModal", "calibModal", "plateModal", "nozzleModal"].forEach(closeModal);
+  }
+  function openDiagModal() { openModal("diagModal"); }
+  function closeDiagModal() { closeModal("diagModal"); }
+
+  function updateCalibSummary() {
+    var mins = 0;
+    [
+      ["chkCalibPid", "rowCalibPid"],
+      ["chkCalibRes", "rowCalibRes"],
+      ["chkCalibLevel", "rowCalibLevel"],
+      ["chkCalibNoise", "rowCalibNoise"]
+    ].forEach(function (pair) {
+      var chk = $(pair[0]);
+      var row = $(pair[1]);
+      if (row) row.classList.toggle("checked", !!(chk && chk.checked));
+      if (chk && chk.checked) mins += Number(chk.getAttribute("data-mins") || 0);
+    });
+    $("calibTotalMins").textContent = "Tempo estimado " + mins + " minutos";
+  }
+
+  function renderPrintPrefs(prefs) {
+    if (!prefs) return;
+    lastPrefs = prefs;
+    if (prefs.plate_label) set("devBedType", prefs.plate_label);
+    if (prefs.nozzle_label) set("devNozzle", prefs.nozzle_label);
+
+    var anyCalib = !!(prefs.auto_leveling || prefs.vibration_compensation || prefs.calib_pid || prefs.calib_noise);
+    var anyAI = !!(prefs.ai_spaghetti || prefs.ai_foreign);
+    var anyAssist = !!(prefs.assist_auto_feed);
+    $("btnOpenCalib").classList.toggle("has-active", anyCalib);
+    $("btnOpenAI").classList.toggle("has-active", anyAI);
+    $("btnOpenAssist").classList.toggle("has-active", anyAssist);
+
+    var hint = $("calibHint");
+    if (hint) {
+      if (prefs.auto_leveling && prefs.plate_changed) {
+        hint.textContent = "Placa alterada (" + (prefs.plate_label || "") + ") → Auto Leveling ativo para a próxima impressão.";
+      } else if (anyCalib) {
+        hint.textContent = "Calibração pré-impressão ativa para o próximo envio do OrcaSlicer.";
+      } else {
+        hint.textContent = "Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.";
+      }
+    }
   }
 
   function renderFilaments(fil) {
@@ -6683,6 +7857,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         return { index: i, number: i + 1, rgb: null, material: "Vazio", empty: true, active: false };
       });
     }
+    lastSlots = slots;
     var sig = JSON.stringify(slots) + "|" + selectedSlot;
     if (sig === lastSpoolsSig) return;
     lastSpoolsSig = sig;
@@ -6695,7 +7870,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       var btn = document.createElement("button");
       btn.type = "button";
       btn.className = "spool-slot" + (s.active ? " active-feed" : "") + (selectedSlot === s.index ? " selected" : "");
-      btn.title = s.empty ? ("Canal " + s.number + ": vazio") : ("Canal " + s.number + ": " + s.material + (s.active ? " (ativo no bico)" : ""));
+      btn.title = s.empty ? ("Canal " + s.number + ": vazio (clique para selecionar)") : ("Canal " + s.number + ": " + s.material + (s.active ? " (ativo no bico)" : ""));
       btn.innerHTML = spoolSvg(s.rgb, s.empty, s.active)
         + '<span class="spool-mat">' + (s.empty ? "Vazio" : s.material) + '</span>'
         + '<span class="spool-idx">' + s.number + '</span>';
@@ -6703,13 +7878,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         selectedSlot = s.index;
         lastSpoolsSig = "";
         renderFilaments(fil);
-        syncSlotEditor(slots);
         updateControlsState();
+      };
+      btn.ondblclick = function () {
+        selectedSlot = s.index;
+        openSlotModal(s.index);
       };
       grid.appendChild(btn);
     });
-    syncSlotEditor(slots);
-    $("activeSlotLabel").textContent = activeNum ? ("Canal " + activeNum + " ativo no bico") : "Extrusora 4 canais";
+    $("activeSlotLabel").textContent = activeNum ? ("Canal " + activeNum + " ativo") : "4 canais";
   }
 
   function updateControlsState() {
@@ -6752,10 +7929,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     document.querySelectorAll("[data-axis]").forEach(function (b) { b.disabled = !idleReady; });
     $("btnFeed").disabled = !idleReady;
     $("btnRetract").disabled = !idleReady;
+    $("btnEditSlot").disabled = !online;
     $("btnSaveSlot").disabled = !online;
-    $("motionHint").textContent = !online ? "Impressora offline"
-      : printing ? "Bloqueado durante impressão" : "Pronto para movimentar";
-    $("extruderHint").textContent = "Canal " + (selectedSlot + 1);
+    $("btnEditSlot").textContent = "Editar Canal " + (selectedSlot + 1);
+    var exNum = $("extruderSlotNum");
+    if (exNum) exNum.textContent = String(selectedSlot + 1);
+    $("motionHint").textContent = !online ? "Offline"
+      : printing ? "Bloqueado na impressão" : "Pronto";
   }
 
   function showControlConfirm(action) {
@@ -7062,6 +8242,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     renderBridge(d.bridge || {});
     renderUpload(d.upload || null);
     renderFilaments(d.filaments || {});
+    if (d.print_prefs) renderPrintPrefs(d.print_prefs);
     updateControlsState();
     updateCameraControls();
 
@@ -7246,13 +8427,164 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     };
   });
 
+  (function initSwatches() {
+    var box = $("colorSwatches");
+    if (!box) return;
+    QUICK_COLORS.forEach(function (pair) {
+      var b = document.createElement("button");
+      b.type = "button";
+      b.className = "swatch";
+      b.style.background = pair[0];
+      b.title = pair[1];
+      b.setAttribute("aria-label", "Cor " + pair[1]);
+      b.onclick = function () {
+        $("slotColorPicker").value = pair[0];
+        updateModalPreview();
+      };
+      box.appendChild(b);
+    });
+  })();
+
+  $("btnEditSlot").onclick = function () { openSlotModal(selectedSlot); };
+  $("slotModalClose").onclick = closeSlotModal;
+  $("slotModalCancel").onclick = closeSlotModal;
+  $("slotColorPicker").oninput = updateModalPreview;
+  $("slotMatSelect").onchange = updateModalPreview;
   $("btnSaveSlot").onclick = function () {
     var rgb = hexToRgb($("slotColorPicker").value);
     var mat = $("slotMatSelect").value || "PLA";
     B.postMessage({ type: "wb_set_slot", slot: selectedSlot, rgb: rgb, material: mat });
+    closeSlotModal();
   };
   $("btnFeed").onclick = function () { B.postMessage({ type: "wb_extruder", action: "feed", slot: selectedSlot }); };
   $("btnRetract").onclick = function () { B.postMessage({ type: "wb_extruder", action: "retract", slot: selectedSlot }); };
+
+  // Modal: Assistência de impressão
+  $("btnOpenAssist").onclick = function () {
+    $("swRunout").checked = lastPrefs.assist_runout !== false;
+    $("swClog").checked = lastPrefs.assist_clog !== false;
+    $("swAutoFeed").checked = !!lastPrefs.assist_auto_feed;
+    $("swBelt").checked = lastPrefs.assist_belt !== false;
+    openModal("assistModal");
+  };
+  $("assistModalClose").onclick = function () { closeModal("assistModal"); };
+  $("assistModalCancel").onclick = function () { closeModal("assistModal"); };
+  $("btnSaveAssist").onclick = function () {
+    B.postMessage({
+      type: "wb_set_print_prefs",
+      _section: "assist",
+      assist_runout: $("swRunout").checked,
+      assist_clog: $("swClog").checked,
+      assist_auto_feed: $("swAutoFeed").checked,
+      assist_belt: $("swBelt").checked
+    });
+    closeModal("assistModal");
+  };
+
+  // Modal: Detecção IA
+  $("btnOpenAI").onclick = function () {
+    $("swAiSpaghetti").checked = !!lastPrefs.ai_spaghetti;
+    $("swAiForeign").checked = !!lastPrefs.ai_foreign;
+    openModal("aiModal");
+  };
+  $("aiModalClose").onclick = function () { closeModal("aiModal"); };
+  $("aiModalCancel").onclick = function () { closeModal("aiModal"); };
+  $("btnSaveAI").onclick = function () {
+    B.postMessage({
+      type: "wb_set_print_prefs",
+      _section: "ai",
+      ai_spaghetti: $("swAiSpaghetti").checked,
+      ai_foreign: $("swAiForeign").checked
+    });
+    closeModal("aiModal");
+  };
+
+  // Modal: Calibração
+  $("btnOpenCalib").onclick = function () {
+    $("chkCalibPid").checked = !!lastPrefs.calib_pid;
+    $("chkCalibRes").checked = !!lastPrefs.vibration_compensation;
+    $("chkCalibLevel").checked = !!lastPrefs.auto_leveling;
+    $("chkCalibNoise").checked = !!lastPrefs.calib_noise;
+    updateCalibSummary();
+    openModal("calibModal");
+  };
+  $("calibModalClose").onclick = function () { closeModal("calibModal"); };
+  ["chkCalibPid", "chkCalibRes", "chkCalibLevel", "chkCalibNoise"].forEach(function (id) {
+    $(id).onchange = updateCalibSummary;
+  });
+  $("btnSaveCalib").onclick = function () {
+    B.postMessage({
+      type: "wb_set_print_prefs",
+      _section: "calib",
+      calib_pid: $("chkCalibPid").checked,
+      vibration_compensation: $("chkCalibRes").checked,
+      auto_leveling: $("chkCalibLevel").checked,
+      calib_noise: $("chkCalibNoise").checked
+    });
+    closeModal("calibModal");
+  };
+
+  // Modal: Placa de impressão
+  $("btnOpenPlate").onclick = function () {
+    pendingPlate = lastPrefs.plate_type || "Textured PEI Plate";
+    document.querySelectorAll("#plateCards .plate-card").forEach(function (c) {
+      c.classList.toggle("selected", c.getAttribute("data-plate") === pendingPlate);
+    });
+    openModal("plateModal");
+  };
+  document.querySelectorAll("#plateCards .plate-card").forEach(function (c) {
+    c.onclick = function () {
+      pendingPlate = c.getAttribute("data-plate");
+      document.querySelectorAll("#plateCards .plate-card").forEach(function (x) {
+        x.classList.toggle("selected", x === c);
+      });
+    };
+  });
+  $("plateModalClose").onclick = function () { closeModal("plateModal"); };
+  $("plateModalCancel").onclick = function () { closeModal("plateModal"); };
+  $("btnSavePlate").onclick = function () {
+    B.postMessage({ type: "wb_set_print_prefs", _section: "plate", plate_type: pendingPlate });
+    closeModal("plateModal");
+  };
+
+  // Modal: Configurações do bico
+  $("btnOpenNozzle").onclick = function () {
+    pendingNozzleId = lastPrefs.nozzle_id || "0.4_hardened";
+    pendingNozzleLabel = lastPrefs.nozzle_label || "0.4mm Aço end.";
+    document.querySelectorAll("#nozzleCards .nozzle-card").forEach(function (c) {
+      c.classList.toggle("selected", c.getAttribute("data-nz") === pendingNozzleId);
+    });
+    openModal("nozzleModal");
+  };
+  document.querySelectorAll("#nozzleCards .nozzle-card").forEach(function (c) {
+    c.onclick = function () {
+      pendingNozzleId = c.getAttribute("data-nz");
+      pendingNozzleLabel = c.getAttribute("data-label");
+      document.querySelectorAll("#nozzleCards .nozzle-card").forEach(function (x) {
+        x.classList.toggle("selected", x === c);
+      });
+    };
+  });
+  $("nozzleModalClose").onclick = function () { closeModal("nozzleModal"); };
+  $("nozzleModalCancel").onclick = function () { closeModal("nozzleModal"); };
+  $("btnSaveNozzle").onclick = function () {
+    B.postMessage({
+      type: "wb_set_print_prefs",
+      _section: "nozzle",
+      nozzle_id: pendingNozzleId,
+      nozzle_label: pendingNozzleLabel
+    });
+    closeModal("nozzleModal");
+  };
+
+  $("btnOpenDiag").onclick = openDiagModal;
+  $("diagModalClose").onclick = closeDiagModal;
+  ["slotModal", "diagModal", "assistModal", "aiModal", "calibModal", "plateModal", "nozzleModal"].forEach(function (id) {
+    $(id).onclick = function (e) { if (e.target === $(id)) closeModal(id); };
+  });
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape") closeAllModals();
+  });
 
   $("btnCamStart").onclick = camStart;
   $("btnCamReconnect").onclick = camStart;
@@ -7741,7 +9073,7 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
             self._post_status()
             return
 
-        if kind in ("wb_move_axis", "wb_set_temp", "wb_set_fan", "wb_set_speed", "wb_set_light", "wb_extruder", "wb_set_slot", "wb_refresh_all"):
+        if kind in ("wb_move_axis", "wb_set_temp", "wb_set_fan", "wb_set_speed", "wb_set_light", "wb_extruder", "wb_set_slot", "wb_refresh_all", "wb_set_print_prefs"):
             self._wb_command_async(kind, data)
             return
 
@@ -7786,6 +9118,8 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
                     ok, msg = wb_extruder(data.get("action"), data.get("slot", 0))
                 elif kind == "wb_set_slot":
                     ok, msg = wb_set_slot(data.get("slot", 0), data.get("rgb"), data.get("material", "PLA"))
+                elif kind == "wb_set_print_prefs":
+                    ok, msg = wb_set_print_prefs(data)
                 else:
                     ok, msg = False, "Comando desconhecido."
             except Exception as exc:

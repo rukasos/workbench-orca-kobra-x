@@ -2126,6 +2126,8 @@ class PluginState:
         with self.lock:
             upload = dict(self.upload or {})
             upload.update(fields)
+            if fields.get("done") and not upload.get("done_ts"):
+                upload["done_ts"] = _now()
             self.upload = upload
             return dict(upload)
 
@@ -2628,41 +2630,70 @@ class MqttService:
                     "ts": round(_now(), 1),
                 })
                 del STATE.recent_messages[:-10]
-                global _wb_mqtt_temp, _wb_mqtt_temp_ts, _wb_mqtt_fan, _wb_mqtt_light, _wb_mqtt_mcb, _wb_light_on, _wb_fan_pct
-                _hard_idle_words = {"free", "idle", "ready", "stop", "stopped", "cancel", "cancelled", "canceled"}
+                global _wb_mqtt_temp, _wb_mqtt_temp_ts, _wb_mqtt_fan, _wb_mqtt_light, _wb_mqtt_mcb, _wb_light_on, _wb_fan_pct, _wb_print_started_ts
+                _stop_words = {"stop", "stopped", "cancel", "cancelled", "canceled"}
+                _idle_words = {"free", "idle", "ready"}
                 _finish_words = {"complete", "completed", "finish", "finished"}
+                _sub_action_words = (
+                    "heat", "level", "flush", "purg", "clean", "wipe", "feed",
+                    "retract", "load", "unload", "color", "filament", "material",
+                    "calib", "check", "prepar", "cut", "switch", "extrud", "chang",
+                )
+                in_startup_grace = (_now() - _wb_print_started_ts) < 90.0
                 if "status/report" in topic:
                     STATE.status_payload = payload
                     st_val = _find([payload], ["state", "status", "print_status"])
                     st_low = str(st_val).strip().lower() if st_val is not None else ""
-                    if st_low in _hard_idle_words or st_low in _finish_words:
+                    if st_low in _stop_words:
                         STATE.print_payload = None
                         STATE.project = None
+                        _wb_print_started_ts = 0.0
+                    elif (st_low in _idle_words or st_low in _finish_words) and not in_startup_grace:
+                        # Do not wipe an active HTTP project on slow 5-min status heartbeats
+                        if not _project_active(STATE.project):
+                            STATE.print_payload = None
                 elif "print/report" in topic:
                     act_val = _find([payload], ["action"])
                     st_val = _find([payload], ["state", "print_status"])
                     act_low = str(act_val).strip().lower() if act_val is not None else ""
                     st_low = str(st_val).strip().lower() if st_val is not None else ""
                     p_pct = _progress_percent([payload])
-                    is_job_end = (
-                        act_low in _hard_idle_words
-                        or st_low in _hard_idle_words
-                        or act_low in _finish_words
-                        or (st_low in _finish_words and (p_pct is None or p_pct >= 99))
+                    is_sub_action = any(w in act_low for w in _sub_action_words)
+                    is_explicit_stop = (act_low in _stop_words) or (st_low in _stop_words)
+                    # Only treat "finished"/"complete" as full job end when progress >= 99%
+                    # (sub-routines like purge/heat/level emit state="finished" with p_pct=None!)
+                    is_real_finish = (
+                        (not is_sub_action)
+                        and (act_low in _finish_words or st_low in _finish_words)
+                        and (p_pct is not None and p_pct >= 99)
                     )
-                    if is_job_end:
+                    is_real_idle = (
+                        (not is_sub_action)
+                        and (not in_startup_grace)
+                        and (st_low in _idle_words)
+                        and (not _project_active(STATE.project))
+                    )
+                    if is_explicit_stop or is_real_finish or is_real_idle:
                         STATE.print_payload = None
-                        STATE.project = None
+                        if is_explicit_stop or is_real_finish:
+                            STATE.project = None
+                            _wb_print_started_ts = 0.0
                     else:
                         # Preserve last known job fields (progress/layer/filename/remain_time)
-                        # across transient sub-events like color change / feeding / flushing
+                        # across transient sub-events like color change / feeding / flushing / purging
                         if isinstance(payload, dict) and isinstance(STATE.print_payload, dict):
                             merged = dict(STATE.print_payload)
-                            merged.update(payload)
+                            # Never let a sub-action "finished" overwrite active print state
+                            for pk, pv in payload.items():
+                                if pk in ("state", "print_status") and str(pv or "").strip().lower() in (_finish_words | _idle_words) and (p_pct is None or p_pct < 99):
+                                    continue
+                                merged[pk] = pv
                             if isinstance(STATE.print_payload.get("data"), dict) and isinstance(payload.get("data"), dict):
                                 mdata = dict(STATE.print_payload["data"])
                                 for dk, dv in payload["data"].items():
                                     if dv is not None and dv != "":
+                                        if dk in ("state", "print_status") and str(dv).strip().lower() in (_finish_words | _idle_words) and (p_pct is None or p_pct < 99):
+                                            continue
                                         mdata[dk] = dv
                                 merged["data"] = mdata
                             STATE.print_payload = merged
@@ -3442,19 +3473,26 @@ def _print_in_progress(printer=None):
         payloads = [STATE.print_payload, STATE.status_payload]
         project = dict(STATE.project) if isinstance(STATE.project, dict) else None
 
-    IDLE_STATES = {"free", "idle", "ready", "stop", "stopped", "cancel", "cancelled", "canceled", "complete", "completed", "finish", "finished", "failed"}
+    STOP_STATES = {"stop", "stopped", "cancel", "cancelled", "canceled", "failed"}
+    IDLE_STATES = {"free", "idle", "ready", "complete", "completed", "finish", "finished"}
+    in_startup_grace = (_now() - _wb_print_started_ts) < 90.0
     age = round(_now() - last_message, 1) if last_message else None
     if connected and age is not None and age <= STALE_AFTER:
         if _live_print_running(payloads):
             return True
-        # Only trust MQTT "not running" as authoritative if state is explicitly idle/finished;
-        # during transient color-change / sub-action events, fall through to active cloud project check.
         live_state = _find(payloads, ["print_status", "state", "status"])
+        live_low = str(live_state).strip().lower() if live_state is not None else ""
         live_pct = _progress_percent(payloads)
         if live_pct is not None and live_pct >= 100:
             return False
-        if live_state is not None and str(live_state).strip().lower() in IDLE_STATES:
+        if live_low in STOP_STATES:
             return False
+        # Only trust passive "free/idle" if cloud project is NOT active and we aren't in start grace
+        if live_low in IDLE_STATES and not in_startup_grace and not _project_active(project):
+            return False
+
+    if in_startup_grace and not project:
+        return True
 
     if not project:
         return False
@@ -3462,13 +3500,10 @@ def _print_in_progress(printer=None):
     if status is None:
         return False
     progress = _metric_float(project.get("progress"))
-    if status == 1:
-        # "printing" only counts until it reaches 100%; a finished job keeps it.
-        return progress is None or progress < 100
     if status in ACTIVE_PROJECT_STATES:
-        # downloading/checking/preheating/slicing with nothing done yet is a job
-        # the cloud accepted but the printer never started.
-        return progress is not None and 0 < progress < 100
+        # 1=printing, 4=downloading, 5=checking, 6=preheating, 7=slicing:
+        # keep active even at progress=0 during heat/level/purge so UI & Stop never flicker out!
+        return progress is None or progress < 100
     return False
 
 
@@ -3771,6 +3806,11 @@ def start_print(file_id, printer_id=None, options=None):
             return False, "Start print request failed: %s" % exc
 
         if resp.get("code") == 1:
+            global _wb_print_started_ts
+            _wb_print_started_ts = _now()
+            with STATE.lock:
+                # Clear stale "free" status heartbeat so UI immediately shows the starting job
+                STATE.status_payload = None
             if isinstance(options, dict):
                 _get_wb_print_prefs()
                 with _wb_prefs_lock:
@@ -4410,36 +4450,60 @@ def control_print(action, confirmed=False):
             return False, "Could not check the current job: %s" % exc
 
         project = find_active_project(projects, printer_id)
+        if project is None and action == "stop":
+            # During early start / purging / calibrating, cloud may report a non-terminal status outside {1,4,5,6,7}
+            for cand in projects or []:
+                if _project_for_printer(cand, printer_id) and _project_status(cand) not in (2, 3):
+                    project = cand
+                    break
+        if project is None and action == "stop":
+            with STATE.lock:
+                cached_p = dict(STATE.project) if isinstance(STATE.project, dict) else None
+            if cached_p and cached_p.get("id"):
+                project = cached_p
         if project is None:
-            return False, "There is no active print job on this printer."
+            return False, "Nenhuma impressão ativa encontrada nesta impressora."
         project_id = _as_int(project.get("id"))
         if project_id is None:
-            return False, "The cloud did not return a project id for the active job."
+            return False, "A nuvem não retornou o ID da tarefa ativa."
 
         status = _project_status(project)
         paused = _project_paused(project)
         if action in ("pause", "resume") and status != PAUSE_RESUME_PROJECT_STATE:
-            return False, "Pause and resume are only available while the printer is printing."
+            return False, "Pausar e retomar só funcionam quando a impressão já começou."
         if action == "pause" and paused:
-            return False, "The print is already paused."
+            return False, "A impressão já está pausada."
         if action == "resume" and not paused:
-            return False, "The print is not paused."
+            return False, "A impressão não está pausada."
 
         body = _control_body(action, project_id, printer_id)
         try:
             resp = _http_json("POST", SEND_ORDER_PATH, body, token=token, timeout=30)
         except Exception as exc:
-            return False, "%s request failed: %s" % (CONTROL_VERBS[action], exc)
+            return False, "%s falhou: %s" % (CONTROL_VERBS[action], exc)
+        if resp.get("code") != 1 and action == "stop":
+            # Retry stop with explicit taskid data payload for newer Kobra X firmware
+            alt_body = dict(body)
+            alt_body["data"] = {"taskid": str(project_id)}
+            try:
+                resp2 = _http_json("POST", SEND_ORDER_PATH, alt_body, token=token, timeout=30)
+                if resp2.get("code") == 1:
+                    resp = resp2
+            except Exception:
+                pass
         if resp.get("code") != 1:
-            return False, "The printer rejected the %s request: %s" % (
-                action, resp.get("msg") or "code %s" % resp.get("code"))
+            return False, "A impressora rejeitou o comando (%s): %s" % (
+                action, resp.get("msg") or "código %s" % resp.get("code"))
 
         # Patch the cache immediately so the dashboard reflects the command
         # without waiting for the next HTTP refresh.
         with STATE.lock:
+            global _wb_print_started_ts
             current = STATE.project
             if action == "stop":
+                _wb_print_started_ts = 0.0
                 STATE.project = None
+                STATE.print_payload = None
                 STATE.project_ts = _now()
             elif isinstance(current, dict) and _as_int(current.get("id")) == project_id:
                 current = dict(current)
@@ -4448,11 +4512,11 @@ def control_print(action, confirmed=False):
                 STATE.project_ts = _now()
             STATE.project_error = ""
 
-        name = printer.get("name") or "the printer"
+        name = printer.get("name") or "a impressora"
         messages = {
-            "pause": "Pause requested for %s. The printer will pause the job." % name,
-            "resume": "Resume requested for %s. The printer will continue the job." % name,
-            "stop": "Stop requested for %s. The job will be cancelled." % name,
+            "pause": "Pausa solicitada em %s." % name,
+            "resume": "Retomada solicitada em %s." % name,
+            "stop": "Cancelamento enviado para %s." % name,
         }
         return True, messages[action]
     finally:
@@ -4474,6 +4538,7 @@ _wb_mqtt_fan = None
 _wb_mqtt_light = None
 _wb_mqtt_mcb = None
 _wb_slot_overrides = {}  # slot_index -> {"rgb": [r,g,b], "material": str, "ts": float}
+_wb_print_started_ts = 0.0
 _wb_printer_refresh_ts = 0.0
 WB_PREFS_PATH = os.path.join(PLUGIN_DIR, "wb_prefs.json")
 _wb_prefs_lock = threading.Lock()
@@ -4882,9 +4947,30 @@ def _send_wb_order(order_id, data=None, settings=None, use_project=False, str_or
 def wb_move_axis(axis, move_type, distance=0):
     if _print_in_progress():
         return False, "Movimentação bloqueada durante impressão ativa."
-    axis = int(axis)
     move_type = int(move_type)
     distance = int(distance or 0)
+    # "all" = Home all axes (XY then Z, both verified on Kobra X)
+    if str(axis).strip().lower() == "all":
+        ok_xy, msg_xy = _send_wb_order(
+            201,
+            data={"axis": 4, "move_type": 2, "distance": 0},
+            use_project=False,
+            str_order_id=True,
+        )
+        if not ok_xy:
+            return False, msg_xy
+        time.sleep(0.4)
+        ok_z, msg_z = _send_wb_order(
+            201,
+            data={"axis": 3, "move_type": 2, "distance": 0},
+            use_project=False,
+            str_order_id=True,
+        )
+        if not ok_z:
+            return False, msg_z
+        return True, "Início de todos os eixos (X, Y e Z) enviado."
+
+    axis = int(axis)
     ok, msg = _send_wb_order(
         201,
         data={"axis": axis, "move_type": move_type, "distance": distance},
@@ -4894,11 +4980,35 @@ def wb_move_axis(axis, move_type, distance=0):
     if not ok:
         return False, msg
     if move_type == 2:
-        names = {1: "X", 2: "Y", 3: "Z", 4: "todos os eixos"}
+        names = {1: "X", 2: "Y", 3: "Z", 4: "X e Y"}
         return True, "Home de %s enviado." % names.get(axis, "eixo")
     ax_names = {1: "X", 2: "Y", 3: "Z"}
     sign = "+" if move_type == 1 else "-"
     return True, "Movendo %s %s%d mm." % (ax_names.get(axis, "eixo"), sign, distance)
+
+
+def wb_unlock_motors():
+    """Release / disable stepper motors for manual movement (M84 equivalent)."""
+    if _print_in_progress():
+        return False, "Destravamento bloqueado durante impressão ativa."
+    # Try order 201 move_type=3 (stepper release) first, then fallback to order 202
+    ok, msg = _send_wb_order(
+        201,
+        data={"axis": 4, "move_type": 3, "distance": 0},
+        use_project=False,
+        str_order_id=True,
+    )
+    if ok:
+        return True, "Motores destravados para movimento manual."
+    ok2, msg2 = _send_wb_order(
+        202,
+        data={"axis": 4, "status": 0},
+        use_project=False,
+        str_order_id=True,
+    )
+    if ok2:
+        return True, "Motores destravados para movimento manual."
+    return False, "Não foi possível destravar motores: %s" % (msg2 or msg)
 
 
 def wb_set_temperature(nozzle_temp=None, bed_temp=None):
@@ -5172,6 +5282,11 @@ def build_status():
         job_settings = {}
     with STATE.lock:
         upload = dict(STATE.upload) if isinstance(STATE.upload, dict) else None
+        if upload and upload.get("done") and upload.get("ok") is not False:
+            done_ts = float(upload.get("done_ts") or 0.0)
+            if done_ts and (_now() - done_ts) >= 3.5:
+                STATE.upload = None
+                upload = None
 
     def one(keys, from_=None):
         return _find(from_ if from_ is not None else payloads, keys)
@@ -7483,6 +7598,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
             <div class="motion-wrap">
               <div class="motion-left">
+                <div class="side-home-col">
+                  <button type="button" class="round-icon-btn" data-axis="all" data-dir="2" title="Início de todos os eixos (X, Y e Z)" aria-label="Início de todos os eixos">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 10v10h14V10"/><path d="M9 20v-6h6v6"/></svg>
+                  </button>
+                  <button id="btnUnlockMotors" type="button" class="round-icon-btn" title="Movimento manual (Destravar motores)" aria-label="Movimento manual">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 11V6a2 2 0 0 0-4 0v4"/><path d="M14 10V4a2 2 0 0 0-4 0v6"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M6 14a6 6 0 0 0 12 0v-3"/><path d="M18 3l2 2-2 2"/></svg>
+                  </button>
+                </div>
+
                 <div class="dpad-ring" aria-label="Controle X e Y">
                   <button type="button" class="dpad-btn dpad-up" data-axis="2" data-dir="1" title="Mover Y+">▲ Y</button>
                   <button type="button" class="dpad-btn dpad-down" data-axis="2" data-dir="0" title="Mover Y-">▼ Y</button>
@@ -8212,6 +8336,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     // Motion / Home / Extruder only when IDLE (safety lock!)
     document.querySelectorAll("[data-axis]").forEach(function (b) { b.disabled = !idleReady; });
+    if ($("btnUnlockMotors")) $("btnUnlockMotors").disabled = !idleReady;
     $("btnFeed").disabled = !idleReady;
     $("btnRetract").disabled = !idleReady;
     $("btnEditSlot").disabled = !online;
@@ -8274,9 +8399,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     document.body.removeChild(area); done(ok);
   }
 
+  var uploadHideTimer = null;
   function renderUpload(up) {
     currentUpload = up || null;
     var box = $("uploadBox");
+    if (uploadHideTimer) { clearTimeout(uploadHideTimer); uploadHideTimer = null; }
     if (!up || (!up.phase && !up.done)) { box.style.display = "none"; return; }
     box.style.display = "block";
     var pct = (up.percent == null) ? 0 : Math.max(0, Math.min(100, up.percent));
@@ -8288,6 +8415,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       unlock: "Finalizando envio", start: "Iniciando impressão", done: "Envio concluído", error: "Falha no envio"
     };
     $("uploadPhase").textContent = (labels[up.phase] || "Processando") + (up.name ? (": " + up.name) : "");
+    if (up.done && up.ok !== false) {
+      uploadHideTimer = setTimeout(function () { box.style.display = "none"; }, 3000);
+    }
   }
 
   function renderPrinters(d) {
@@ -8715,11 +8845,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   document.querySelectorAll("[data-axis]").forEach(function (btn) {
     btn.onclick = function () {
-      var axis = Number(btn.getAttribute("data-axis"));
+      var rawAxis = btn.getAttribute("data-axis");
+      var axis = rawAxis === "all" ? "all" : Number(rawAxis);
       var dir = Number(btn.getAttribute("data-dir"));
       B.postMessage({ type: "wb_move_axis", axis: axis, move_type: dir, distance: dir === 2 ? 0 : moveStep });
     };
   });
+  if ($("btnUnlockMotors")) {
+    $("btnUnlockMotors").onclick = function () {
+      B.postMessage({ type: "wb_unlock_motors" });
+    };
+  }
 
   (function initSwatches() {
     var box = $("colorSwatches");
@@ -9700,7 +9836,7 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
             self._post_status()
             return
 
-        if kind in ("wb_move_axis", "wb_set_temp", "wb_set_fan", "wb_set_speed", "wb_set_light", "wb_extruder", "wb_set_slot", "wb_refresh_all", "wb_set_print_prefs"):
+        if kind in ("wb_move_axis", "wb_unlock_motors", "wb_set_temp", "wb_set_fan", "wb_set_speed", "wb_set_light", "wb_extruder", "wb_set_slot", "wb_refresh_all", "wb_set_print_prefs"):
             self._wb_command_async(kind, data)
             return
 
@@ -9809,6 +9945,12 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
                     time.sleep(1.5)
                     refresh_printer(force=True)
                     refresh_project(force=True)
+                    try:
+                        page._post_status()
+                    except Exception:
+                        pass
+                    time.sleep(3.0)
+                    refresh_project(force=True)
                 try:
                     page._post_status()
                 except Exception:
@@ -9860,6 +10002,8 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
                         ok, msg = False, "Nenhuma impressora selecionada."
                 elif kind == "wb_move_axis":
                     ok, msg = wb_move_axis(data.get("axis", 4), data.get("move_type", 2), data.get("distance", 0))
+                elif kind == "wb_unlock_motors":
+                    ok, msg = wb_unlock_motors()
                 elif kind == "wb_set_temp":
                     ok, msg = wb_set_temperature(data.get("nozzle"), data.get("bed"))
                 elif kind == "wb_set_fan":

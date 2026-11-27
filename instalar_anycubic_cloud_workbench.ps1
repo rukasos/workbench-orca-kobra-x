@@ -78,6 +78,7 @@ preset = {
     "host_type": "octoprint",
     "inherits": "Anycubic Kobra X 0.4 nozzle",
     "instantiation": "true",
+    "machine_max_acceleration_extruding": ["10000"],
     "name": preset_name,
     "print_host": "127.0.0.1:5766",
     "print_host_webui": "",

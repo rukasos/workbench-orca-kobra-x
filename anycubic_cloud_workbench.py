@@ -219,8 +219,9 @@ BUSY_STATE_SUBSTRINGS = (
 )
 
 # Print-task states from /work/project/getProjects. 1=printing, 2=complete,
-# 3=cancelled, 4=downloading, 5=checking, 6=preheating, 7=slicing.
-ACTIVE_PROJECT_STATES = {1, 4, 5, 6, 7}
+# 3=cancelled/stopped, 4=downloading, 5=checking, 6=preheating, 7=slicing,
+# 0/8/9/10/11=queued/calibrating/leveling/purging/changing filament on newer Kobra X fw.
+ACTIVE_PROJECT_STATES = {0, 1, 4, 5, 6, 7, 8, 9, 10, 11}
 PAUSE_RESUME_PROJECT_STATE = 1
 
 # Anycubic order IDs for the project control endpoint.
@@ -2631,7 +2632,7 @@ class MqttService:
                 })
                 del STATE.recent_messages[:-10]
                 global _wb_mqtt_temp, _wb_mqtt_temp_ts, _wb_mqtt_fan, _wb_mqtt_light, _wb_mqtt_mcb, _wb_light_on, _wb_fan_pct, _wb_print_started_ts
-                _stop_words = {"stop", "stopped", "cancel", "cancelled", "canceled"}
+                _stop_words = {"stop", "stopped", "stoped", "cancel", "cancelled", "canceled"}
                 _idle_words = {"free", "idle", "ready"}
                 _finish_words = {"complete", "completed", "finish", "finished"}
                 _sub_action_words = (
@@ -3434,21 +3435,28 @@ def upload_gcode_bytes(data, name, on_progress=None):
 # Start print (order 1, cloud file)
 # ============================================================================
 
-def _live_print_running(payloads):
-    """True when the live MQTT report shows a job running right now.
+def _find_first_payload(payloads, keys):
+    """Payload-first lookup: prefer any matching key in the fresher payload before falling back."""
+    for payload in payloads:
+        if payload is None:
+            continue
+        for key in keys:
+            for obj in _walk(payload):
+                if isinstance(obj, dict) and key in obj:
+                    value = obj.get(key)
+                    if value not in (None, "", [], {}):
+                        return value
+    return None
 
-    Only the printer's own live stream counts. A report that arrives after the
-    job ended keeps ``progress=100`` and often the finished file's name, and
-    the slower status heartbeat can still carry the previous job's snapshot, so
-    neither a completed percentage nor a stale file name is treated as a running
-    job: only a busy state, or a percentage that has started but not finished.
-    """
+
+def _live_print_running(payloads):
+    """True when the live MQTT report shows a job running right now."""
     progress = _progress_percent(payloads)
     # Finished job (progress >= 100) is never "running", regardless of state string.
     if progress is not None and progress >= 100:
         return False
-    IDLE_STATES = {"free", "idle", "ready", "stop", "stopped", "cancel", "cancelled", "canceled", "complete", "completed", "finish", "finished", "failed"}
-    state = _find(payloads, ["print_status", "state", "status"])
+    IDLE_STATES = {"free", "idle", "ready", "stop", "stopped", "stoped", "cancel", "cancelled", "canceled", "complete", "completed", "finish", "finished", "failed"}
+    state = _find_first_payload(payloads, ["print_status", "state", "status"])
     if state is not None and not isinstance(state, bool):
         s_low = str(state).strip().lower()
         if s_low in IDLE_STATES:
@@ -3459,51 +3467,45 @@ def _live_print_running(payloads):
 
 
 def _print_in_progress(printer=None):
-    """Is a job running right now, on the best evidence available?
-
-    When MQTT is connected and its report is fresh the printer's own stream is
-    authoritative. Otherwise only the cloud's project record counts, and only
-    when it shows work that has started and not finished: the cached printer
-    snapshot stays ``is_printing=2/busy`` long after a job has ended, so on its
-    own it is not evidence of anything.
-    """
+    """Is a job running right now, on the best evidence available?"""
     with STATE.lock:
         connected = STATE.mqtt_connected
         last_message = STATE.last_message_ts
-        payloads = [STATE.print_payload, STATE.status_payload]
+        print_payload = STATE.print_payload
+        status_payload = STATE.status_payload
+        payloads = [print_payload, status_payload]
         project = dict(STATE.project) if isinstance(STATE.project, dict) else None
 
-    STOP_STATES = {"stop", "stopped", "cancel", "cancelled", "canceled", "failed"}
+    STOP_STATES = {"stop", "stopped", "stoped", "cancel", "cancelled", "canceled", "failed"}
     IDLE_STATES = {"free", "idle", "ready", "complete", "completed", "finish", "finished"}
-    in_startup_grace = (_now() - _wb_print_started_ts) < 90.0
+    in_startup_grace = (_now() - _wb_print_started_ts) < 120.0
+    project_is_active = _project_active(project)
+    project_progress = _metric_float(project.get("progress")) if project else None
+    project_running = project_is_active and (project_progress is None or project_progress < 100)
+
     age = round(_now() - last_message, 1) if last_message else None
     if connected and age is not None and age <= STALE_AFTER:
         if _live_print_running(payloads):
             return True
-        live_state = _find(payloads, ["print_status", "state", "status"])
+        # Inspect fresh print_payload first; never let a stale status_payload override an active cloud project!
+        live_state = _find_first_payload([print_payload], ["print_status", "state", "status"])
         live_low = str(live_state).strip().lower() if live_state is not None else ""
-        live_pct = _progress_percent(payloads)
-        if live_pct is not None and live_pct >= 100:
+        live_pct = _progress_percent([print_payload])
+        if live_pct is not None and live_pct >= 100 and not in_startup_grace:
             return False
-        if live_low in STOP_STATES:
+        if live_low in STOP_STATES and not in_startup_grace:
             return False
-        # Only trust passive "free/idle" if cloud project is NOT active and we aren't in start grace
-        if live_low in IDLE_STATES and not in_startup_grace and not _project_active(project):
-            return False
+        if not project_running and not in_startup_grace:
+            # No active cloud project; check status_payload as fallback
+            st_state = _find_first_payload([status_payload], ["print_status", "state", "status"])
+            st_low = str(st_state).strip().lower() if st_state is not None else ""
+            if st_low in (STOP_STATES | IDLE_STATES):
+                return False
 
-    if in_startup_grace and not project:
+    if project_running:
         return True
-
-    if not project:
-        return False
-    status = _project_status(project)
-    if status is None:
-        return False
-    progress = _metric_float(project.get("progress"))
-    if status in ACTIVE_PROJECT_STATES:
-        # 1=printing, 4=downloading, 5=checking, 6=preheating, 7=slicing:
-        # keep active even at progress=0 during heat/level/purge so UI & Stop never flicker out!
-        return progress is None or progress < 100
+    if in_startup_grace:
+        return True
     return False
 
 
@@ -3806,11 +3808,14 @@ def start_print(file_id, printer_id=None, options=None):
             return False, "Start print request failed: %s" % exc
 
         if resp.get("code") == 1:
-            global _wb_print_started_ts
+            global _wb_print_started_ts, _wb_last_started_name
             _wb_print_started_ts = _now()
+            if isinstance(options, dict) and options.get("file_name"):
+                _wb_last_started_name = str(options.get("file_name"))
             with STATE.lock:
-                # Clear stale "free" status heartbeat so UI immediately shows the starting job
+                # Clear stale previous job/stop/free payloads so UI immediately shows the starting job
                 STATE.status_payload = None
+                STATE.print_payload = None
             if isinstance(options, dict):
                 _get_wb_print_prefs()
                 with _wb_prefs_lock:
@@ -4539,6 +4544,7 @@ _wb_mqtt_light = None
 _wb_mqtt_mcb = None
 _wb_slot_overrides = {}  # slot_index -> {"rgb": [r,g,b], "material": str, "ts": float}
 _wb_print_started_ts = 0.0
+_wb_last_started_name = ""
 _wb_printer_refresh_ts = 0.0
 WB_PREFS_PATH = os.path.join(PLUGIN_DIR, "wb_prefs.json")
 _wb_prefs_lock = threading.Lock()
@@ -5313,7 +5319,9 @@ def build_status():
     total_layers = _metric_int(
         job_one(["total_layers", "total_layer", "layer_count", "layers_total"]),
         minimum=1)
-    print_state = one(["print_status", "state", "status", "device_status"])
+    print_state = _find_first_payload([print_payload, job_settings, status_payload], ["print_status", "state", "status"])
+    if print_state is None:
+        print_state = one(["print_status", "state", "status", "device_status"])
     filename = job_one(["filename", "file_name", "gcode_name", "task_name", "model"])
     remaining = _metric_float(
         job_one(["remain_time", "remaining_time", "print_remain_time", "left_time"]))
@@ -5341,13 +5349,29 @@ def build_status():
             progress = round(job_progress, 1)
     if not filename and job_file:
         filename = job_file
+    if printing and not filename and _wb_last_started_name:
+        filename = _wb_last_started_name
+    if printing:
+        ps_low = str(print_state or "").strip().lower()
+        # Never display "Pronta" / "free" while an active print is preparing/heating/purging!
+        if ps_low in ("", "free", "idle", "ready", "1", "none", "stoped", "stopped"):
+            if job_paused:
+                print_state = "paused"
+            elif job_status == 4:
+                print_state = "downloading"
+            elif job_status == 6 or (nozzle is not None and nozzle_target and nozzle < nozzle_target - 4) or (bed is not None and bed_target and bed < bed_target - 3):
+                print_state = "heating"
+            elif (progress or 0) <= 0:
+                print_state = "purging"
+            else:
+                print_state = "printing"
     if not printing:
         progress = 0
         layer = None
         total_layers = None
         filename = ""
         remaining = None
-        if str(print_state or "").strip().lower() in ("busy", "printing", "print", "1"):
+        if str(print_state or "").strip().lower() in ("busy", "printing", "print", "1", "purging", "heating"):
             print_state = "free"
     if remaining is None:
         remaining = job_remaining
@@ -8127,7 +8151,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     var s = String(raw).toLowerCase();
     if (s === "busy" || s === "printing" || s === "print") return { text: "Imprimindo", cls: "ok" };
     if (s === "paused" || s === "pause" || s === "pausing") return { text: "Pausada", cls: "warn" };
-    if (s.indexOf("filament") >= 0 || s.indexOf("color") >= 0 || s.indexOf("feed") >= 0 || s.indexOf("retract") >= 0 || s.indexOf("flush") >= 0 || s.indexOf("purg") >= 0 || s.indexOf("chang") >= 0 || s.indexOf("cut") >= 0 || s.indexOf("switch") >= 0) return { text: "Trocando cor", cls: "warn" };
+    if (s.indexOf("filament") >= 0 || s.indexOf("color") >= 0 || s.indexOf("feed") >= 0 || s.indexOf("retract") >= 0 || s.indexOf("flush") >= 0 || s.indexOf("purg") >= 0 || s.indexOf("chang") >= 0 || s.indexOf("cut") >= 0 || s.indexOf("switch") >= 0 || s.indexOf("prepar") >= 0) return { text: "Purgando / Preparando", cls: "warn" };
+    if (s.indexOf("download") >= 0) return { text: "Baixando arquivo", cls: "warn" };
     if (s.indexOf("heat") >= 0) return { text: "Aquecendo", cls: "warn" };
     if (s.indexOf("level") >= 0) return { text: "Nivelando", cls: "warn" };
     if (s.indexOf("calib") >= 0) return { text: "Calibrando", cls: "warn" };
@@ -9933,6 +9958,7 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
                     res.get("file_id") or pending.get("file_id"),
                     printer_id=res.get("printer_id") or pending.get("printer_id"),
                     options={
+                        "file_name": pending.get("name") or "",
                         "auto_leveling": bool(res.get("auto_leveling")),
                         "vibration_compensation": bool(res.get("vibration_compensation")),
                         "camera_timelapse": bool(res.get("camera_timelapse")),

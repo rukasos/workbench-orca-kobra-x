@@ -2006,6 +2006,7 @@ class PluginState:
         self.watch_dir = DEFAULT_WATCH_DIR
         self.bridge_api_key = ""
         self.upload = None
+        self.pending_print = None
         self._state_mtime = 0
         self._load()
 
@@ -2093,6 +2094,27 @@ class PluginState:
             if not persistent:
                 self.notice, self.notice_error, self.notice_persistent = "", False, False
         return text, err, persistent
+
+    # ---- pending print confirmation ----------------------------------------
+
+    def set_pending_print(self, payload):
+        with self.lock:
+            self.pending_print = dict(payload) if isinstance(payload, dict) else None
+
+    def get_pending_print(self):
+        with self.lock:
+            return dict(self.pending_print) if isinstance(self.pending_print, dict) else None
+
+    def clear_pending_print(self):
+        with self.lock:
+            self.pending_print = None
+
+    def claim_pending_popup(self):
+        with self.lock:
+            if isinstance(self.pending_print, dict) and self.pending_print.get("popup_pending"):
+                self.pending_print["popup_pending"] = False
+                return dict(self.pending_print)
+            return None
 
     # ---- upload progress ---------------------------------------------------
 
@@ -3479,8 +3501,205 @@ def print_preflight(refresh=False):
     return True, ""
 
 
-def _start_print_body(file_id, printer_id):
+def _parse_hex_rgb(hex_str):
+    s = str(hex_str or "").strip().lstrip("#")
+    if len(s) >= 6:
+        try:
+            return [int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)]
+        except Exception:
+            pass
+    return [140, 140, 140]
+
+
+def _rgb_to_hex(rgb):
+    if isinstance(rgb, list) and len(rgb) >= 3:
+        return "#%02x%02x%02x" % (
+            max(0, min(255, int(rgb[0]))),
+            max(0, min(255, int(rgb[1]))),
+            max(0, min(255, int(rgb[2]))),
+        )
+    return "#8c8c8c"
+
+
+def _parse_gcode_metadata(gcode_bytes):
+    """Extract thumbnail, time, weight/length and used filament colors from G-code bytes."""
+    meta = {
+        "thumbnail": "",
+        "time_str": "",
+        "weight_g": None,
+        "length_m": None,
+        "filaments": [],
+    }
+    if not gcode_bytes:
+        return meta
+    try:
+        head = gcode_bytes[:360000].decode("utf-8", errors="ignore")
+        tail = gcode_bytes[-180000:].decode("utf-8", errors="ignore") if len(gcode_bytes) > 360000 else ""
+        text = head + "\n" + tail
+
+        # 1. Largest embedded PNG thumbnail
+        best_b64 = ""
+        best_area = 0
+        for m in re.finditer(
+            r";\s*thumbnail(?:_PNG)?\s+begin\s+(\d+)x(\d+)\s+\d+\r?\n(.*?);\s*thumbnail(?:_PNG)?\s+end",
+            head,
+            re.DOTALL | re.IGNORECASE,
+        ):
+            w, h = int(m.group(1)), int(m.group(2))
+            raw_b64 = re.sub(r"[^A-Za-z0-9+/=]", "", m.group(3))
+            if raw_b64 and len(raw_b64) <= 300000 and (w * h) >= best_area:
+                best_area = w * h
+                best_b64 = raw_b64
+        if best_b64:
+            meta["thumbnail"] = "data:image/png;base64," + best_b64
+
+        # 2. Estimated printing time
+        mt = re.search(r";\s*estimated printing time \(normal mode\)\s*=\s*(.+)", text, re.IGNORECASE)
+        if not mt:
+            mt = re.search(r";\s*total estimated time\s*[:=]\s*(.+)", text, re.IGNORECASE)
+        if mt:
+            meta["time_str"] = mt.group(1).strip()
+
+        # 3. Per-filament weight [g] & length [mm]
+        def _parse_num_list(pattern):
+            m = re.search(pattern, text, re.IGNORECASE)
+            if not m:
+                return []
+            parts = re.split(r"[,;\s]+", m.group(1).strip())
+            out = []
+            for p in parts:
+                try:
+                    out.append(float(p))
+                except Exception:
+                    pass
+            return out
+
+        used_g_list = _parse_num_list(r";\s*filament used \[g\]\s*=\s*([^\r\n]+)")
+        used_mm_list = _parse_num_list(r";\s*filament used \[mm\]\s*=\s*([^\r\n]+)")
+
+        total_g = None
+        mg = re.search(r";\s*total filament weight \[g\]\s*=\s*([0-9.]+)", text, re.IGNORECASE)
+        if mg:
+            total_g = round(float(mg.group(1)), 1)
+        elif used_g_list:
+            s_g = sum(x for x in used_g_list if x > 0)
+            if s_g > 0:
+                total_g = round(s_g, 1)
+        meta["weight_g"] = total_g
+
+        total_m = None
+        ml = re.search(r";\s*total filament length \[mm\]\s*=\s*([0-9.]+)", text, re.IGNORECASE)
+        if ml:
+            total_m = round(float(ml.group(1)) / 1000.0, 2)
+        elif used_mm_list:
+            s_mm = sum(x for x in used_mm_list if x > 0)
+            if s_mm > 0:
+                total_m = round(s_mm / 1000.0, 2)
+        meta["length_m"] = total_m
+
+        # 4. Filament colors & types
+        colors_hex = []
+        mc = re.search(r";\s*(?:filament_colour|extruder_colour)\s*=\s*([^\r\n]+)", text, re.IGNORECASE)
+        if mc:
+            colors_hex = [c.strip() for c in re.split(r"[;,]", mc.group(1).strip()) if c.strip()]
+
+        types = []
+        mtype = re.search(r";\s*filament_type\s*=\s*([^\r\n]+)", text, re.IGNORECASE)
+        if mtype:
+            types = [t.strip() for t in re.split(r"[;,]", mtype.group(1).strip()) if t.strip()]
+
+        # Determine which tool indexes (0..3) are actually used
+        used_indices = []
+        if used_g_list:
+            used_indices = [i for i, val in enumerate(used_g_list) if val > 0.001]
+        elif used_mm_list:
+            used_indices = [i for i, val in enumerate(used_mm_list) if val > 0.1]
+        if not used_indices:
+            used_indices = [0]
+
+        filaments = []
+        for idx in used_indices[:4]:
+            hx = colors_hex[idx] if idx < len(colors_hex) else "#8c8c8c"
+            rgb = _parse_hex_rgb(hx)
+            mat = types[idx] if idx < len(types) else "PLA"
+            g_val = round(used_g_list[idx], 1) if idx < len(used_g_list) else total_g
+            filaments.append({
+                "paint_index": idx,
+                "color": rgb,
+                "hex": _rgb_to_hex(rgb),
+                "material": mat or "PLA",
+                "grams": g_val,
+            })
+        meta["filaments"] = filaments
+    except Exception:
+        pass
+    return meta
+
+
+def _suggest_slot_mapping(gcode_filaments, printer_slots):
+    """Auto-match each G-code filament to the closest non-empty printer slot (0..3)."""
+    valid_slots = [s for s in (printer_slots or []) if isinstance(s, dict) and not s.get("empty") and isinstance(s.get("rgb"), list)]
+    mapping = []
+    used_slots = set()
+    for f in (gcode_filaments or []):
+        p_idx = int(f.get("paint_index", 0))
+        p_rgb = f.get("color") or [140, 140, 140]
+        p_mat = (f.get("material") or "PLA").upper()
+        best_slot = None
+        best_score = 1e18
+        for s in valid_slots:
+            s_idx = int(s.get("index", 0))
+            s_rgb = s.get("rgb") or [140, 140, 140]
+            dist = ((p_rgb[0] - s_rgb[0]) ** 2 + (p_rgb[1] - s_rgb[1]) ** 2 + (p_rgb[2] - s_rgb[2]) ** 2) ** 0.5
+            s_mat = (s.get("material") or "PLA").upper()
+            mat_penalty = 0.0 if (s_mat == p_mat or p_mat in s_mat or s_mat in p_mat) else 120.0
+            dup_penalty = 80.0 if s_idx in used_slots else 0.0
+            score = dist + mat_penalty + dup_penalty
+            if score < best_score:
+                best_score = score
+                best_slot = s_idx
+        if best_slot is None:
+            best_slot = max(0, min(3, p_idx))
+        used_slots.add(best_slot)
+        mapping.append(best_slot)
+    return mapping
+
+
+def _start_print_body(file_id, printer_id, options=None):
     prefs = _get_wb_print_prefs()
+    opts = options if isinstance(options, dict) else {}
+    auto_leveling = opts["auto_leveling"] if "auto_leveling" in opts else prefs.get("auto_leveling")
+    vibration = opts["vibration_compensation"] if "vibration_compensation" in opts else prefs.get("vibration_compensation")
+    flow_cal = opts["flow_calibration"] if "flow_calibration" in opts else prefs.get("flow_calibration")
+    timelapse = opts["camera_timelapse"] if "camera_timelapse" in opts else prefs.get("camera_timelapse")
+
+    ams_info = None
+    raw_map = opts.get("ams_box_mapping")
+    if isinstance(raw_map, list) and raw_map:
+        clean_map = []
+        for item in raw_map:
+            if not isinstance(item, dict):
+                continue
+            p_rgb = item.get("paint_color") or [140, 140, 140]
+            a_rgb = item.get("ams_color") or p_rgb
+            p_rgba = [int(p_rgb[0]), int(p_rgb[1]), int(p_rgb[2]), int(p_rgb[3]) if len(p_rgb) > 3 else 255]
+            a_rgba = [int(a_rgb[0]), int(a_rgb[1]), int(a_rgb[2]), int(a_rgb[3]) if len(a_rgb) > 3 else 255]
+            clean_map.append({
+                "paint_index": int(item.get("paint_index", 0)),
+                "ams_index": max(0, min(3, int(item.get("ams_index", 0)))),
+                "paint_color": p_rgba,
+                "ams_color": a_rgba,
+                "material_type": str(item.get("material_type") or "PLA"),
+            })
+        if clean_map:
+            ams_info = {
+                "use_ams": True,
+                "padding": 0,
+                "padding1": 0,
+                "padding2": 0,
+                "ams_box_mapping": clean_map,
+            }
+
     return {
         "order_id": 1,
         "printer_id": int(printer_id),
@@ -3491,10 +3710,10 @@ def _start_print_body(file_id, printer_id):
             "file_name": "",
             "task_settings": {
                 "ai_detect": 1 if (prefs.get("ai_spaghetti") or prefs.get("ai_foreign")) else 0,
-                "camera_timelapse": 0,
-                "auto_leveling": 1 if prefs.get("auto_leveling") else 0,
-                "vibration_compensation": 1 if prefs.get("vibration_compensation") else 0,
-                "flow_calibration": 1 if prefs.get("flow_calibration") else 0,
+                "camera_timelapse": 1 if timelapse else 0,
+                "auto_leveling": 1 if auto_leveling else 0,
+                "vibration_compensation": 1 if vibration else 0,
+                "flow_calibration": 1 if flow_cal else 0,
             },
             "file_id": int(file_id),
             "hollow_param": None,
@@ -3506,12 +3725,12 @@ def _start_print_body(file_id, printer_id):
             "slice_size": None,
             "template_id": 0,
         },
-        "ams_info": None,
+        "ams_info": ams_info,
         "settings": None,
     }
 
 
-def start_print(file_id, printer_id=None):
+def start_print(file_id, printer_id=None, options=None):
     """Start a cloud file with order 1. Returns ``(ok, message)``.
 
     The printer's current state is re-read first, so a job that started while
@@ -3543,7 +3762,7 @@ def start_print(file_id, printer_id=None):
         return False, "A print is already in progress. This plugin will not interrupt it."
 
     name = printer.get("name") or "the printer"
-    body = _start_print_body(file_id, printer.get("id"))
+    body = _start_print_body(file_id, printer.get("id"), options=options)
     last_message = ""
     for attempt in range(START_PRINT_RETRIES):
         try:
@@ -3552,8 +3771,15 @@ def start_print(file_id, printer_id=None):
             return False, "Start print request failed: %s" % exc
 
         if resp.get("code") == 1:
+            if isinstance(options, dict):
+                _get_wb_print_prefs()
+                with _wb_prefs_lock:
+                    for k in ("auto_leveling", "vibration_compensation", "flow_calibration", "camera_timelapse"):
+                        if k in options:
+                            _wb_print_prefs[k] = bool(options[k])
+                    _save_wb_print_prefs_locked()
             _on_print_started_prefs()
-            return True, "Print started on %s." % name
+            return True, "Impressão iniciada em %s." % name
         last_message = str(resp.get("msg") or "code %s" % resp.get("code"))
         if last_message.strip() != "No file found" or attempt == START_PRINT_RETRIES - 1:
             break
@@ -3932,8 +4158,23 @@ class _BridgeHandler(BaseHTTPRequestHandler):
                     with bridge.lock:
                         bridge.last_job = filename
 
+            gcode_meta = _parse_gcode_metadata(data) if print_it else None
             result = upload_gcode_bytes(data, filename, progress)
-            if print_it:
+            confirm_mode = bool(_get_wb_print_prefs().get("confirm_before_print", True))
+            if print_it and confirm_mode:
+                with STATE.lock:
+                    cur_printer = dict(STATE.printer or {})
+                STATE.set_pending_print({
+                    "file_id": result["file_id"],
+                    "name": result["name"],
+                    "printer_id": cur_printer.get("id"),
+                    "printer_name": cur_printer.get("name") or "Anycubic Kobra X",
+                    "meta": gcode_meta or {},
+                    "popup_pending": True,
+                    "created_ts": _now(),
+                })
+                message = "Arquivo %s enviado. Confirme canais e calibrações para iniciar." % result["name"]
+            elif print_it:
                 STATE.patch_upload(
                     name=result["name"], phase="start", percent=100,
                     done=False, ok=None, message="", file_id=result["file_id"])
@@ -3943,11 +4184,10 @@ class _BridgeHandler(BaseHTTPRequestHandler):
                         "Uploaded %s (cloud file #%s), but the print did not "
                         "start: %s" % (
                             result["name"], result["file_id"], message))
-
-            message = "Uploaded %s to Anycubic Cloud (file #%s)." % (
-                result["name"], result["file_id"])
-            if print_it:
                 message = "Uploaded %s and started printing (cloud file #%s)." % (
+                    result["name"], result["file_id"])
+            else:
+                message = "Uploaded %s to Anycubic Cloud (file #%s)." % (
                     result["name"], result["file_id"])
             STATE.patch_upload(
                 name=result["name"], phase="done", percent=100, done=True,
@@ -4233,6 +4473,7 @@ _wb_mqtt_temp_ts = 0.0
 _wb_mqtt_fan = None
 _wb_mqtt_light = None
 _wb_mqtt_mcb = None
+_wb_slot_overrides = {}  # slot_index -> {"rgb": [r,g,b], "material": str, "ts": float}
 _wb_printer_refresh_ts = 0.0
 WB_PREFS_PATH = os.path.join(PLUGIN_DIR, "wb_prefs.json")
 _wb_prefs_lock = threading.Lock()
@@ -4254,6 +4495,8 @@ def _default_wb_print_prefs():
         "auto_leveling": False,
         "vibration_compensation": False,
         "flow_calibration": False,
+        "camera_timelapse": False,
+        "confirm_before_print": True,
         "calib_pid": False,
         "calib_noise": False,
         "ai_spaghetti": False,
@@ -4488,6 +4731,7 @@ def _extract_filaments(printer, slice_param):
         loaded_slot = _as_int(box.get("loaded_slot"))
         raw_slots = box.get("slots") or []
         slots = []
+        now_ts = _now()
         for idx in range(4):
             s = raw_slots[idx] if idx < len(raw_slots) and isinstance(raw_slots[idx], dict) else {}
             rgb = s.get("color")
@@ -4497,11 +4741,26 @@ def _extract_filaments(printer, slice_param):
             # status 5 = loaded/present, 4 = empty/unloaded
             empty = (status == 4) or (not s) or (rgb[0] < 0)
             mat = (s.get("type") or "").strip() if not empty else ""
+            rgb_out = [int(rgb[0]), int(rgb[1]), int(rgb[2])] if not empty else None
+            mat_out = mat or ("Vazio" if empty else "PLA")
+
+            # Protect recently saved slot color/material from stale Anycubic Cloud REST cache
+            ov = _wb_slot_overrides.get(idx)
+            if isinstance(ov, dict):
+                if (not empty) and rgb_out == ov.get("rgb") and mat_out == ov.get("material"):
+                    _wb_slot_overrides.pop(idx, None)
+                elif (now_ts - float(ov.get("ts") or 0.0)) < 25.0:
+                    rgb_out = list(ov["rgb"])
+                    mat_out = ov["material"]
+                    empty = False
+                else:
+                    _wb_slot_overrides.pop(idx, None)
+
             slots.append({
                 "index": idx,
                 "number": idx + 1,
-                "rgb": [int(rgb[0]), int(rgb[1]), int(rgb[2])] if not empty else None,
-                "material": mat or ("Vazio" if empty else "PLA"),
+                "rgb": rgb_out,
+                "material": mat_out,
                 "empty": empty,
                 "active": (loaded_slot == idx) and not empty,
             })
@@ -4800,8 +5059,13 @@ def wb_set_slot(slot_index, rgb, material="PLA"):
     )
     if not ok:
         return False, msg
-    # Patch local cache immediately for instant UI feedback
+    # Patch local cache & optimistic override immediately for instant UI feedback
     with STATE.lock:
+        _wb_slot_overrides[slot_index] = {
+            "rgb": list(rgb_clean),
+            "material": material,
+            "ts": _now(),
+        }
         if isinstance(STATE.printer, dict):
             boxes = STATE.printer.get("multi_color_box")
             if isinstance(boxes, list) and boxes and isinstance(boxes[0], dict):
@@ -5118,6 +5382,10 @@ def build_status():
             "last_report": video_age,
         },
         "upload": upload,
+        "pending_print": (
+            {"file_id": p_pending.get("file_id"), "name": p_pending.get("name")}
+            if (p_pending := STATE.get_pending_print()) else None
+        ),
         "bridge": bridge_status(),
         "notice": notice,
         "notice_error": notice_error,
@@ -5865,21 +6133,27 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .banner-zone { padding: 0 16px; flex-shrink: 0; }
 
   #notice {
-    margin-top: 8px;
-    padding: 7px 11px;
-    border-radius: 5px;
+    position: fixed;
+    bottom: 14px;
+    right: 16px;
+    max-width: 420px;
+    z-index: 950;
+    padding: 8px 13px;
+    border-radius: 6px;
     font-size: 12px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    pointer-events: none;
     display: none;
   }
   #notice.info {
     display: block;
-    background: var(--accent-soft);
-    border: 1px solid rgba(0, 150, 136, 0.35);
+    background: var(--surface);
+    border: 1px solid rgba(0, 150, 136, 0.45);
     color: var(--accent-text);
   }
   #notice.error {
     display: block;
-    background: var(--danger-soft);
+    background: var(--surface);
     border: 1px solid var(--danger-border);
     color: var(--danger-text);
   }
@@ -7104,6 +7378,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <main class="main">
     <div class="banner-zone">
       <div id="notice" role="status" aria-live="polite"></div>
+      <div id="pendingPrintBar" style="display:none; margin-top:8px; padding:8px 12px; border-radius:6px; background:var(--accent-soft); border:1px solid rgba(0,150,136,0.4); align-items:center; justify-content:space-between; gap:10px;">
+        <div style="font-size:12px; color:var(--fg); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
+          <strong>Pronto para imprimir:</strong> <span id="pendingPrintName">-</span>
+        </div>
+        <div style="display:flex; gap:6px; flex-shrink:0;">
+          <button id="btnOpenPendingPrint" type="button" class="btn-sm primary">Iniciar impressão</button>
+          <button id="btnCancelPendingPrint" type="button" class="btn-sm ghost">Cancelar</button>
+        </div>
+      </div>
       <div class="muted" id="autoNote" style="display:none; margin-top:10px;">
         O monitoramento inicia automaticamente com a impressora selecionada.
       </div>
@@ -7200,11 +7483,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
             <div class="motion-wrap">
               <div class="motion-left">
-                <div class="side-home-col">
-                  <button type="button" class="round-icon-btn" data-axis="1" data-dir="2" title="Home X">HX</button>
-                  <button type="button" class="round-icon-btn" data-axis="2" data-dir="2" title="Home Y">HY</button>
-                </div>
-
                 <div class="dpad-ring" aria-label="Controle X e Y">
                   <button type="button" class="dpad-btn dpad-up" data-axis="2" data-dir="1" title="Mover Y+">▲ Y</button>
                   <button type="button" class="dpad-btn dpad-down" data-axis="2" data-dir="0" title="Mover Y-">▼ Y</button>
@@ -7684,12 +7962,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     if (!el) return;
     el.textContent = (value === null || value === undefined || value === "") ? "-" : value;
   }
+  var noticeTimer = null;
   function showNotice(text, isError) {
     var el = $("notice");
+    if (noticeTimer) { clearTimeout(noticeTimer); noticeTimer = null; }
     if (!text) { el.style.display = "none"; el.className = ""; el.textContent = ""; return; }
     el.textContent = text;
     el.className = isError ? "error" : "info";
     el.style.display = "block";
+    noticeTimer = setTimeout(function () {
+      el.style.display = "none";
+      el.className = "";
+      el.textContent = "";
+    }, isError ? 5000 : 2500);
   }
   function age(sec) {
     if (sec === null || sec === undefined) return "-";
@@ -8291,6 +8576,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     $("loginState").textContent = d.login ? (d.email || "Conta Anycubic") : "Desconectado";
     $("signinBlock").style.display = d.login ? "none" : "block";
+    var pp = d.pending_print;
+    var ppBar = $("pendingPrintBar");
+    if (ppBar) {
+      if (pp && pp.file_id) {
+        $("pendingPrintName").textContent = pp.name || ("Arquivo #" + pp.file_id);
+        ppBar.style.display = "flex";
+      } else {
+        ppBar.style.display = "none";
+      }
+    }
 
     var temps = d.temps || {};
     var nt = temps.nozzle_target != null ? temps.nozzle_target : prev.slice_nozzle_temp;
@@ -8342,7 +8637,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     if (d.mqtt && d.mqtt.error) showNotice(d.mqtt.error, true);
     else if (d.notice) showNotice(d.notice, !!d.notice_error);
-    else showNotice("", false);
 
     $("raw").textContent = d.raw && Object.keys(d.raw).length
       ? Object.keys(d.raw).map(function (k) { return "// " + k + "\\n" + d.raw[k]; }).join("\\n\\n")
@@ -8458,6 +8752,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   };
   $("btnFeed").onclick = function () { B.postMessage({ type: "wb_extruder", action: "feed", slot: selectedSlot }); };
   $("btnRetract").onclick = function () { B.postMessage({ type: "wb_extruder", action: "retract", slot: selectedSlot }); };
+  if ($("btnOpenPendingPrint")) $("btnOpenPendingPrint").onclick = function () { B.postMessage({ type: "wb_open_start_dialog" }); };
+  if ($("btnCancelPendingPrint")) $("btnCancelPendingPrint").onclick = function () { B.postMessage({ type: "wb_cancel_pending_print" }); };
 
   // Modal: Assistência de impressão
   $("btnOpenAssist").onclick = function () {
@@ -8802,6 +9098,322 @@ LOGIN_DIALOG_HTML = """<!DOCTYPE html>
 </html>
 """
 
+START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<style>
+  :root {
+    --bg: #1c1c1e;
+    --surface: #232325;
+    --surface-2: #2b2b2e;
+    --border: #36363a;
+    --fg: #ededef;
+    --fg-muted: #9898a0;
+    --accent: #00796b;
+    --accent-hover: #00897b;
+    --accent-soft: rgba(0, 150, 136, 0.16);
+    --danger: #e57373;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 16px 18px;
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 13px; color: var(--fg); background: var(--bg);
+    user-select: none;
+  }
+  .head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 12px; }
+  .head-label { font-size: 12px; color: var(--fg-muted); flex-shrink: 0; }
+  .head-name {
+    font-size: 13px; font-weight: 600; color: var(--fg);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .preview-box {
+    position: relative; height: 170px; border-radius: 8px;
+    background: linear-gradient(180deg, #2a2d34 0%, #202227 100%);
+    border: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: center;
+    overflow: hidden; margin-bottom: 12px;
+  }
+  .preview-box img { max-width: 100%; max-height: 158px; object-fit: contain; display: none; }
+  .preview-empty { color: var(--fg-muted); font-size: 12px; }
+  .preview-printer {
+    position: absolute; top: 8px; left: 10px;
+    font-size: 11px; color: rgba(237,237,239,0.78);
+    background: rgba(0,0,0,0.35); padding: 2px 7px; border-radius: 4px;
+  }
+  .preview-stats {
+    position: absolute; left: 10px; bottom: 10px;
+    background: rgba(24,24,27,0.86); border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 6px; padding: 6px 10px;
+    display: flex; flex-direction: column; gap: 3px; font-size: 11.5px;
+  }
+  .stat-line { display: flex; align-items: center; gap: 6px; color: var(--fg); }
+  .stat-line span { color: var(--fg-muted); }
+
+  .sec-title {
+    font-size: 11.5px; font-weight: 600; color: var(--fg-muted);
+    text-transform: uppercase; letter-spacing: 0.4px; margin: 10px 0 6px;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .printer-slots-strip { display: inline-flex; align-items: center; gap: 5px; }
+  .mini-slot {
+    width: 15px; height: 15px; border-radius: 4px;
+    border: 1px solid rgba(255,255,255,0.22);
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 9px; font-weight: 700; color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,0.7);
+  }
+  .mini-slot.empty { background: transparent; border-style: dashed; color: var(--fg-muted); text-shadow: none; }
+
+  .map-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 8px; margin-bottom: 12px;
+  }
+  .map-card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 7px; overflow: hidden;
+  }
+  .map-top {
+    padding: 7px 10px; display: flex; align-items: center; justify-content: space-between;
+    font-size: 12px; font-weight: 600;
+  }
+  .map-top small { font-weight: 500; opacity: 0.85; font-size: 11px; }
+  .map-bottom {
+    padding: 6px 8px; background: var(--surface-2);
+    display: flex; align-items: center; gap: 6px;
+  }
+  .map-dot {
+    width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0;
+    border: 1px solid rgba(255,255,255,0.3);
+  }
+  .map-bottom select {
+    flex: 1; background: var(--bg); color: var(--fg);
+    border: 1px solid var(--border); border-radius: 4px;
+    padding: 4px 6px; font-size: 12px; outline: none; cursor: pointer;
+  }
+  .map-bottom select:focus { border-color: var(--accent); }
+
+  .checks-grid {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 14px;
+  }
+  .chk-card {
+    display: flex; align-items: center; gap: 8px;
+    padding: 8px 10px; border-radius: 6px;
+    background: var(--surface); border: 1px solid var(--border);
+    cursor: pointer; font-size: 12.5px; color: var(--fg);
+  }
+  .chk-card:hover { border-color: #4d4d54; }
+  .chk-card input { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; margin: 0; }
+
+  .footer {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; padding-top: 10px; border-top: 1px solid var(--border);
+  }
+  .remember-chk {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 11.5px; color: var(--fg-muted); cursor: pointer;
+  }
+  .remember-chk input { accent-color: var(--accent); margin: 0; }
+  .actions { display: flex; gap: 8px; }
+  button {
+    padding: 7px 16px; border-radius: 6px; font-size: 12.5px; font-weight: 500;
+    cursor: pointer; border: 1px solid var(--border);
+    background: var(--surface); color: var(--fg);
+  }
+  button:hover { background: var(--surface-2); }
+  button.primary {
+    background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600;
+  }
+  button.primary:hover { background: var(--accent-hover); }
+</style>
+</head>
+<body>
+  <div class="head">
+    <span class="head-label">Tarefa de impressão:</span>
+    <span id="jobName" class="head-name">-</span>
+  </div>
+
+  <div class="preview-box">
+    <span id="printerBadge" class="preview-printer">Anycubic Kobra X</span>
+    <img id="thumbImg" alt="Prévia 3D">
+    <span id="thumbEmpty" class="preview-empty">Sem miniatura 3D no G-code</span>
+    <div id="previewStats" class="preview-stats" style="display:none;">
+      <div id="statTime" class="stat-line"></div>
+      <div id="statMat" class="stat-line"></div>
+    </div>
+  </div>
+
+  <div class="sec-title">
+    <span>Mapeamento de filamentos</span>
+    <span id="printerStrip" class="printer-slots-strip" title="Canais carregados na impressora"></span>
+  </div>
+  <div id="mapGrid" class="map-grid"></div>
+
+  <div class="sec-title"><span>Pré-impressão e calibração</span></div>
+  <div class="checks-grid">
+    <label class="chk-card"><input id="chkLevel" type="checkbox"><span>Nivelamento da mesa</span></label>
+    <label class="chk-card"><input id="chkRes" type="checkbox"><span>Compensação de Ressonância</span></label>
+    <label class="chk-card"><input id="chkTimelapse" type="checkbox"><span>Timelapse</span></label>
+    <label class="chk-card"><input id="chkFlow" type="checkbox"><span>Calibração de Fluxo</span></label>
+  </div>
+
+  <div class="footer">
+    <label class="remember-chk">
+      <input id="chkConfirm" type="checkbox" checked>
+      <span>Sempre abrir esta tela ao imprimir</span>
+    </label>
+    <div class="actions">
+      <button id="btnCancel" type="button">Cancelar</button>
+      <button id="btnStart" type="button" class="primary">Iniciar impressão</button>
+    </div>
+  </div>
+
+<script>
+(function () {
+  var PAYLOAD = __START_PRINT_PAYLOAD__;
+  var orca = window.orca;
+  var slots = (PAYLOAD.printer_slots || []);
+  var fils = (PAYLOAD.filaments || []);
+  var suggested = (PAYLOAD.suggested || []);
+
+  function rgbStr(rgb) {
+    if (!rgb || rgb.length < 3) return "#777777";
+    return "rgb(" + rgb[0] + "," + rgb[1] + "," + rgb[2] + ")";
+  }
+  function textOnRgb(rgb) {
+    if (!rgb || rgb.length < 3) return "#ffffff";
+    var luma = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+    return luma > 155 ? "#141416" : "#ffffff";
+  }
+
+  document.getElementById("jobName").textContent = PAYLOAD.name || "Impressão";
+  document.getElementById("printerBadge").textContent = "for " + (PAYLOAD.printer_name || "Anycubic Kobra X");
+
+  if (PAYLOAD.thumbnail) {
+    var img = document.getElementById("thumbImg");
+    img.src = PAYLOAD.thumbnail;
+    img.style.display = "block";
+    document.getElementById("thumbEmpty").style.display = "none";
+  }
+
+  var hasStats = false;
+  if (PAYLOAD.time_str) {
+    document.getElementById("statTime").innerHTML = "<span>Tempo:</span> " + PAYLOAD.time_str;
+    hasStats = true;
+  }
+  var matParts = [];
+  if (PAYLOAD.weight_g != null) matParts.push(String(PAYLOAD.weight_g).replace(".", ",") + " g");
+  if (PAYLOAD.length_m != null) matParts.push(String(PAYLOAD.length_m).replace(".", ",") + " m");
+  if (matParts.length) {
+    document.getElementById("statMat").innerHTML = "<span>Filamento:</span> " + matParts.join(" / ");
+    hasStats = true;
+  }
+  if (hasStats) document.getElementById("previewStats").style.display = "flex";
+
+  var strip = document.getElementById("printerStrip");
+  for (var sIdx = 0; sIdx < 4; sIdx++) {
+    var sl = slots[sIdx] || { index: sIdx, number: sIdx + 1, empty: true, material: "Vazio", rgb: null };
+    var el = document.createElement("span");
+    el.className = "mini-slot" + (sl.empty ? " empty" : "");
+    el.textContent = String(sIdx + 1);
+    el.title = "Canal " + (sIdx + 1) + ": " + (sl.empty ? "Vazio" : (sl.material || "PLA"));
+    if (!sl.empty && sl.rgb) {
+      el.style.background = rgbStr(sl.rgb);
+      el.style.color = textOnRgb(sl.rgb);
+    }
+    strip.appendChild(el);
+  }
+
+  var selects = [];
+  var grid = document.getElementById("mapGrid");
+  if (!fils.length) {
+    fils = [{ paint_index: 0, color: [140, 140, 140], material: "PLA", grams: PAYLOAD.weight_g }];
+  }
+  fils.forEach(function (f, i) {
+    var card = document.createElement("div");
+    card.className = "map-card";
+
+    var top = document.createElement("div");
+    top.className = "map-top";
+    top.style.background = rgbStr(f.color);
+    top.style.color = textOnRgb(f.color);
+    var gText = (f.grams != null) ? (String(f.grams).replace(".", ",") + " g") : ("T" + (f.paint_index + 1));
+    top.innerHTML = "<span>" + (f.material || "PLA") + "</span><small>" + gText + "</small>";
+
+    var bot = document.createElement("div");
+    bot.className = "map-bottom";
+    var dot = document.createElement("span");
+    dot.className = "map-dot";
+
+    var sel = document.createElement("select");
+    for (var k = 0; k < 4; k++) {
+      var sl = slots[k] || { index: k, number: k + 1, empty: true, material: "Vazio", rgb: null };
+      var opt = document.createElement("option");
+      opt.value = String(k);
+      opt.textContent = "Canal " + (k + 1) + " — " + (sl.empty ? "Vazio" : (sl.material || "PLA"));
+      sel.appendChild(opt);
+    }
+    var defSlot = (i < suggested.length) ? suggested[i] : Math.min(3, f.paint_index || 0);
+    sel.value = String(defSlot);
+
+    function syncDot() {
+      var chosen = slots[Number(sel.value)] || {};
+      dot.style.background = (!chosen.empty && chosen.rgb) ? rgbStr(chosen.rgb) : "transparent";
+    }
+    sel.onchange = syncDot;
+    syncDot();
+
+    bot.appendChild(dot);
+    bot.appendChild(sel);
+    card.appendChild(top);
+    card.appendChild(bot);
+    grid.appendChild(card);
+    selects.push({ filament: f, select: sel });
+  });
+
+  var prefs = PAYLOAD.prefs || {};
+  document.getElementById("chkLevel").checked = !!prefs.auto_leveling;
+  document.getElementById("chkRes").checked = !!prefs.vibration_compensation;
+  document.getElementById("chkTimelapse").checked = !!prefs.camera_timelapse;
+  document.getElementById("chkFlow").checked = !!prefs.flow_calibration;
+  document.getElementById("chkConfirm").checked = prefs.confirm_before_print !== false;
+
+  document.getElementById("btnCancel").onclick = function () {
+    orca.submit({ action: "cancel" });
+  };
+  document.getElementById("btnStart").onclick = function () {
+    var mapping = selects.map(function (entry) {
+      var f = entry.filament;
+      var amsIdx = Number(entry.select.value) || 0;
+      var sl = slots[amsIdx] || {};
+      var pRgb = f.color || [140, 140, 140];
+      var aRgb = (!sl.empty && sl.rgb) ? sl.rgb : pRgb;
+      return {
+        paint_index: Number(f.paint_index) || 0,
+        ams_index: amsIdx,
+        paint_color: [pRgb[0], pRgb[1], pRgb[2], 255],
+        ams_color: [aRgb[0], aRgb[1], aRgb[2], 255],
+        material_type: (!sl.empty && sl.material) ? sl.material : (f.material || "PLA")
+      };
+    });
+    orca.submit({
+      action: "start",
+      file_id: PAYLOAD.file_id,
+      printer_id: PAYLOAD.printer_id,
+      auto_leveling: document.getElementById("chkLevel").checked,
+      vibration_compensation: document.getElementById("chkRes").checked,
+      camera_timelapse: document.getElementById("chkTimelapse").checked,
+      flow_calibration: document.getElementById("chkFlow").checked,
+      confirm_before_print: document.getElementById("chkConfirm").checked,
+      ams_box_mapping: mapping
+    });
+  };
+})();
+</script>
+</body>
+</html>
+"""
+
 # ============================================================================
 # Printer selection flow (shared by the dashboard picker and the script)
 # ============================================================================
@@ -9001,6 +9613,21 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
                     pass
             refresh_printer()
             refresh_project()
+            pending = STATE.claim_pending_popup()
+            if pending is not None:
+                self._open_start_print_window(pending)
+            self._post_status()
+            return
+
+        if kind == "wb_open_start_dialog":
+            pending = STATE.get_pending_print()
+            if pending is not None:
+                self._open_start_print_window(pending)
+            return
+
+        if kind == "wb_cancel_pending_print":
+            STATE.clear_pending_print()
+            STATE.set_notice("Impressão pendente cancelada.")
             self._post_status()
             return
 
@@ -9077,6 +9704,133 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
             self._wb_command_async(kind, data)
             return
 
+    # ---- start print confirmation dialog (UI thread) -----------------------
+
+    def _open_start_print_window(self, pending):
+        """Open native OrcaSlicer popup to map filament slots and pre-print calibrations."""
+        if not isinstance(pending, dict) or not pending.get("file_id"):
+            return
+        page = self
+        try:
+            ui = orca.host.ui
+        except Exception:
+            return
+
+        prev_win = getattr(self, "_start_print_window", None)
+        if prev_win is not None:
+            try:
+                if getattr(prev_win, "is_open", lambda: False)():
+                    prev_win.close()
+            except Exception:
+                pass
+
+        with STATE.lock:
+            printer = dict(STATE.printer or {})
+        fil_info = _extract_filaments(printer, {})
+        printer_slots = fil_info.get("slots") or []
+        meta = pending.get("meta") if isinstance(pending.get("meta"), dict) else {}
+        gcode_fils = meta.get("filaments") or []
+        suggested = _suggest_slot_mapping(gcode_fils, printer_slots)
+        prefs = _get_wb_print_prefs()
+
+        payload = {
+            "file_id": pending.get("file_id"),
+            "name": pending.get("name") or "",
+            "printer_id": pending.get("printer_id") or printer.get("id"),
+            "printer_name": pending.get("printer_name") or printer.get("name") or "Anycubic Kobra X",
+            "thumbnail": meta.get("thumbnail") or "",
+            "time_str": meta.get("time_str") or "",
+            "weight_g": meta.get("weight_g"),
+            "length_m": meta.get("length_m"),
+            "filaments": gcode_fils,
+            "printer_slots": printer_slots,
+            "suggested": suggested,
+            "prefs": {
+                "auto_leveling": bool(prefs.get("auto_leveling")),
+                "vibration_compensation": bool(prefs.get("vibration_compensation")),
+                "camera_timelapse": bool(prefs.get("camera_timelapse")),
+                "flow_calibration": bool(prefs.get("flow_calibration")),
+                "confirm_before_print": prefs.get("confirm_before_print", True) is not False,
+            },
+        }
+        # Escape </script> safely inside inline JS JSON literal
+        payload_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+        dialog_html = START_PRINT_DIALOG_HTML.replace("__START_PRINT_PAYLOAD__", payload_json)
+
+        holder = {}
+
+        def on_submit(res):
+            win = holder.get("window")
+            if win is not None:
+                try:
+                    win.close()
+                except Exception:
+                    pass
+            if not isinstance(res, dict):
+                return
+            action = res.get("action")
+            if action != "start":
+                STATE.clear_pending_print()
+                STATE.set_notice("Impressão cancelada antes do início.")
+                try:
+                    page._post_status()
+                except Exception:
+                    pass
+                return
+
+            # Persist confirm_before_print preference
+            if "confirm_before_print" in res:
+                _get_wb_print_prefs()
+                with _wb_prefs_lock:
+                    _wb_print_prefs["confirm_before_print"] = bool(res["confirm_before_print"])
+                    _save_wb_print_prefs_locked()
+
+            STATE.clear_pending_print()
+            STATE.set_notice("Enviando comando para iniciar impressão...")
+            try:
+                page._post_status()
+            except Exception:
+                pass
+
+            def worker():
+                ok, msg = start_print(
+                    res.get("file_id") or pending.get("file_id"),
+                    printer_id=res.get("printer_id") or pending.get("printer_id"),
+                    options={
+                        "auto_leveling": bool(res.get("auto_leveling")),
+                        "vibration_compensation": bool(res.get("vibration_compensation")),
+                        "camera_timelapse": bool(res.get("camera_timelapse")),
+                        "flow_calibration": bool(res.get("flow_calibration")),
+                        "ams_box_mapping": res.get("ams_box_mapping") or [],
+                    },
+                )
+                STATE.set_notice(msg, error=not ok)
+                if ok:
+                    time.sleep(1.5)
+                    refresh_printer(force=True)
+                    refresh_project(force=True)
+                try:
+                    page._post_status()
+                except Exception:
+                    pass
+
+            threading.Thread(target=worker, name="anycubic-start-print", daemon=True).start()
+
+        try:
+            kwargs = {
+                "html": dialog_html,
+                "title": "Iniciar impressão — Anycubic Cloud",
+                "width": 560,
+                "height": 610,
+                "on_submit": on_submit,
+            }
+            if hasattr(ui, "WINDOW_MODELESS"):
+                kwargs["style"] = ui.WINDOW_MODELESS
+            holder["window"] = ui.create_window(**kwargs)
+            self._start_print_window = holder["window"]
+        except Exception as exc:
+            STATE.set_notice("Não foi possível abrir a janela Iniciar impressão: %s" % exc, error=True)
+
     # ---- async work (on_message runs on the UI thread: never block it) ------
 
     def _wb_command_async(self, kind, data):
@@ -9124,14 +9878,21 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
                     ok, msg = False, "Comando desconhecido."
             except Exception as exc:
                 ok, msg = False, "Erro no comando: %s" % exc
-            STATE.set_notice(msg, error=not ok)
-            if ok and kind in ("wb_extruder", "wb_set_temp", "wb_set_slot"):
-                time.sleep(1.5)
-                refresh_printer(force=True)
+            # Do not flash banner/toast on every routine jog/temp/fan/light click unless it fails
+            if (not ok) or kind not in ("wb_move_axis", "wb_set_fan", "wb_set_light"):
+                STATE.set_notice(msg, error=not ok)
+            # Push immediate optimistic update to the UI before any delayed cloud refresh
             try:
                 page._post_status()
             except Exception:
                 pass
+            if ok and kind in ("wb_extruder", "wb_set_temp", "wb_set_slot"):
+                time.sleep(1.5)
+                refresh_printer(force=True)
+                try:
+                    page._post_status()
+                except Exception:
+                    pass
 
         threading.Thread(target=worker, name="anycubic-wb-cmd", daemon=True).start()
 

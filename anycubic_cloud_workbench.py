@@ -8460,7 +8460,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       row.type = "button"; row.className = "printer-choice";
       var badge = p.online ? '<span class="badge ok">Online</span>' : '<span class="badge off">Offline</span>';
       row.innerHTML = '<span><b>' + (p.name || "Impressora").replace(/</g, "&lt;") + '</b> <span class="muted">' + (p.model || "") + "</span></span>" + badge;
-      row.onclick = function () { list.innerHTML = '<div class="muted">Selecionando...</div>'; B.postMessage({ type: "pick_printer", id: p.id }); };
+      row.onclick = function () {
+        if (camState !== "idle") { camCleanup(); camIdle("Trocando impressora..."); }
+        list.innerHTML = '<div class="muted">Selecionando...</div>';
+        B.postMessage({ type: "pick_printer", id: p.id });
+      };
       list.appendChild(row);
     });
   }
@@ -8646,7 +8650,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       return;
     }
     if (d.state === "error") { camFail(d.error || "Não foi possível iniciar a câmera."); return; }
-    if (d.state === "idle") { if (camState !== "idle") camIdle(); return; }
+    if (d.state === "idle") { camCleanup(); if (camState !== "idle") camIdle(); return; }
     if (d.state === "starting" && camState === "idle") {
       camState = "starting"; camSetBadge("Abrindo...", "warn"); camSetPlaceholder("Abrindo câmera...");
       $("camPlaceholder").style.display = "flex"; updateCameraControls();
@@ -9303,6 +9307,16 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
     font-size: 11px; color: rgba(237,237,239,0.78);
     background: rgba(0,0,0,0.35); padding: 2px 7px; border-radius: 4px;
   }
+  .preview-printer-select {
+    position: absolute; top: 8px; left: 10px; z-index: 2;
+    font-size: 11.5px; font-weight: 600; color: var(--fg);
+    background: rgba(24,24,27,0.92); border: 1px solid var(--border);
+    border-radius: 5px; padding: 4px 8px; outline: none; cursor: pointer;
+    max-width: 260px;
+  }
+  .preview-printer-select:hover, .preview-printer-select:focus {
+    border-color: var(--accent);
+  }
   .preview-stats {
     position: absolute; left: 10px; bottom: 10px;
     background: rgba(24,24,27,0.86); border: 1px solid rgba(255,255,255,0.08);
@@ -9396,6 +9410,7 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
 
   <div class="preview-box">
     <span id="printerBadge" class="preview-printer">Anycubic Kobra X</span>
+    <select id="printerSelect" class="preview-printer-select" style="display:none;" title="Escolher impressora de destino"></select>
     <img id="thumbImg" alt="Prévia 3D">
     <span id="thumbEmpty" class="preview-empty">Sem miniatura 3D no G-code</span>
     <div id="previewStats" class="preview-stats" style="display:none;">
@@ -9433,9 +9448,26 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
 (function () {
   var PAYLOAD = __START_PRINT_PAYLOAD__;
   var orca = window.orca;
+  var printersList = Array.isArray(PAYLOAD.printers) && PAYLOAD.printers.length
+    ? PAYLOAD.printers
+    : [{
+        id: PAYLOAD.printer_id,
+        name: PAYLOAD.printer_name || "Anycubic Kobra X",
+        online: true,
+        slots: PAYLOAD.printer_slots || [],
+        suggested: PAYLOAD.suggested || []
+      }];
+  var activePrinterId = PAYLOAD.printer_id != null ? PAYLOAD.printer_id : printersList[0].id;
   var slots = (PAYLOAD.printer_slots || []);
   var fils = (PAYLOAD.filaments || []);
   var suggested = (PAYLOAD.suggested || []);
+
+  function findPrinter(pid) {
+    for (var idx = 0; idx < printersList.length; idx++) {
+      if (String(printersList[idx].id) === String(pid)) return printersList[idx];
+    }
+    return printersList[0];
+  }
 
   function rgbStr(rgb) {
     if (!rgb || rgb.length < 3) return "#777777";
@@ -9448,7 +9480,22 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
   }
 
   document.getElementById("jobName").textContent = PAYLOAD.name || "Impressão";
-  document.getElementById("printerBadge").textContent = "for " + (PAYLOAD.printer_name || "Anycubic Kobra X");
+
+  var badgeEl = document.getElementById("printerBadge");
+  var printerSelEl = document.getElementById("printerSelect");
+  if (printersList.length > 1) {
+    badgeEl.style.display = "none";
+    printerSelEl.style.display = "block";
+    printersList.forEach(function (pr) {
+      var opt = document.createElement("option");
+      opt.value = String(pr.id);
+      opt.textContent = (pr.name || "Impressora") + (pr.online ? " (Online)" : " (Offline)");
+      printerSelEl.appendChild(opt);
+    });
+    printerSelEl.value = String(activePrinterId);
+  } else {
+    badgeEl.textContent = "for " + (PAYLOAD.printer_name || "Anycubic Kobra X");
+  }
 
   if (PAYLOAD.thumbnail) {
     var img = document.getElementById("thumbImg");
@@ -9471,66 +9518,82 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
   }
   if (hasStats) document.getElementById("previewStats").style.display = "flex";
 
-  var strip = document.getElementById("printerStrip");
-  for (var sIdx = 0; sIdx < 4; sIdx++) {
-    var sl = slots[sIdx] || { index: sIdx, number: sIdx + 1, empty: true, material: "Vazio", rgb: null };
-    var el = document.createElement("span");
-    el.className = "mini-slot" + (sl.empty ? " empty" : "");
-    el.textContent = String(sIdx + 1);
-    el.title = "Canal " + (sIdx + 1) + ": " + (sl.empty ? "Vazio" : (sl.material || "PLA"));
-    if (!sl.empty && sl.rgb) {
-      el.style.background = rgbStr(sl.rgb);
-      el.style.color = textOnRgb(sl.rgb);
-    }
-    strip.appendChild(el);
-  }
-
-  var selects = [];
-  var grid = document.getElementById("mapGrid");
   if (!fils.length) {
     fils = [{ paint_index: 0, color: [140, 140, 140], material: "PLA", grams: PAYLOAD.weight_g }];
   }
-  fils.forEach(function (f, i) {
-    var card = document.createElement("div");
-    card.className = "map-card";
 
-    var top = document.createElement("div");
-    top.className = "map-top";
-    top.style.background = rgbStr(f.color);
-    top.style.color = textOnRgb(f.color);
-    var gText = (f.grams != null) ? (String(f.grams).replace(".", ",") + " g") : ("T" + (f.paint_index + 1));
-    top.innerHTML = "<span>" + (f.material || "PLA") + "</span><small>" + gText + "</small>";
+  var selects = [];
+  function renderForPrinter(pid) {
+    var pr = findPrinter(pid);
+    activePrinterId = pr.id;
+    slots = pr.slots || [];
+    suggested = pr.suggested || [];
 
-    var bot = document.createElement("div");
-    bot.className = "map-bottom";
-    var dot = document.createElement("span");
-    dot.className = "map-dot";
-
-    var sel = document.createElement("select");
-    for (var k = 0; k < 4; k++) {
-      var sl = slots[k] || { index: k, number: k + 1, empty: true, material: "Vazio", rgb: null };
-      var opt = document.createElement("option");
-      opt.value = String(k);
-      opt.textContent = "Canal " + (k + 1) + " — " + (sl.empty ? "Vazio" : (sl.material || "PLA"));
-      sel.appendChild(opt);
+    var strip = document.getElementById("printerStrip");
+    strip.innerHTML = "";
+    for (var sIdx = 0; sIdx < 4; sIdx++) {
+      var sl = slots[sIdx] || { index: sIdx, number: sIdx + 1, empty: true, material: "Vazio", rgb: null };
+      var el = document.createElement("span");
+      el.className = "mini-slot" + (sl.empty ? " empty" : "");
+      el.textContent = String(sIdx + 1);
+      el.title = "Canal " + (sIdx + 1) + ": " + (sl.empty ? "Vazio" : (sl.material || "PLA"));
+      if (!sl.empty && sl.rgb) {
+        el.style.background = rgbStr(sl.rgb);
+        el.style.color = textOnRgb(sl.rgb);
+      }
+      strip.appendChild(el);
     }
-    var defSlot = (i < suggested.length) ? suggested[i] : Math.min(3, f.paint_index || 0);
-    sel.value = String(defSlot);
 
-    function syncDot() {
-      var chosen = slots[Number(sel.value)] || {};
-      dot.style.background = (!chosen.empty && chosen.rgb) ? rgbStr(chosen.rgb) : "transparent";
-    }
-    sel.onchange = syncDot;
-    syncDot();
+    selects = [];
+    var grid = document.getElementById("mapGrid");
+    grid.innerHTML = "";
+    fils.forEach(function (f, i) {
+      var card = document.createElement("div");
+      card.className = "map-card";
 
-    bot.appendChild(dot);
-    bot.appendChild(sel);
-    card.appendChild(top);
-    card.appendChild(bot);
-    grid.appendChild(card);
-    selects.push({ filament: f, select: sel });
-  });
+      var top = document.createElement("div");
+      top.className = "map-top";
+      top.style.background = rgbStr(f.color);
+      top.style.color = textOnRgb(f.color);
+      var gText = (f.grams != null) ? (String(f.grams).replace(".", ",") + " g") : ("T" + (f.paint_index + 1));
+      top.innerHTML = "<span>" + (f.material || "PLA") + "</span><small>" + gText + "</small>";
+
+      var bot = document.createElement("div");
+      bot.className = "map-bottom";
+      var dot = document.createElement("span");
+      dot.className = "map-dot";
+
+      var sel = document.createElement("select");
+      for (var k = 0; k < 4; k++) {
+        var sl = slots[k] || { index: k, number: k + 1, empty: true, material: "Vazio", rgb: null };
+        var opt = document.createElement("option");
+        opt.value = String(k);
+        opt.textContent = "Canal " + (k + 1) + " — " + (sl.empty ? "Vazio" : (sl.material || "PLA"));
+        sel.appendChild(opt);
+      }
+      var defSlot = (i < suggested.length) ? suggested[i] : Math.min(3, f.paint_index || 0);
+      sel.value = String(defSlot);
+
+      function syncDot() {
+        var chosen = slots[Number(sel.value)] || {};
+        dot.style.background = (!chosen.empty && chosen.rgb) ? rgbStr(chosen.rgb) : "transparent";
+      }
+      sel.onchange = syncDot;
+      syncDot();
+
+      bot.appendChild(dot);
+      bot.appendChild(sel);
+      card.appendChild(top);
+      card.appendChild(bot);
+      grid.appendChild(card);
+      selects.push({ filament: f, select: sel });
+    });
+  }
+
+  printerSelEl.onchange = function () {
+    renderForPrinter(printerSelEl.value);
+  };
+  renderForPrinter(activePrinterId);
 
   var prefs = PAYLOAD.prefs || {};
   document.getElementById("chkLevel").checked = !!prefs.auto_leveling;
@@ -9560,7 +9623,7 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
     orca.submit({
       action: "start",
       file_id: PAYLOAD.file_id,
-      printer_id: PAYLOAD.printer_id,
+      printer_id: activePrinterId,
       auto_leveling: document.getElementById("chkLevel").checked,
       vibration_compensation: document.getElementById("chkRes").checked,
       camera_timelapse: document.getElementById("chkTimelapse").checked,
@@ -9894,6 +9957,32 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
         suggested = _suggest_slot_mapping(gcode_fils, printer_slots)
         prefs = _get_wb_print_prefs()
 
+        # Fetch all FDM printers on the account so the user can switch target printer right inside this dialog
+        printers_payload = []
+        try:
+            all_printers = get_printers()
+        except Exception:
+            all_printers = []
+        for pr in all_printers:
+            p_slots = (_extract_filaments(pr, {}) or {}).get("slots") or []
+            printers_payload.append({
+                "id": pr.get("id"),
+                "name": pr.get("name") or "Anycubic Kobra X",
+                "model": pr.get("model") or "",
+                "online": pr.get("device_status") == 1,
+                "slots": p_slots,
+                "suggested": _suggest_slot_mapping(gcode_fils, p_slots),
+            })
+        if not printers_payload and printer.get("id"):
+            printers_payload.append({
+                "id": printer.get("id"),
+                "name": printer.get("name") or "Anycubic Kobra X",
+                "model": printer.get("model") or "",
+                "online": printer.get("device_status") == 1,
+                "slots": printer_slots,
+                "suggested": suggested,
+            })
+
         payload = {
             "file_id": pending.get("file_id"),
             "name": pending.get("name") or "",
@@ -9906,6 +9995,7 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
             "filaments": gcode_fils,
             "printer_slots": printer_slots,
             "suggested": suggested,
+            "printers": printers_payload,
             "prefs": {
                 "auto_leveling": bool(prefs.get("auto_leveling")),
                 "vibration_compensation": bool(prefs.get("vibration_compensation")),
@@ -9954,9 +10044,33 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
                 pass
 
             def worker():
+                chosen_pid = res.get("printer_id") or pending.get("printer_id")
+                with STATE.lock:
+                    cur_pid = (STATE.printer or {}).get("id")
+                    cam_was_on = STATE.camera_state in ("starting", "connecting", "viewing", "live")
+                if chosen_pid is not None and str(chosen_pid) != str(cur_pid):
+                    if cam_was_on:
+                        try:
+                            webcam_stop()
+                        except Exception:
+                            pass
+                        try:
+                            page.post_message({"type": "webcam", "state": "idle"})
+                        except Exception:
+                            pass
+                    try:
+                        switched = select_printer_by_id(chosen_pid)
+                        if switched is not None:
+                            start_monitoring_for_selection()
+                            try:
+                                page._post_status()
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
                 ok, msg = start_print(
                     res.get("file_id") or pending.get("file_id"),
-                    printer_id=res.get("printer_id") or pending.get("printer_id"),
+                    printer_id=chosen_pid,
                     options={
                         "file_name": pending.get("name") or "",
                         "auto_leveling": bool(res.get("auto_leveling")),
@@ -10144,6 +10258,19 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
         page = self
 
         def worker():
+            with STATE.lock:
+                prev_id = (STATE.printer or {}).get("id")
+                cam_was_on = STATE.camera_state in ("starting", "connecting", "viewing", "live")
+            switched_device = (prev_id is None) or (str(prev_id) != str(printer_id))
+            if cam_was_on or switched_device:
+                try:
+                    webcam_stop()
+                except Exception:
+                    pass
+                try:
+                    page.post_message({"type": "webcam", "state": "idle"})
+                except Exception:
+                    pass
             try:
                 printer = select_printer_by_id(printer_id)
             except Exception as exc:
@@ -10159,6 +10286,8 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
             STATE.set_notice("Selected %s. %s" % (name, message), error=not ok)
             page.post_message({"type": "printers", "items": [], "closed": True})
             page._post_status()
+            if cam_was_on and ok and printer.get("device_status") == 1:
+                page._webcam_async()
 
         threading.Thread(target=worker, name="anycubic-pick", daemon=True).start()
 

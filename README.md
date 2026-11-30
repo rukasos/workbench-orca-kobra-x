@@ -26,3 +26,14 @@ Baseado no backend open-source (MIT) `Bob-41/anycubic-plugin` v1.0.0, com camada
    - **`Anycubic Login`** *(detecta o token nos logs do Anycubic Slicer Next)*
    - **`Select Printer`** *(selecione a sua **Anycubic Kobra X**)*
 6. Na aba **Preparar**, selecione a impressora **`Anycubic Kobra X 0.4 nozzle - Anycubic Cloud`** (em *Predefinições do usuário*) e clique em **Imprimir** (`Enviar` ou `Enviar e Imprimir`).
+
+---
+
+## Atualização Rápida (quem já tem instalado)
+1. **Feche o OrcaSlicer** completamente.
+2. Extraia o pacote e dê duplo clique em **`Instalar_Workbench_Kobra_X.bat`**.
+3. **Reabra o OrcaSlicer** — seu login e suas impressoras continuam salvos.
+
+### Novidades desta versão (Multi-Impressora)
+- **Câmera sincronizada ao trocar de impressora:** ao clicar em **Trocar**, a transmissão da impressora anterior é encerrada automaticamente e reconectada na nova impressora selecionada.
+- **Troca de impressora na janela "Iniciar impressão":** contas com 2 ou mais impressoras agora exibem um seletor de impressora no topo da janela de envio, atualizando os 4 canais e o mapeamento automático de cores na hora.

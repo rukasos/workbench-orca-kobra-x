@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.3.0"
+# version = "1.3.1"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -156,7 +156,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.3.0"
+PLUGIN_VERSION = "1.3.1"
 
 # Local OctoPrint-compatible bridge. OrcaSlicer's Physical Printer "Octo/Klipper"
 # host type uploads to this loopback server, which forwards the file to Anycubic
@@ -2280,7 +2280,7 @@ def find_active_project(projects, printer_id):
 
 
 def select_printer(printer: dict):
-    global _projects_ts
+    global _projects_ts, _wb_mqtt_temp, _wb_mqtt_temp_ts, _wb_mqtt_fan, _wb_mqtt_light, _wb_mqtt_mcb
 
     if not isinstance(printer, dict):
         return
@@ -2299,6 +2299,11 @@ def select_printer(printer: dict):
             STATE.project = None
             STATE.project_ts = 0.0
             STATE.project_error = ""
+            _wb_mqtt_temp = None
+            _wb_mqtt_temp_ts = 0.0
+            _wb_mqtt_fan = None
+            _wb_mqtt_light = None
+            _wb_mqtt_mcb = None
     with _projects_lock:
         if old_id != keep.get("id"):
             _projects_ts = 0.0
@@ -2682,11 +2687,15 @@ class MqttService:
                     else:
                         # Preserve last known job fields (progress/layer/filename/remain_time)
                         # across transient sub-events like color change / feeding / flushing / purging
+                        _pct_keys = ("progress", "print_progress", "percent", "percentage", "rate")
                         if isinstance(payload, dict) and isinstance(STATE.print_payload, dict):
                             merged = dict(STATE.print_payload)
-                            # Never let a sub-action "finished" overwrite active print state
+                            # Never let a sub-action "finished" or sub-action progress (e.g. download 100%)
+                            # overwrite active print state or job progress
                             for pk, pv in payload.items():
                                 if pk in ("state", "print_status") and str(pv or "").strip().lower() in (_finish_words | _idle_words) and (p_pct is None or p_pct < 99):
+                                    continue
+                                if is_sub_action and pk in _pct_keys:
                                     continue
                                 merged[pk] = pv
                             if isinstance(STATE.print_payload.get("data"), dict) and isinstance(payload.get("data"), dict):
@@ -2694,6 +2703,8 @@ class MqttService:
                                 for dk, dv in payload["data"].items():
                                     if dv is not None and dv != "":
                                         if dk in ("state", "print_status") and str(dv).strip().lower() in (_finish_words | _idle_words) and (p_pct is None or p_pct < 99):
+                                            continue
+                                        if is_sub_action and dk in _pct_keys:
                                             continue
                                         mdata[dk] = dv
                                 merged["data"] = mdata
@@ -2786,7 +2797,8 @@ def _progress_percent(payloads):
     num = _as_float(value)
     if num is None:
         return None
-    if 0 <= num <= 1:
+    # Only scale true fractional ratios (0 < num < 1); integer 1 means 1%, NOT 100%!
+    if 0 < num < 1:
         num *= 100.0
     return round(num, 1)
 
@@ -3491,8 +3503,12 @@ def _print_in_progress(printer=None):
         live_state = _find_first_payload([print_payload], ["print_status", "state", "status"])
         live_low = str(live_state).strip().lower() if live_state is not None else ""
         live_pct = _progress_percent([print_payload])
+        project_rem = _metric_float(project.get("remain_time")) if project else None
         if live_pct is not None and live_pct >= 100 and not in_startup_grace:
-            return False
+            # Never let a sub-action 100% (e.g. download/leveling) kill an active cloud job
+            # that still reports remaining time and < 99% progress unless state is finished/stopped.
+            if (live_low in (STOP_STATES | IDLE_STATES)) or (not project_running) or (project_rem is not None and project_rem <= 0):
+                return False
         if live_low in STOP_STATES and not in_startup_grace:
             return False
         if not project_running and not in_startup_grace:
@@ -4794,12 +4810,73 @@ def _parse_json_str(raw):
     return {}
 
 
-def _extract_filaments(printer, slice_param):
+def _valid_slot_idx(val):
+    iv = _as_int(val)
+    return iv if (iv is not None and 0 <= iv < 4) else None
+
+
+def _extract_printing_slots(project, slice_param=None):
+    """Return sorted unique 0-based ACE slot indices mapped to the active print."""
+    found = []
+    sources = []
+    if isinstance(project, dict):
+        sources.append(project)
+        sources.append(_project_settings(project))
+        for k in ("ams_box_mapping", "multi_color_mapping", "filament_mapping"):
+            raw = project.get(k)
+            if isinstance(raw, str) and raw.strip().startswith(("[", "{")):
+                try:
+                    sources.append(json.loads(raw))
+                except Exception:
+                    pass
+            elif isinstance(raw, (list, dict)):
+                sources.append(raw)
+    if isinstance(slice_param, dict) and slice_param:
+        sources.append(slice_param)
+
+    for src in sources:
+        for obj in _walk(src):
+            if isinstance(obj, dict):
+                # ams_box_mapping items: {"paint_index": 0, "ams_index": 2, ...}
+                if "ams_index" in obj and ("paint_index" in obj or "ams_box_id" in obj or "box_id" in obj):
+                    idx = _valid_slot_idx(obj.get("ams_index"))
+                    if idx is not None and idx not in found:
+                        found.append(idx)
+    return sorted(found)
+
+
+def _extract_filaments(printer, slice_param, mqtt_mcb=None, print_payload=None,
+                       status_payload=None, project=None, printing=False):
     """Extract the 4 real filament slots from multi_color_box or color array."""
-    boxes = printer.get("multi_color_box")
+    slot_keys = (
+        "feeding_slot", "loaded_slot", "curr_slot", "current_slot",
+        "active_slot", "cur_slot", "slot_index", "extruder_slot",
+    )
+    loaded_slot = None
+    for payload in (mqtt_mcb, print_payload, status_payload):
+        if payload is None:
+            continue
+        cand = _valid_slot_idx(_find([payload], slot_keys))
+        if cand is not None:
+            loaded_slot = cand
+            break
+
+    printing_slots = _extract_printing_slots(project, slice_param) if printing else []
+
+    # Check if live MQTT multiColorBox/report carries fresher box/slot entries
+    mqtt_boxes = None
+    if isinstance(mqtt_mcb, dict):
+        cand_boxes = _find([mqtt_mcb], ["multi_color_box"])
+        if isinstance(cand_boxes, list) and cand_boxes:
+            mqtt_boxes = cand_boxes
+
+    boxes = mqtt_boxes or printer.get("multi_color_box")
     if isinstance(boxes, list) and boxes:
         box = boxes[0] if isinstance(boxes[0], dict) else {}
-        loaded_slot = _as_int(box.get("loaded_slot"))
+        if loaded_slot is None:
+            loaded_slot = _valid_slot_idx(box.get("loaded_slot"))
+        if loaded_slot is None and printing and len(printing_slots) == 1:
+            loaded_slot = printing_slots[0]
         raw_slots = box.get("slots") or []
         slots = []
         now_ts = _now()
@@ -4834,12 +4911,15 @@ def _extract_filaments(printer, slice_param):
                 "material": mat_out,
                 "empty": empty,
                 "active": (loaded_slot == idx) and not empty,
+                "in_job": (idx in printing_slots) and not empty,
             })
-        return {"loaded_slot": loaded_slot, "slots": slots}
+        return {"loaded_slot": loaded_slot, "printing_slots": printing_slots, "slots": slots}
 
     # Fallback from printer.color array
     colors = printer.get("color")
     if isinstance(colors, list) and colors:
+        if loaded_slot is None and printing and len(printing_slots) == 1:
+            loaded_slot = printing_slots[0]
         slots = []
         for idx in range(4):
             rgb = colors[idx] if idx < len(colors) else [-2, -2, -2]
@@ -4850,10 +4930,11 @@ def _extract_filaments(printer, slice_param):
                 "rgb": [int(rgb[0]), int(rgb[1]), int(rgb[2])] if not empty else None,
                 "material": "Vazio" if empty else "PLA",
                 "empty": empty,
-                "active": False,
+                "active": (loaded_slot == idx) and not empty,
+                "in_job": (idx in printing_slots) and not empty,
             })
-        return {"loaded_slot": None, "slots": slots}
-    return {"loaded_slot": None, "slots": []}
+        return {"loaded_slot": loaded_slot, "printing_slots": printing_slots, "slots": slots}
+    return {"loaded_slot": None, "printing_slots": [], "slots": []}
 
 
 def _extract_job_preview(project, slice_param, slice_result):
@@ -5371,16 +5452,18 @@ def build_status():
         total_layers = None
         filename = ""
         remaining = None
+        elapsed = None
         if str(print_state or "").strip().lower() in ("busy", "printing", "print", "1", "purging", "heating"):
             print_state = "free"
-    if remaining is None:
-        remaining = job_remaining
-    if layer is None:
-        layer = job_layer
-    if total_layers is None:
-        total_layers = job_total
-    if elapsed is None:
-        elapsed = job_elapsed
+    else:
+        if remaining is None:
+            remaining = job_remaining
+        if layer is None:
+            layer = job_layer
+        if total_layers is None:
+            total_layers = job_total
+        if elapsed is None:
+            elapsed = job_elapsed
 
     # The cloud project omits total_layers on firmware that does not report it.
     # The file being printed usually sits in the watch folder, and its header
@@ -5535,7 +5618,15 @@ def build_status():
             "print_count": printer.get("print_count"),
             "material_used": printer.get("material_used") or "",
         },
-        "filaments": _extract_filaments(printer, _parse_json_str(project.get("slice_param")) if project else {}),
+        "filaments": _extract_filaments(
+            printer,
+            _parse_json_str(project.get("slice_param")) if project else {},
+            mqtt_mcb=_wb_mqtt_mcb,
+            print_payload=print_payload,
+            status_payload=status_payload,
+            project=project,
+            printing=printing,
+        ),
         "job_preview": (
             _extract_job_preview(
                 project,
@@ -6727,11 +6818,37 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     color: var(--fg-secondary);
     font-variant-numeric: tabular-nums;
   }
+  .spool-slot.active-feed {
+    border-color: var(--ok, #2ea043);
+    box-shadow: inset 0 0 0 1px rgba(46, 160, 67, 0.35);
+    position: relative;
+  }
   .spool-slot.active-feed .spool-idx {
-    background: var(--accent);
+    background: var(--ok, #2ea043);
+    border-color: var(--ok, #2ea043);
+    color: #fff;
+    font-weight: 700;
+  }
+  .spool-slot.in-job:not(.active-feed) .spool-idx {
     border-color: var(--accent);
-    color: var(--accent-fg);
+    color: var(--accent);
     font-weight: 600;
+  }
+  .spool-badge {
+    font-size: 9.5px;
+    line-height: 1;
+    padding: 2px 5px;
+    border-radius: 999px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+  }
+  .spool-badge.active {
+    background: rgba(46, 160, 67, 0.18);
+    color: var(--ok, #2ea043);
+  }
+  .spool-badge.in-job {
+    background: var(--accent-soft);
+    color: var(--accent);
   }
 
   .extruder-bar {
@@ -8299,15 +8416,26 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     var grid = $("spoolsGrid");
     grid.innerHTML = "";
     var activeNum = null;
+    var jobNums = [];
     slots.forEach(function (s) {
       if (s.active) activeNum = s.number;
+      if (s.in_job) jobNums.push(s.number);
       var btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "spool-slot" + (s.active ? " active-feed" : "") + (selectedSlot === s.index ? " selected" : "");
-      btn.title = s.empty ? ("Canal " + s.number + ": vazio (clique para selecionar)") : ("Canal " + s.number + ": " + s.material + (s.active ? " (ativo no bico)" : ""));
+      btn.className = "spool-slot"
+        + (s.active ? " active-feed" : "")
+        + (s.in_job ? " in-job" : "")
+        + (selectedSlot === s.index ? " selected" : "");
+      btn.title = s.empty
+        ? ("Canal " + s.number + ": vazio (clique para selecionar)")
+        : ("Canal " + s.number + ": " + s.material + (s.active ? " (em uso no bico)" : (s.in_job ? " (na tarefa atual)" : "")));
+      var badge = s.active
+        ? '<span class="spool-badge active">Em uso</span>'
+        : (s.in_job ? '<span class="spool-badge in-job">Na tarefa</span>' : '');
       btn.innerHTML = spoolSvg(s.rgb, s.empty, s.active)
         + '<span class="spool-mat">' + (s.empty ? "Vazio" : s.material) + '</span>'
-        + '<span class="spool-idx">' + s.number + '</span>';
+        + '<span class="spool-idx">' + s.number + '</span>'
+        + badge;
       btn.onclick = function () {
         selectedSlot = s.index;
         lastSpoolsSig = "";
@@ -8320,7 +8448,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       };
       grid.appendChild(btn);
     });
-    $("activeSlotLabel").textContent = activeNum ? ("Canal " + activeNum + " ativo") : "4 canais";
+    if (activeNum) {
+      $("activeSlotLabel").textContent = "Canal " + activeNum + " em uso";
+    } else if (jobNums.length) {
+      $("activeSlotLabel").textContent = (jobNums.length === 1 ? "Canal " : "Canais ") + jobNums.join(", ") + " na tarefa";
+    } else {
+      $("activeSlotLabel").textContent = "4 canais";
+    }
   }
 
   function updateControlsState() {

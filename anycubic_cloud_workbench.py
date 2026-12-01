@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.3.2"
+# version = "1.3.3"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -156,7 +156,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.3.2"
+PLUGIN_VERSION = "1.3.3"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -374,10 +374,15 @@ BUSY_STATE_SUBSTRINGS = (
     "cut", "load", "wipe", "clean", "switch", "extrud", "chang",
 )
 
-# Print-task states from /work/project/getProjects. 1=printing, 2=complete,
-# 3=cancelled/stopped, 4=downloading, 5=checking, 6=preheating, 7=slicing,
-# 0/8/9/10/11=queued/calibrating/leveling/purging/changing filament on newer Kobra X fw.
-ACTIVE_PROJECT_STATES = {0, 1, 4, 5, 6, 7, 8, 9, 10, 11}
+# Print-task states from /work/project/getProjects & MQTT printStartStatus/workReportStatus.
+# 1=printing, 2=complete, 3=cancelled/failed, 4=downloading, 5=checking, 6=preheating,
+# 7=slicing, 8=filament/axis, 9=auto_leveling, 10=vibrating, 11=flow_calibrating,
+# 12=drying, 13=fod, 14=waiting, 16..31=detailed stages (heating/cooling/feeding/unfeeding/
+# cutting/nozzle_purging(27)/auto_refill(28)/frequency_sweeping(29)/nozzle_wiping(30)/z_offset(31)).
+ACTIVE_PROJECT_STATES = {
+    0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+}
 PAUSE_RESUME_PROJECT_STATE = 1
 
 # Anycubic order IDs for the project control endpoint.
@@ -2397,7 +2402,12 @@ def _project_status(project):
 
 
 def _project_active(project):
-    return _project_status(project) in ACTIVE_PROJECT_STATES
+    st = _project_status(project)
+    if st is None:
+        return False
+    if st in (2, 3):
+        return False
+    return st >= 0
 
 
 def _project_paused(project):
@@ -2460,6 +2470,7 @@ def select_printer(printer: dict):
             _wb_mqtt_fan = None
             _wb_mqtt_light = None
             _wb_mqtt_mcb = None
+            _clear_wb_stages()
     with _projects_lock:
         if old_id != keep.get("id"):
             _projects_ts = 0.0
@@ -2561,6 +2572,321 @@ def refresh_project(force: bool = False):
 # ============================================================================
 # MQTT service
 # ============================================================================
+
+# ============================================================================
+# Live print / filament stage tracking (official printStartStatus & workReportStatus)
+# ============================================================================
+
+_WB_STAGE_SPECS = {
+    # Generic print_status (1..14)
+    "printing": (1, "Imprimindo", "ok"),
+    "completed": (2, "Concluída", "ok"),
+    "finished": (2, "Concluída", "ok"),
+    "failed": (3, "Falhou / Parada", "err"),
+    "downloading": (4, "Baixando arquivo", "warn"),
+    "checking": (5, "Verificando arquivo", "warn"),
+    "preheating": (6, "Pré-aquecendo", "warn"),
+    "slicing": (7, "Fatiando", "warn"),
+    "auto_leveling": (9, "Nivelando mesa", "warn"),
+    "vibrating": (10, "Compensando vibração", "warn"),
+    "flow_calibrating": (11, "Calibrando fluxo", "warn"),
+    "drying": (12, "Secando filamento", "warn"),
+    "drying_in_progress": (12, "Secando filamento", "warn"),
+    "fod": (13, "Detectando objetos", "warn"),
+    "foreign_object_detection": (13, "Detectando objetos", "warn"),
+    "waiting": (14, "Aguardando confirmação", "warn"),
+    "wb2_status_waiting": (14, "Aguardando confirmação", "warn"),
+    # Detailed stages (16..31)
+    "hotbed_heating": (16, "Aquecendo mesa", "warn"),
+    "hotbed_cooling": (17, "Resfriando mesa", "warn"),
+    "hotbed_cooling_off": (18, "Resfriando mesa", "warn"),
+    "nozzle_heating": (19, "Aquecendo bocal", "warn"),
+    "nozzle_cooling": (20, "Resfriando bocal", "warn"),
+    "nozzle_cooling_off": (21, "Resfriando bocal", "warn"),
+    "ace_filament_feeding": (22, "Alimentando filamento", "warn"),
+    "extfilbox_filament_feeding": (23, "Alimentando filamento", "warn"),
+    "filament_cutting": (24, "Cortando filamento", "warn"),
+    "ace_filament_unfeeding": (25, "Retraindo filamento", "warn"),
+    "extfilbox_filament_unfeeding": (26, "Retraindo filamento", "warn"),
+    "nozzle_purging": (27, "Purgando bocal", "warn"),
+    "auto_refill": (28, "Recarga automática", "warn"),
+    "frequency_sweeping": (29, "Varredura de ressonância", "warn"),
+    "nozzle_wiping": (30, "Limpando bocal", "warn"),
+    "z_offset_calibrating": (31, "Calibrando offset Z", "warn"),
+    # WorkReport range fallbacks & control lifecycle
+    "wb2_status_exposing": (5, "Expondo camada", "warn"),
+    "wb2_status_filament_motion": (8, "Movendo filamento", "warn"),
+    "wb2_status_axis_move": (8, "Movendo eixos", "warn"),
+    "wb2_status_residue_clean": (5, "Limpando resíduos", "warn"),
+    "wb2_status_z_compensation": (5, "Compensando eixo Z", "warn"),
+    "pausing": (None, "Pausando...", "warn"),
+    "paused": (None, "Pausada", "warn"),
+    "resuming": (None, "Retomando...", "warn"),
+    "stopping": (None, "Parando...", "warn"),
+}
+
+_WB_STAGE_KEY_BY_CODE = {
+    1: "printing",
+    2: "completed",
+    3: "failed",
+    4: "downloading",
+    5: "checking",
+    6: "preheating",
+    7: "slicing",
+    9: "auto_leveling",
+    10: "vibrating",
+    11: "flow_calibrating",
+    12: "drying",
+    13: "fod",
+    14: "waiting",
+    16: "hotbed_heating",
+    17: "hotbed_cooling",
+    18: "hotbed_cooling_off",
+    19: "nozzle_heating",
+    20: "nozzle_cooling",
+    21: "nozzle_cooling_off",
+    22: "ace_filament_feeding",
+    23: "extfilbox_filament_feeding",
+    24: "filament_cutting",
+    25: "ace_filament_unfeeding",
+    26: "extfilbox_filament_unfeeding",
+    27: "nozzle_purging",
+    28: "auto_refill",
+    29: "frequency_sweeping",
+    30: "nozzle_wiping",
+    31: "z_offset_calibrating",
+}
+
+_wb_stage_current = None   # dict: {key, label, cls, code, params, ts, source}
+_wb_stage_history = []     # list of recent dicts: [{key, label, cls, time_str, ts}]
+_wb_last_layer_seen = None
+_wb_last_progress_seen = None
+
+
+def _clear_wb_stages():
+    global _wb_stage_current, _wb_stage_history, _wb_last_layer_seen, _wb_last_progress_seen
+    _wb_stage_current = None
+    _wb_stage_history = []
+    _wb_last_layer_seen = None
+    _wb_last_progress_seen = None
+
+
+def _format_wb_stage_label(key: str, params: dict = None) -> tuple:
+    params = params or {}
+    spec = _WB_STAGE_SPECS.get(key)
+    if not spec:
+        return (key or "Em andamento", "warn")
+    _, base_label, cls = spec
+
+    # Channel / unit formatting for feeding & retracting
+    ch = _as_int(params.get("channel_no"))
+    unit = _as_int(params.get("unit_no"))
+    if key in ("ace_filament_feeding", "extfilbox_filament_feeding"):
+        if ch is not None and ch > 0:
+            if key == "ace_filament_feeding" and unit is not None and unit > 0:
+                return (f"Alimentando ACE {unit} · Canal {ch}", cls)
+            return (f"Alimentando canal {ch}", cls)
+        return ("Alimentando filamento", cls)
+    if key in ("ace_filament_unfeeding", "extfilbox_filament_unfeeding"):
+        if ch is not None and ch > 0:
+            if key == "ace_filament_unfeeding" and unit is not None and unit > 0:
+                return (f"Retraindo ACE {unit} · Canal {ch}", cls)
+            return (f"Retraindo canal {ch}", cls)
+        return ("Retraindo filamento", cls)
+
+    # Target temperature formatting for heating/cooling
+    t = _as_float(params.get("target_temp"))
+    if key in ("hotbed_heating", "hotbed_cooling", "nozzle_heating", "nozzle_cooling"):
+        if t is not None and t > 0:
+            return (f"{base_label} ({int(round(t))}°C)", cls)
+        return (base_label, cls)
+
+    # Drying formatting
+    if key in ("drying", "drying_in_progress"):
+        dt = _as_float(params.get("dry_temp"))
+        if dt is not None and dt > 0:
+            return (f"Secando filamento ({int(round(dt))}°C)", cls)
+        return (base_label, cls)
+
+    return (base_label, cls)
+
+
+def _extract_stage_params(data: dict, key: str = "") -> dict:
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for k in ("target_temp", "unit_no", "channel_no", "dry_remain_time", "dry_temp", "dry_duration", "dry_mode"):
+        v = data.get(k)
+        if v is not None and v != "":
+            out[k] = v
+    settings = data.get("settings") if isinstance(data.get("settings"), dict) else {}
+    if "target_temp" not in out:
+        if key in ("hotbed_heating", "hotbed_cooling") and settings.get("target_hotbed_temp") is not None:
+            out["target_temp"] = settings.get("target_hotbed_temp")
+        elif key in ("nozzle_heating", "nozzle_cooling") and settings.get("target_nozzle_temp") is not None:
+            out["target_temp"] = settings.get("target_nozzle_temp")
+    return out
+
+
+def _resolve_stage_from_code(code, data: dict = None):
+    c = _as_int(code)
+    if c is None:
+        return None
+    key = _WB_STAGE_KEY_BY_CODE.get(c)
+    if not key:
+        return None
+    params = _extract_stage_params(data or {}, key)
+    label, cls = _format_wb_stage_label(key, params)
+    return {"key": key, "label": label, "cls": cls, "code": c, "params": params}
+
+
+def _resolve_stage_from_key(raw_key, data: dict = None):
+    if not raw_key:
+        return None
+    k = str(raw_key).strip().lower()
+    if k in ("", "updated", "ok", "success", "done", "resumed", "free", "idle", "ready"):
+        return None
+    # Direct official key match
+    if k in _WB_STAGE_SPECS:
+        code = _WB_STAGE_SPECS[k][0]
+        params = _extract_stage_params(data or {}, k)
+        label, cls = _format_wb_stage_label(k, params)
+        return {"key": k, "label": label, "cls": cls, "code": code, "params": params}
+    # Numeric code passed as string
+    c = _as_int(k)
+    if c is not None:
+        return _resolve_stage_from_code(c, data)
+    # Heuristic fallback for firmware variants
+    if k in ("busy", "print"):
+        return {"key": "printing", "label": "Imprimindo", "cls": "ok", "code": 1, "params": {}}
+    if "purg" in k or "flush" in k:
+        return {"key": "nozzle_purging", "label": "Purgando bocal", "cls": "warn", "code": 27, "params": {}}
+    if "wip" in k or "clean" in k:
+        return {"key": "nozzle_wiping", "label": "Limpando bocal", "cls": "warn", "code": 30, "params": {}}
+    if "cut" in k:
+        return {"key": "filament_cutting", "label": "Cortando filamento", "cls": "warn", "code": 24, "params": {}}
+    if "unfeed" in k or "retract" in k or "unload" in k:
+        params = _extract_stage_params(data or {}, "extfilbox_filament_unfeeding")
+        label, cls = _format_wb_stage_label("extfilbox_filament_unfeeding", params)
+        return {"key": "extfilbox_filament_unfeeding", "label": label, "cls": cls, "code": 26, "params": params}
+    if "feed" in k or "load" in k:
+        params = _extract_stage_params(data or {}, "extfilbox_filament_feeding")
+        label, cls = _format_wb_stage_label("extfilbox_filament_feeding", params)
+        return {"key": "extfilbox_filament_feeding", "label": label, "cls": cls, "code": 23, "params": params}
+    if "level" in k:
+        return {"key": "auto_leveling", "label": "Nivelando mesa", "cls": "warn", "code": 9, "params": {}}
+    if "preheat" in k:
+        return {"key": "preheating", "label": "Pré-aquecendo", "cls": "warn", "code": 6, "params": {}}
+    if "heat" in k:
+        params = _extract_stage_params(data or {}, "nozzle_heating")
+        label, cls = _format_wb_stage_label("nozzle_heating", params)
+        return {"key": "nozzle_heating", "label": label, "cls": cls, "code": 19, "params": params}
+    if "download" in k:
+        return {"key": "downloading", "label": "Baixando arquivo", "cls": "warn", "code": 4, "params": {}}
+    if "calib" in k:
+        return {"key": "flow_calibrating", "label": "Calibrando fluxo", "cls": "warn", "code": 11, "params": {}}
+    return None
+
+
+def _resolve_work_report_stage(action_type, work_status, data: dict = None):
+    """Exact port of official workReportStatus.js -> resolveWorkReportStatusMeta()."""
+    data = data if isinstance(data, dict) else {}
+    ws = _as_int(work_status)
+    if ws is not None and ws != 1:
+        return None
+    ps = _as_int(data.get("print_status"))
+    at = _as_int(action_type)
+    explicit = ps if (ps is not None and ps in _WB_STAGE_KEY_BY_CODE and ps >= 16) else at
+    if explicit is not None and explicit in _WB_STAGE_KEY_BY_CODE and explicit >= 16:
+        return _resolve_stage_from_code(explicit, data)
+    if at is not None:
+        if 1 <= at <= 20:
+            return {"key": "printing", "label": "Imprimindo", "cls": "ok", "code": 1, "params": {}}
+        if 21 <= at <= 40:
+            return {"key": "auto_leveling", "label": "Nivelando mesa", "cls": "warn", "code": 9, "params": {}}
+        if 41 <= at <= 60:
+            return {"key": "wb2_status_exposing", "label": "Expondo camada", "cls": "warn", "code": 5, "params": {}}
+        if 61 <= at <= 80:
+            return {"key": "wb2_status_filament_motion", "label": "Movendo filamento", "cls": "warn", "code": 8, "params": {}}
+        if 81 <= at <= 100:
+            return {"key": "wb2_status_axis_move", "label": "Movendo eixos", "cls": "warn", "code": 8, "params": {}}
+        if 101 <= at <= 120:
+            return {"key": "wb2_status_residue_clean", "label": "Limpando resíduos", "cls": "warn", "code": 5, "params": {}}
+        if 121 <= at <= 140:
+            return {"key": "wb2_status_z_compensation", "label": "Compensando eixo Z", "cls": "warn", "code": 5, "params": {}}
+        if 141 <= at <= 160:
+            return {"key": "preheating", "label": "Pré-aquecendo", "cls": "warn", "code": 6, "params": {}}
+    if ps is not None and ps in _WB_STAGE_KEY_BY_CODE:
+        return _resolve_stage_from_code(ps, data)
+    return None
+
+
+def _record_wb_stage(stage: dict, source: str = "mqtt"):
+    """Update live stage and append unique transitions to the recent timeline."""
+    global _wb_stage_current, _wb_stage_history
+    if not isinstance(stage, dict) or not stage.get("key"):
+        return
+    now_ts = _now()
+    entry = {
+        "key": stage["key"],
+        "label": stage.get("label") or stage["key"],
+        "cls": stage.get("cls") or "warn",
+        "code": stage.get("code"),
+        "params": dict(stage.get("params") or {}),
+        "ts": now_ts,
+        "source": source,
+    }
+    _wb_stage_current = entry
+    time_str = time.strftime("%H:%M:%S", time.localtime(now_ts))
+    hist_item = {
+        "key": entry["key"],
+        "label": entry["label"],
+        "cls": entry["cls"],
+        "time": time_str,
+        "ts": round(now_ts, 1),
+    }
+    if _wb_stage_history and _wb_stage_history[-1].get("key") == hist_item["key"]:
+        # Refresh label (e.g., target_temp or channel_no filled in) without duplicating step
+        _wb_stage_history[-1] = hist_item
+    else:
+        _wb_stage_history.append(hist_item)
+        if len(_wb_stage_history) > 6:
+            del _wb_stage_history[:-6]
+
+
+def _extract_mcb_feed_stage(payload):
+    """Extract active feed/unfeed stage from multiColorBox/report feed_status if present."""
+    if not isinstance(payload, dict):
+        return None
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    boxes = data.get("multi_color_box") if isinstance(data, dict) else None
+    if not isinstance(boxes, list):
+        return None
+    for box in boxes:
+        if not isinstance(box, dict):
+            continue
+        fs = box.get("feed_status")
+        if not isinstance(fs, dict):
+            continue
+        raw_st = str(fs.get("status") or fs.get("state") or fs.get("action") or "").strip().lower()
+        ch = _as_int(fs.get("channel_no"))
+        if ch is None:
+            idx = _as_int(fs.get("index"))
+            if idx is not None and idx >= 0:
+                ch = idx + 1
+        params = {"channel_no": ch} if (ch is not None and ch > 0) else {}
+        if any(w in raw_st for w in ("unfeed", "retract", "unload")):
+            label, cls = _format_wb_stage_label("extfilbox_filament_unfeeding", params)
+            return {"key": "extfilbox_filament_unfeeding", "label": label, "cls": cls, "code": 26, "params": params}
+        if any(w in raw_st for w in ("feed", "load", "extrud")):
+            label, cls = _format_wb_stage_label("extfilbox_filament_feeding", params)
+            return {"key": "extfilbox_filament_feeding", "label": label, "cls": cls, "code": 23, "params": params}
+        if "cut" in raw_st:
+            return {"key": "filament_cutting", "label": "Cortando filamento", "cls": "warn", "code": 24, "params": {}}
+        if "purg" in raw_st or "flush" in raw_st:
+            return {"key": "nozzle_purging", "label": "Purgando bocal", "cls": "warn", "code": 27, "params": {}}
+    return None
+
 
 class MqttService:
     def __init__(self):
@@ -2793,6 +3119,7 @@ class MqttService:
                 })
                 del STATE.recent_messages[:-10]
                 global _wb_mqtt_temp, _wb_mqtt_temp_ts, _wb_mqtt_fan, _wb_mqtt_light, _wb_mqtt_mcb, _wb_light_on, _wb_fan_pct, _wb_print_started_ts
+                global _wb_last_layer_seen, _wb_last_progress_seen, _wb_stage_current
                 _stop_words = {"stop", "stopped", "stoped", "cancel", "cancelled", "canceled"}
                 _idle_words = {"free", "idle", "ready"}
                 _finish_words = {"complete", "completed", "finish", "finished"}
@@ -2804,22 +3131,39 @@ class MqttService:
                 in_startup_grace = (_now() - _wb_print_started_ts) < 90.0
                 if "status/report" in topic:
                     STATE.status_payload = payload
+                    p_act = str((payload.get("action") if isinstance(payload, dict) else "") or "").strip()
+                    p_data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else {}
+                    # Official workReport carries exact continuous stage (action_type/status/channel_no/target_temp)
+                    if p_act == "workReport" or (isinstance(p_data, dict) and ("action_type" in p_data or "print_status" in p_data)):
+                        wr_stage = _resolve_work_report_stage(
+                            p_data.get("action_type"),
+                            p_data.get("status", 1),
+                            p_data,
+                        )
+                        if wr_stage is not None:
+                            _record_wb_stage(wr_stage, source="workReport")
                     st_val = _find([payload], ["state", "status", "print_status"])
                     st_low = str(st_val).strip().lower() if st_val is not None else ""
                     if st_low in _stop_words:
                         STATE.print_payload = None
                         STATE.project = None
                         _wb_print_started_ts = 0.0
+                        _clear_wb_stages()
                     elif (st_low in _idle_words or st_low in _finish_words) and not in_startup_grace:
                         # Do not wipe an active HTTP project on slow 5-min status heartbeats
                         if not _project_active(STATE.project):
                             STATE.print_payload = None
+                            _clear_wb_stages()
                 elif "print/report" in topic:
                     act_val = _find([payload], ["action"])
-                    st_val = _find([payload], ["state", "print_status"])
+                    st_val = (payload.get("state") if isinstance(payload, dict) else None)
+                    if st_val is None:
+                        st_val = _find([payload], ["state", "print_status"])
+                    p_data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else {}
                     act_low = str(act_val).strip().lower() if act_val is not None else ""
                     st_low = str(st_val).strip().lower() if st_val is not None else ""
                     p_pct = _progress_percent([payload])
+                    p_layer = _metric_int(_find([payload], ["curr_layer", "current_layer", "layer", "layer_num"]))
                     is_sub_action = any(w in act_low for w in _sub_action_words)
                     is_explicit_stop = (act_low in _stop_words) or (st_low in _stop_words)
                     # Only treat "finished"/"complete" as full job end when progress >= 99%
@@ -2837,18 +3181,71 @@ class MqttService:
                     )
                     if is_explicit_stop or is_real_finish or is_real_idle:
                         STATE.print_payload = None
+                        _clear_wb_stages()
                         if is_explicit_stop or is_real_finish:
                             STATE.project = None
                             _wb_print_started_ts = 0.0
                     else:
+                        # Track live stage transitions continuously (official printStartStatus)
+                        stage = None
+                        if st_low == "resumed":
+                            stage = {"key": "printing", "label": "Imprimindo", "cls": "ok", "code": 1, "params": {}}
+                        elif st_low == "updated":
+                            # print/update refreshes temps/fan/progress without changing stage key,
+                            # but can enrich target_temp if currently heating/cooling
+                            if _wb_stage_current and _wb_stage_current.get("key") in (
+                                "hotbed_heating", "hotbed_cooling", "nozzle_heating", "nozzle_cooling"
+                            ):
+                                params = _extract_stage_params(p_data, _wb_stage_current["key"])
+                                if params.get("target_temp") is not None:
+                                    lbl, cls = _format_wb_stage_label(_wb_stage_current["key"], params)
+                                    _record_wb_stage(
+                                        {
+                                            "key": _wb_stage_current["key"],
+                                            "label": lbl,
+                                            "cls": cls,
+                                            "code": _wb_stage_current.get("code"),
+                                            "params": params,
+                                        },
+                                        source="print/update",
+                                    )
+                        else:
+                            stage = _resolve_stage_from_key(st_low, p_data)
+                            if stage is None and isinstance(p_data, dict):
+                                if p_data.get("action_type") is not None or p_data.get("print_status") is not None:
+                                    stage = _resolve_work_report_stage(
+                                        p_data.get("action_type"),
+                                        p_data.get("status", 1),
+                                        p_data,
+                                    )
+                        if stage is not None:
+                            _record_wb_stage(stage, source="print/report")
+                        else:
+                            # Failsafe: if layer or progress actively advanced while stage was stuck
+                            # on a transient preparation/purge step, transition back to printing.
+                            layer_adv = (p_layer is not None and _wb_last_layer_seen is not None and p_layer > _wb_last_layer_seen)
+                            pct_adv = (p_pct is not None and _wb_last_progress_seen is not None and p_pct > _wb_last_progress_seen and p_pct > 1)
+                            if (layer_adv or pct_adv) and _wb_stage_current and _wb_stage_current.get("key") not in ("printing", "paused", "pausing", "stopping"):
+                                if (_now() - float(_wb_stage_current.get("ts") or 0.0)) >= 12.0:
+                                    _record_wb_stage(
+                                        {"key": "printing", "label": "Imprimindo", "cls": "ok", "code": 1, "params": {}},
+                                        source="progress",
+                                    )
+                        if p_layer is not None and p_layer > 0:
+                            _wb_last_layer_seen = p_layer
+                        if p_pct is not None and p_pct > 0:
+                            _wb_last_progress_seen = p_pct
+
                         # Preserve last known job fields (progress/layer/filename/remain_time)
                         # across transient sub-events like color change / feeding / flushing / purging
                         _pct_keys = ("progress", "print_progress", "percent", "percentage", "rate")
                         if isinstance(payload, dict) and isinstance(STATE.print_payload, dict):
                             merged = dict(STATE.print_payload)
-                            # Never let a sub-action "finished" or sub-action progress (e.g. download 100%)
+                            # Never let a sub-action "finished", "updated", or sub-action progress (e.g. download 100%)
                             # overwrite active print state or job progress
                             for pk, pv in payload.items():
+                                if pk in ("state", "print_status") and str(pv or "").strip().lower() == "updated":
+                                    continue
                                 if pk in ("state", "print_status") and str(pv or "").strip().lower() in (_finish_words | _idle_words) and (p_pct is None or p_pct < 99):
                                     continue
                                 if is_sub_action and pk in _pct_keys:
@@ -2858,6 +3255,8 @@ class MqttService:
                                 mdata = dict(STATE.print_payload["data"])
                                 for dk, dv in payload["data"].items():
                                     if dv is not None and dv != "":
+                                        if dk in ("state", "print_status") and str(dv).strip().lower() == "updated":
+                                            continue
                                         if dk in ("state", "print_status") and str(dv).strip().lower() in (_finish_words | _idle_words) and (p_pct is None or p_pct < 99):
                                             continue
                                         if is_sub_action and dk in _pct_keys:
@@ -2885,6 +3284,9 @@ class MqttService:
                         _wb_light_on = bool(lv)
                 elif "multiColorBox/report" in topic:
                     _wb_mqtt_mcb = payload
+                    mcb_stage = _extract_mcb_feed_stage(payload)
+                    if mcb_stage is not None:
+                        _record_wb_stage(mcb_stage, source="mcb")
         except Exception:
             pass
 
@@ -5192,38 +5594,22 @@ def wb_move_axis(axis, move_type, distance=0):
         return False, "Movimentação bloqueada durante impressão ativa."
     move_type = int(move_type)
     distance = int(distance or 0)
-    # "all" = Home all axes (XY then Z, both verified on Kobra X)
+    # Official Workbench AXIS_MAP: 1=X, 2=Y, 3=Z, 4=XY, 5=XYZ (Home All)
     if str(axis).strip().lower() == "all":
-        ok_xy, msg_xy = _send_wb_order(
-            201,
-            data={"axis": 4, "move_type": 2, "distance": 0},
-            use_project=False,
-            str_order_id=True,
-        )
-        if not ok_xy:
-            return False, msg_xy
-        time.sleep(0.4)
-        ok_z, msg_z = _send_wb_order(
-            201,
-            data={"axis": 3, "move_type": 2, "distance": 0},
-            use_project=False,
-            str_order_id=True,
-        )
-        if not ok_z:
-            return False, msg_z
-        return True, "Início de todos os eixos (X, Y e Z) enviado."
+        axis = 5
+    else:
+        axis = int(axis)
 
-    axis = int(axis)
     ok, msg = _send_wb_order(
         201,
-        data={"axis": axis, "move_type": move_type, "distance": distance},
+        data={"axis": axis, "move_type": move_type, "distance": 0 if move_type == 2 else distance},
         use_project=False,
         str_order_id=True,
     )
     if not ok:
         return False, msg
     if move_type == 2:
-        names = {1: "X", 2: "Y", 3: "Z", 4: "X e Y"}
+        names = {1: "X", 2: "Y", 3: "Z", 4: "X e Y", 5: "todos os eixos (X, Y e Z)"}
         return True, "Home de %s enviado." % names.get(axis, "eixo")
     ax_names = {1: "X", 2: "Y", 3: "Z"}
     sign = "+" if move_type == 1 else "-"
@@ -5231,27 +5617,28 @@ def wb_move_axis(axis, move_type, distance=0):
 
 
 def wb_unlock_motors():
-    """Release / disable stepper motors for manual movement (M84 equivalent)."""
+    """Release / disable stepper motors for manual movement (official order 1213 turnOff)."""
     if _print_in_progress():
         return False, "Destravamento bloqueado durante impressão ativa."
-    # Try order 201 move_type=3 (stepper release) first, then fallback to order 202
+    # Official Workbench http_turnOff -> order_id 1213
     ok, msg = _send_wb_order(
+        1213,
+        data={},
+        use_project=False,
+        str_order_id=False,
+    )
+    if ok:
+        return True, "Motores destravados para movimento manual."
+    # Fallback for older firmware variants
+    ok2, msg2 = _send_wb_order(
         201,
         data={"axis": 4, "move_type": 3, "distance": 0},
         use_project=False,
         str_order_id=True,
     )
-    if ok:
-        return True, "Motores destravados para movimento manual."
-    ok2, msg2 = _send_wb_order(
-        202,
-        data={"axis": 4, "status": 0},
-        use_project=False,
-        str_order_id=True,
-    )
     if ok2:
         return True, "Motores destravados para movimento manual."
-    return False, "Não foi possível destravar motores: %s" % (msg2 or msg)
+    return False, "Não foi possível destravar motores: %s" % (msg or msg2)
 
 
 def wb_set_temperature(nozzle_temp=None, bed_temp=None):
@@ -5487,6 +5874,8 @@ def build_status():
         camera_error = STATE.camera_error
         camera_started = STATE.camera_started
         video_ts = STATE.video_ts
+        live_stage = dict(_wb_stage_current) if isinstance(_wb_stage_current, dict) else None
+        stage_history = [dict(item) for item in _wb_stage_history]
 
     payloads = [status_payload, print_payload]
     # print/report is the printer's live job stream. status/report is a slower
@@ -5588,20 +5977,67 @@ def build_status():
         filename = job_file
     if printing and not filename and _wb_last_started_name:
         filename = _wb_last_started_name
+    # Resolve detailed continuous stage (live MQTT > HTTP project status_params/print_status > fallback)
+    resolved_stage = None
     if printing:
-        ps_low = str(print_state or "").strip().lower()
-        # Never display "Pronta" / "free" while an active print is preparing/heating/purging!
-        if ps_low in ("", "free", "idle", "ready", "1", "none", "stoped", "stopped"):
-            if job_paused:
-                print_state = "paused"
-            elif job_status == 4:
-                print_state = "downloading"
-            elif job_status == 6 or (nozzle is not None and nozzle_target and nozzle < nozzle_target - 4) or (bed is not None and bed_target and bed < bed_target - 3):
-                print_state = "heating"
-            elif (progress or 0) <= 0:
-                print_state = "purging"
-            else:
-                print_state = "printing"
+        if job_paused and (not live_stage or live_stage.get("key") not in ("pausing", "resuming", "stopping")):
+            resolved_stage = {"key": "paused", "label": "Pausada", "cls": "warn", "code": None, "params": {}}
+        elif live_stage is not None:
+            resolved_stage = live_stage
+        else:
+            # Hydrate from HTTP project (supports status_params + detailed print_status 16..31)
+            proj_params = project.get("status_params") if isinstance(project, dict) and isinstance(project.get("status_params"), dict) else {}
+            if proj_params:
+                resolved_stage = _resolve_work_report_stage(
+                    proj_params.get("action_type"),
+                    proj_params.get("status", 1),
+                    {**proj_params, "print_status": job_status},
+                )
+            if resolved_stage is None and job_status is not None:
+                resolved_stage = _resolve_stage_from_code(job_status, job_settings)
+            if resolved_stage is None:
+                resolved_stage = _resolve_stage_from_key(print_state, job_settings)
+
+        if resolved_stage is not None:
+            print_state = resolved_stage["key"]
+        else:
+            ps_low = str(print_state or "").strip().lower()
+            # Never display "Pronta" / "free" while an active print is preparing/heating/purging!
+            if ps_low in ("", "free", "idle", "ready", "1", "none", "stoped", "stopped", "updated"):
+                if job_paused:
+                    print_state = "paused"
+                    resolved_stage = {"key": "paused", "label": "Pausada", "cls": "warn", "code": None, "params": {}}
+                elif job_status == 4:
+                    print_state = "downloading"
+                    resolved_stage = {"key": "downloading", "label": "Baixando arquivo", "cls": "warn", "code": 4, "params": {}}
+                elif job_status == 6 or (nozzle is not None and nozzle_target and nozzle < nozzle_target - 4) or (bed is not None and bed_target and bed < bed_target - 3):
+                    if nozzle is not None and nozzle_target and nozzle < nozzle_target - 4:
+                        print_state = "nozzle_heating"
+                        resolved_stage = {
+                            "key": "nozzle_heating",
+                            "label": "Aquecendo bocal (%d°C)" % int(round(nozzle_target)),
+                            "cls": "warn",
+                            "code": 19,
+                            "params": {"target_temp": nozzle_target},
+                        }
+                    elif bed is not None and bed_target and bed < bed_target - 3:
+                        print_state = "hotbed_heating"
+                        resolved_stage = {
+                            "key": "hotbed_heating",
+                            "label": "Aquecendo mesa (%d°C)" % int(round(bed_target)),
+                            "cls": "warn",
+                            "code": 16,
+                            "params": {"target_temp": bed_target},
+                        }
+                    else:
+                        print_state = "preheating"
+                        resolved_stage = {"key": "preheating", "label": "Pré-aquecendo", "cls": "warn", "code": 6, "params": {}}
+                elif (progress or 0) <= 0:
+                    print_state = "preheating"
+                    resolved_stage = {"key": "preheating", "label": "Preparando impressão", "cls": "warn", "code": 6, "params": {}}
+                else:
+                    print_state = "printing"
+                    resolved_stage = {"key": "printing", "label": "Imprimindo", "cls": "ok", "code": 1, "params": {}}
     if not printing:
         progress = 0
         layer = None
@@ -5609,8 +6045,21 @@ def build_status():
         filename = ""
         remaining = None
         elapsed = None
-        if str(print_state or "").strip().lower() in ("busy", "printing", "print", "1", "purging", "heating"):
-            print_state = "free"
+        # Keep non-print filament/axis stages visible briefly (e.g. manual feed/retract while idle)
+        if live_stage and (_now() - float(live_stage.get("ts") or 0.0)) < 25.0 and live_stage.get("key") in (
+            "ace_filament_feeding", "extfilbox_filament_feeding",
+            "ace_filament_unfeeding", "extfilbox_filament_unfeeding",
+            "filament_cutting", "nozzle_purging", "nozzle_wiping",
+            "wb2_status_filament_motion", "wb2_status_axis_move",
+            "auto_leveling", "flow_calibrating", "frequency_sweeping", "z_offset_calibrating",
+        ):
+            resolved_stage = live_stage
+            print_state = live_stage["key"]
+        else:
+            resolved_stage = None
+            stage_history = []
+            if str(print_state or "").strip().lower() in ("busy", "printing", "print", "1", "purging", "heating", "updated"):
+                print_state = "free"
     else:
         if remaining is None:
             remaining = job_remaining
@@ -5716,6 +6165,18 @@ def build_status():
         },
         "print": {
             "state": print_state,
+            "stage": (
+                {
+                    "key": resolved_stage.get("key"),
+                    "label": resolved_stage.get("label"),
+                    "cls": resolved_stage.get("cls") or "warn",
+                    "code": resolved_stage.get("code"),
+                    "params": resolved_stage.get("params") or {},
+                    "ts": round(float(resolved_stage.get("ts") or 0.0), 1) if resolved_stage.get("ts") else None,
+                }
+                if resolved_stage else None
+            ),
+            "stage_history": stage_history,
             "progress": progress,
             "layer": layer,
             "total_layers": total_layers,
@@ -5738,7 +6199,7 @@ def build_status():
             "age": project_age,
             "error": project_error,
             "busy": control_busy,
-            "can_pause": can_control and job_status == PAUSE_RESUME_PROJECT_STATE and not job_paused,
+            "can_pause": can_control and (job_status not in (2, 3, 4, 7)) and not job_paused,
             "can_resume": can_control and job_paused,
             "can_stop": can_control,
         },
@@ -6772,6 +7233,52 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     transition: width 280ms cubic-bezier(0.16, 1, 0.3, 1);
   }
 
+  .stage-track {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    margin-top: 8px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: var(--surface-2);
+    border: 1px solid var(--border-subtle);
+    font-size: 11px;
+    line-height: 1.3;
+  }
+  .stage-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    color: var(--fg-muted);
+    background: transparent;
+    white-space: nowrap;
+  }
+  .stage-chip.active {
+    color: var(--fg);
+    font-weight: 600;
+    background: rgba(245, 158, 11, 0.16);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+  }
+  .stage-chip.active.ok {
+    background: rgba(0, 184, 148, 0.16);
+    border-color: rgba(0, 184, 148, 0.38);
+  }
+  .stage-chip-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+    opacity: 0.9;
+  }
+  .stage-sep {
+    color: var(--fg-muted);
+    opacity: 0.5;
+    user-select: none;
+  }
+
   .job-stats {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -7785,7 +8292,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <button id="btnOpenDiag" type="button" class="btn-sm ghost">MQTT</button>
       </div>
       <div class="row-between">
-        <span class="muted" id="pluginVersionLabel">Workbench v1.3.2</span>
+        <span class="muted" id="pluginVersionLabel">Workbench v1.3.3</span>
         <button id="btnCheckUpdate" type="button" class="btn-sm ghost" title="Verificar atualizações do plugin no GitHub">Atualizar</button>
       </div>
     </div>
@@ -7909,7 +8416,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <div class="motion-wrap">
               <div class="motion-left">
                 <div class="side-home-col">
-                  <button type="button" class="round-icon-btn" data-axis="all" data-dir="2" title="Início de todos os eixos (X, Y e Z)" aria-label="Início de todos os eixos">
+                  <button type="button" class="round-icon-btn" data-axis="5" data-dir="2" title="Home todos os eixos (X, Y e Z)" aria-label="Home todos os eixos (X, Y e Z)">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 10v10h14V10"/><path d="M9 20v-6h6v6"/></svg>
                   </button>
                   <button id="btnUnlockMotors" type="button" class="round-icon-btn" title="Movimento manual (Destravar motores)" aria-label="Movimento manual">
@@ -7922,7 +8429,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                   <button type="button" class="dpad-btn dpad-down" data-axis="2" data-dir="0" title="Mover Y-">▼ Y</button>
                   <button type="button" class="dpad-btn dpad-left" data-axis="1" data-dir="0" title="Mover X-">◀ X</button>
                   <button type="button" class="dpad-btn dpad-right" data-axis="1" data-dir="1" title="Mover X+">X ▶</button>
-                  <button type="button" class="dpad-center" data-axis="4" data-dir="2" title="Home todos os eixos (X, Y, Z)" aria-label="Home X Y Z">
+                  <button type="button" class="dpad-center" data-axis="4" data-dir="2" title="Home X e Y" aria-label="Home X e Y">
                     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 10v10h14V10"/><path d="M9 20v-6h6v6"/></svg>
                   </button>
                 </div>
@@ -7989,6 +8496,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               <div class="bar"><div id="bar"></div></div>
             </div>
           </div>
+
+          <div id="stageTrack" class="stage-track" style="display:none" aria-label="Etapas em andamento"></div>
 
           <div class="job-stats">
             <div>
@@ -8432,18 +8941,68 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     var d = new Date(Date.now() + Math.round(minutes * 60) * 1000);
     return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
   }
-  function translateState(raw) {
+  function translateState(raw, stageObj) {
+    if (stageObj && stageObj.label) {
+      return { text: stageObj.label, cls: stageObj.cls || "warn" };
+    }
     if (!raw) return { text: "Ociosa", cls: "off" };
     var s = String(raw).toLowerCase();
-    if (s === "busy" || s === "printing" || s === "print") return { text: "Imprimindo", cls: "ok" };
-    if (s === "paused" || s === "pause" || s === "pausing") return { text: "Pausada", cls: "warn" };
-    if (s.indexOf("filament") >= 0 || s.indexOf("color") >= 0 || s.indexOf("feed") >= 0 || s.indexOf("retract") >= 0 || s.indexOf("flush") >= 0 || s.indexOf("purg") >= 0 || s.indexOf("chang") >= 0 || s.indexOf("cut") >= 0 || s.indexOf("switch") >= 0 || s.indexOf("prepar") >= 0) return { text: "Purgando / Preparando", cls: "warn" };
+    var map = {
+      printing: { text: "Imprimindo", cls: "ok" },
+      busy: { text: "Imprimindo", cls: "ok" },
+      print: { text: "Imprimindo", cls: "ok" },
+      paused: { text: "Pausada", cls: "warn" },
+      pause: { text: "Pausada", cls: "warn" },
+      pausing: { text: "Pausando...", cls: "warn" },
+      resuming: { text: "Retomando...", cls: "warn" },
+      stopping: { text: "Parando...", cls: "warn" },
+      downloading: { text: "Baixando arquivo", cls: "warn" },
+      checking: { text: "Verificando arquivo", cls: "warn" },
+      preheating: { text: "Pré-aquecendo", cls: "warn" },
+      slicing: { text: "Fatiando", cls: "warn" },
+      auto_leveling: { text: "Nivelando mesa", cls: "warn" },
+      vibrating: { text: "Compensando vibração", cls: "warn" },
+      flow_calibrating: { text: "Calibrando fluxo", cls: "warn" },
+      drying: { text: "Secando filamento", cls: "warn" },
+      drying_in_progress: { text: "Secando filamento", cls: "warn" },
+      fod: { text: "Detectando objetos", cls: "warn" },
+      waiting: { text: "Aguardando confirmação", cls: "warn" },
+      hotbed_heating: { text: "Aquecendo mesa", cls: "warn" },
+      hotbed_cooling: { text: "Resfriando mesa", cls: "warn" },
+      hotbed_cooling_off: { text: "Resfriando mesa", cls: "warn" },
+      nozzle_heating: { text: "Aquecendo bocal", cls: "warn" },
+      nozzle_cooling: { text: "Resfriando bocal", cls: "warn" },
+      nozzle_cooling_off: { text: "Resfriando bocal", cls: "warn" },
+      ace_filament_feeding: { text: "Alimentando filamento", cls: "warn" },
+      extfilbox_filament_feeding: { text: "Alimentando filamento", cls: "warn" },
+      filament_cutting: { text: "Cortando filamento", cls: "warn" },
+      ace_filament_unfeeding: { text: "Retraindo filamento", cls: "warn" },
+      extfilbox_filament_unfeeding: { text: "Retraindo filamento", cls: "warn" },
+      nozzle_purging: { text: "Purgando bocal", cls: "warn" },
+      auto_refill: { text: "Recarga automática", cls: "warn" },
+      frequency_sweeping: { text: "Varredura de ressonância", cls: "warn" },
+      nozzle_wiping: { text: "Limpando bocal", cls: "warn" },
+      z_offset_calibrating: { text: "Calibrando offset Z", cls: "warn" },
+      wb2_status_filament_motion: { text: "Movendo filamento", cls: "warn" },
+      wb2_status_axis_move: { text: "Movendo eixos", cls: "warn" },
+      wb2_status_residue_clean: { text: "Limpando resíduos", cls: "warn" },
+      wb2_status_z_compensation: { text: "Compensando eixo Z", cls: "warn" },
+      free: { text: "Pronta", cls: "off" },
+      idle: { text: "Pronta", cls: "off" },
+      ready: { text: "Pronta", cls: "off" },
+      error: { text: "Erro", cls: "err" },
+      fault: { text: "Erro", cls: "err" }
+    };
+    if (map[s]) return map[s];
+    if (s.indexOf("purg") >= 0 || s.indexOf("flush") >= 0) return { text: "Purgando bocal", cls: "warn" };
+    if (s.indexOf("unfeed") >= 0 || s.indexOf("retract") >= 0 || s.indexOf("unload") >= 0) return { text: "Retraindo filamento", cls: "warn" };
+    if (s.indexOf("feed") >= 0 || s.indexOf("load") >= 0) return { text: "Alimentando filamento", cls: "warn" };
+    if (s.indexOf("cut") >= 0) return { text: "Cortando filamento", cls: "warn" };
+    if (s.indexOf("wip") >= 0 || s.indexOf("clean") >= 0) return { text: "Limpando bocal", cls: "warn" };
     if (s.indexOf("download") >= 0) return { text: "Baixando arquivo", cls: "warn" };
     if (s.indexOf("heat") >= 0) return { text: "Aquecendo", cls: "warn" };
-    if (s.indexOf("level") >= 0) return { text: "Nivelando", cls: "warn" };
+    if (s.indexOf("level") >= 0) return { text: "Nivelando mesa", cls: "warn" };
     if (s.indexOf("calib") >= 0) return { text: "Calibrando", cls: "warn" };
-    if (s === "free" || s === "idle" || s === "ready") return { text: "Pronta", cls: "off" };
-    if (s === "error" || s === "fault") return { text: "Erro", cls: "err" };
     return { text: raw, cls: "off" };
   }
 
@@ -9096,9 +9655,43 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     var p = d.print || {};
-    var st = translateState(p.state);
+    var st = translateState(p.state, p.stage);
     set("printState", st.text);
     $("printStateBadge").className = "badge " + st.cls;
+
+    var trackEl = $("stageTrack");
+    if (trackEl) {
+      var hist = Array.isArray(p.stage_history) ? p.stage_history : [];
+      var items = hist.slice(-4);
+      if (items.length === 0 && p.stage && p.stage.label) {
+        items = [{ label: p.stage.label, cls: p.stage.cls || "warn", time: "" }];
+      }
+      if (items.length > 0 && (d.printing || (p.stage && p.stage.key && p.stage.key !== "printing"))) {
+        trackEl.innerHTML = "";
+        items.forEach(function (it, idx) {
+          if (idx > 0) {
+            var sep = document.createElement("span");
+            sep.className = "stage-sep";
+            sep.textContent = "›";
+            trackEl.appendChild(sep);
+          }
+          var isLast = idx === items.length - 1;
+          var chip = document.createElement("span");
+          chip.className = "stage-chip" + (isLast ? (" active " + (it.cls || "warn")) : "");
+          if (it.time) chip.title = it.time;
+          if (isLast) {
+            var dotEl = document.createElement("span");
+            dotEl.className = "stage-chip-dot";
+            chip.appendChild(dotEl);
+          }
+          chip.appendChild(document.createTextNode(it.label || ""));
+          trackEl.appendChild(chip);
+        });
+        trackEl.style.display = "flex";
+      } else {
+        trackEl.style.display = "none";
+      }
+    }
 
     var layerText = p.layer;
     if (p.layer != null && p.total_layers) layerText = (p.layer_estimated ? "~" : "") + p.layer + " / " + p.total_layers;

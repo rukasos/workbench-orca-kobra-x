@@ -1,0 +1,125 @@
+﻿param(
+    [string]$Notes = "",
+    [string]$PublicRepoUrl = "https://github.com/rukasos/workbench-orca-kobra-x.git"
+)
+
+$ErrorActionPreference = "Continue"
+$env:GIT_TERMINAL_PROMPT = "0"
+
+function Invoke-Git {
+    param([string[]]$GitArgs)
+    $out = & git @GitArgs 2>&1
+    return @{ Code = $LASTEXITCODE; Output = ($out -join "`n") }
+}
+
+$SourceDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$PluginFile = Join-Path $SourceDir "anycubic_cloud_workbench.py"
+
+# Reaproveita credencial HTTPS do remote origin local (em memoria, sem logar nem gravar)
+$PushRepoUrl = $PublicRepoUrl
+$originUrl = (git -C $SourceDir remote get-url origin 2>$null)
+if ($originUrl -and $originUrl -match '^https://([^@]+)@github\.com/') {
+    $cred = $Matches[1]
+    if ($PublicRepoUrl -match '^https://github\.com/(.+)$') {
+        $PushRepoUrl = "https://$cred@github.com/$($Matches[1])"
+    }
+}
+
+if (-not (Test-Path $PluginFile)) {
+    throw "Arquivo não encontrado: $PluginFile"
+}
+
+# 1. Valida sintaxe Python antes de publicar
+python -m py_compile $PluginFile
+if ($LASTEXITCODE -ne 0) {
+    throw "Erro de sintaxe em anycubic_cloud_workbench.py. Publicação abortada."
+}
+
+# 2. Lê PLUGIN_VERSION e calcula SHA-256
+$Content = Get-Content -Raw -Encoding UTF8 $PluginFile
+if ($Content -notmatch 'PLUGIN_VERSION\s*=\s*"([^"]+)"') {
+    throw "Não foi possível localizar PLUGIN_VERSION em anycubic_cloud_workbench.py"
+}
+$Version = $Matches[1]
+$Sha256 = (Get-FileHash -Algorithm SHA256 $PluginFile).Hash.ToLower()
+
+Write-Host "Publicando Anycubic Cloud Workbench v$Version (SHA256: $Sha256)..." -ForegroundColor Cyan
+
+# 3. Prepara clone temporário do repositório público
+$TempDir = Join-Path $env:TEMP ("wb_public_release_" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $TempDir | Out-Null
+
+try {
+    $cloneRes = Invoke-Git @("clone", $PushRepoUrl, $TempDir)
+    if ($cloneRes.Code -ne 0) {
+        # Repo vazio recém-criado: inicializa localmente
+        Push-Location $TempDir
+        Invoke-Git @("init", "-b", "main") | Out-Null
+        Invoke-Git @("remote", "add", "origin", $PushRepoUrl) | Out-Null
+        Pop-Location
+    }
+
+    Push-Location $TempDir
+    # Herda user.name / user.email do repo principal caso nao estejam no global
+    $srcName = (git -C $SourceDir config user.name 2>$null)
+    $srcEmail = (git -C $SourceDir config user.email 2>$null)
+    if ($srcName) { Invoke-Git @("config", "user.name", $srcName.Trim()) | Out-Null }
+    if ($srcEmail) { Invoke-Git @("config", "user.email", $srcEmail.Trim()) | Out-Null }
+
+    # Garante branch main
+    $branchRes = Invoke-Git @("rev-parse", "--abbrev-ref", "HEAD")
+    $branch = $branchRes.Output.Trim()
+    if ($branchRes.Code -ne 0 -or -not $branch -or $branch -eq "HEAD") {
+        Invoke-Git @("checkout", "-B", "main") | Out-Null
+    } elseif ($branch -ne "main") {
+        Invoke-Git @("checkout", "-B", "main") | Out-Null
+    }
+
+    # Copia apenas arquivos públicos seguros (nunca state.json / wb_prefs.json / __pycache__)
+    $PublicFiles = @(
+        "anycubic_cloud_workbench.py",
+        "Instalar_Workbench_Kobra_X.bat",
+        "instalar_anycubic_cloud_workbench.ps1",
+        "README.md"
+    )
+    foreach ($f in $PublicFiles) {
+        $src = Join-Path $SourceDir $f
+        if (Test-Path $src) {
+            Copy-Item -Force $src (Join-Path $TempDir $f)
+        }
+    }
+
+    # Gera version.json sem BOM
+    $ManifestObj = [ordered]@{
+        version    = $Version
+        sha256     = $Sha256
+        updated_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        notes      = $Notes
+    }
+    $ManifestJson = $ManifestObj | ConvertTo-Json -Depth 4
+    $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText((Join-Path $TempDir "version.json"), $ManifestJson + "`n", $Utf8NoBom)
+
+    Invoke-Git @("add", "anycubic_cloud_workbench.py", "Instalar_Workbench_Kobra_X.bat", "instalar_anycubic_cloud_workbench.ps1", "README.md", "version.json") | Out-Null
+    $statusRes = Invoke-Git @("status", "--porcelain")
+    if (-not $statusRes.Output.Trim()) {
+        Write-Host "Nenhuma alteração nova para publicar no repositório público." -ForegroundColor Yellow
+    } else {
+        $msg = if ($Notes) { "release: Workbench v$Version - $Notes" } else { "release: Workbench v$Version" }
+        $commitRes = Invoke-Git @("commit", "-m", $msg)
+        if ($commitRes.Code -ne 0) {
+            throw "Falha no git commit: $($commitRes.Output)"
+        }
+        $pushRes = Invoke-Git @("push", "-u", "origin", "main")
+        if ($pushRes.Code -ne 0) {
+            throw "Falha no git push para $PublicRepoUrl : $($pushRes.Output)"
+        }
+        Write-Host "Publicado com sucesso: v$Version em $PublicRepoUrl" -ForegroundColor Green
+    }
+    Pop-Location
+}
+finally {
+    if (Test-Path $TempDir) {
+        Remove-Item -Recurse -Force $TempDir -ErrorAction SilentlyContinue
+    }
+}

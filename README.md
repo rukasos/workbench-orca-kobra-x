@@ -29,11 +29,17 @@ Baseado no backend open-source (MIT) `Bob-41/anycubic-plugin` v1.0.0, com camada
 
 ---
 
-## Atualização Rápida (quem já tem instalado)
+## Atualização Automática (v1.3.2+)
+A partir da versão **1.3.2**, o plugin verifica atualizações automaticamente no repositório público `rukasos/workbench-orca-kobra-x` sempre que o OrcaSlicer é aberto (ou ao clicar em **Atualizar** no rodapé da barra lateral esquerda).
+- Antes de aplicar, o plugin valida o hash **SHA-256** e a sintaxe Python do arquivo baixado.
+- Se houver versão nova, ele aplica automaticamente sem mexer no seu login (`state.json`) e exibe um aviso para **reiniciar o OrcaSlicer**.
+
+## Atualização Manual (quem está em versão anterior à 1.3.2)
 1. **Feche o OrcaSlicer** completamente.
 2. Extraia o pacote e dê duplo clique em **`Instalar_Workbench_Kobra_X.bat`**.
 3. **Reabra o OrcaSlicer** — seu login e suas impressoras continuam salvos.
 
-### Novidades desta versão (Multi-Impressora)
-- **Câmera sincronizada ao trocar de impressora:** ao clicar em **Trocar**, a transmissão da impressora anterior é encerrada automaticamente e reconectada na nova impressora selecionada.
-- **Troca de impressora na janela "Iniciar impressão":** contas com 2 ou mais impressoras agora exibem um seletor de impressora no topo da janela de envio, atualizando os 4 canais e o mapeamento automático de cores na hora.
+### Novidades (v1.3.2)
+- **Auto-updater integrado:** atualização automática direto do GitHub + botão **Atualizar** na barra lateral.
+- **v1.3.1:** correção de detecção de impressão ativa em 1% e slot de filamento ativo ao vivo via MQTT.
+- **v1.3.0 (Multi-Impressora):** câmera sincronizada ao trocar de impressora + seletor de impressora na janela **Iniciar impressão** atualizando os 4 canais e o mapeamento de cores na hora.

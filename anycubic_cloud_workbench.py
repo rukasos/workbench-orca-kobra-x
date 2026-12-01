@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.3.1"
+# version = "1.3.2"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -156,7 +156,163 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.3.1"
+PLUGIN_VERSION = "1.3.2"
+
+# Auto-updater: checks the dedicated public plugin repo on startup (and on
+# manual request) so friends/other PCs receive new versions automatically
+# without touching state.json or wb_prefs.json.
+UPDATE_REPO = "rukasos/workbench-orca-kobra-x"
+UPDATE_BRANCH = "main"
+UPDATE_MANIFEST_URL = (
+    f"https://raw.githubusercontent.com/{UPDATE_REPO}/{UPDATE_BRANCH}/version.json"
+)
+UPDATE_SCRIPT_URL = (
+    f"https://raw.githubusercontent.com/{UPDATE_REPO}/{UPDATE_BRANCH}/anycubic_cloud_workbench.py"
+)
+UPDATE_CHECK_INTERVAL = 6 * 3600  # 6 hours between automatic checks
+UPDATE_HTTP_TIMEOUT = 12
+
+_update_lock = threading.Lock()
+_update_state = {
+    "current_version": PLUGIN_VERSION,
+    "latest_version": PLUGIN_VERSION,
+    "status": "idle",        # idle | checking | up_to_date | updated | error
+    "message": "",
+    "notes": "",
+    "last_check_ts": 0.0,
+    "restart_required": False,
+}
+
+
+def _parse_version(ver: str) -> tuple:
+    nums = re.findall(r"\d+", str(ver or ""))
+    return tuple(int(n) for n in nums) if nums else (0,)
+
+
+def updater_status() -> dict:
+    with _update_lock:
+        return dict(_update_state)
+
+
+def _fetch_raw_bytes(url: str, timeout: int = UPDATE_HTTP_TIMEOUT) -> bytes:
+    from urllib import request as urlrequest
+    sep = "&" if "?" in url else "?"
+    bust_url = f"{url}{sep}t={int(time.time())}"
+    req = urlrequest.Request(
+        bust_url,
+        headers={
+            "User-Agent": f"AnycubicCloudWorkbench/{PLUGIN_VERSION}",
+            "Cache-Control": "no-cache",
+        },
+    )
+    with urlrequest.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def _check_and_apply_update(manual: bool = False, on_done=None):
+    with _update_lock:
+        if _update_state["status"] == "checking":
+            return
+        if _update_state["restart_required"] and not manual:
+            return
+        now = time.time()
+        if not manual and _update_state["last_check_ts"] and (now - _update_state["last_check_ts"]) < UPDATE_CHECK_INTERVAL:
+            return
+        _update_state["status"] = "checking"
+        _update_state["message"] = "Verificando atualizações..."
+    if on_done:
+        try:
+            on_done()
+        except Exception:
+            pass
+
+    try:
+        manifest_raw = _fetch_raw_bytes(UPDATE_MANIFEST_URL)
+        manifest = json.loads(manifest_raw.decode("utf-8"))
+        remote_ver = str(manifest.get("version") or "").strip()
+        expected_sha = str(manifest.get("sha256") or "").strip().lower()
+        notes = str(manifest.get("notes") or "").strip()
+        if not remote_ver:
+            raise ValueError("Manifesto de versão inválido.")
+
+        if _parse_version(remote_ver) <= _parse_version(PLUGIN_VERSION):
+            with _update_lock:
+                _update_state["latest_version"] = remote_ver
+                _update_state["status"] = "up_to_date"
+                _update_state["message"] = f"Atualizado (v{PLUGIN_VERSION})"
+                _update_state["notes"] = notes
+                _update_state["last_check_ts"] = time.time()
+            if manual:
+                STATE.set_notice(f"Workbench já está na versão mais recente (v{PLUGIN_VERSION}).")
+            return
+
+        script_url = str(manifest.get("script_url") or UPDATE_SCRIPT_URL).strip()
+        if not script_url.startswith("https://raw.githubusercontent.com/"):
+            script_url = UPDATE_SCRIPT_URL
+        script_bytes = _fetch_raw_bytes(script_url, timeout=30)
+        if len(script_bytes) < 50000:
+            raise ValueError("Arquivo baixado parece incompleto.")
+
+        actual_sha = hashlib.sha256(script_bytes).hexdigest().lower()
+        if expected_sha and actual_sha != expected_sha:
+            raise ValueError("Falha na verificação SHA-256 da atualização.")
+
+        code_text = script_bytes.decode("utf-8")
+        if "PLUGIN_VERSION" not in code_text or "AnycubicCloudPlugin" not in code_text:
+            raise ValueError("Conteúdo baixado não é um plugin válido.")
+
+        # Validate Python syntax in-memory before touching the installed file
+        compile(code_text, "anycubic_cloud_workbench.py", "exec")
+
+        target_path = os.path.abspath(__file__)
+        tmp_path = target_path + ".update.tmp"
+        bak_path = target_path + ".bak"
+        with open(tmp_path, "wb") as f:
+            f.write(script_bytes)
+        try:
+            with open(target_path, "rb") as src, open(bak_path, "wb") as dst:
+                dst.write(src.read())
+        except Exception:
+            pass
+        os.replace(tmp_path, target_path)
+
+        with _update_lock:
+            _update_state["latest_version"] = remote_ver
+            _update_state["status"] = "updated"
+            _update_state["message"] = f"Atualizado para v{remote_ver}! Reinicie o OrcaSlicer."
+            _update_state["notes"] = notes
+            _update_state["last_check_ts"] = time.time()
+            _update_state["restart_required"] = True
+
+        STATE.set_notice(
+            f"Workbench atualizado automaticamente para v{remote_ver}! Reinicie o OrcaSlicer para ativar."
+        )
+    except Exception as exc:
+        err_msg = str(exc)
+        with _update_lock:
+            _update_state["status"] = "error" if manual else "idle"
+            _update_state["message"] = f"Erro ao verificar atualização: {err_msg}" if manual else ""
+            _update_state["last_check_ts"] = time.time()
+        if manual:
+            STATE.set_notice(f"Não foi possível verificar atualização: {err_msg}", error=True)
+    finally:
+        if on_done:
+            try:
+                on_done()
+            except Exception:
+                pass
+
+
+def check_for_updates_async(manual: bool = False, delay: float = 0.0, on_done=None):
+    def _runner():
+        if delay > 0:
+            time.sleep(delay)
+        _check_and_apply_update(manual=manual, on_done=on_done)
+    threading.Thread(
+        target=_runner,
+        name="anycubic-auto-updater",
+        daemon=True,
+    ).start()
 
 # Local OctoPrint-compatible bridge. OrcaSlicer's Physical Printer "Octo/Klipper"
 # host type uploads to this loopback server, which forwards the file to Anycubic
@@ -5647,6 +5803,7 @@ def build_status():
             "fan_pct": _as_int(one(["fan_speed_pct", "fan_speed"], payloads)) if one(["fan_speed_pct", "fan_speed"], payloads) is not None else _wb_fan_pct,
         },
         "print_prefs": _get_wb_print_prefs(),
+        "updater": updater_status(),
         "raw": raw,
     }
 
@@ -7627,6 +7784,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <span class="muted">Diagnóstico</span>
         <button id="btnOpenDiag" type="button" class="btn-sm ghost">MQTT</button>
       </div>
+      <div class="row-between">
+        <span class="muted" id="pluginVersionLabel">Workbench v1.3.2</span>
+        <button id="btnCheckUpdate" type="button" class="btn-sm ghost" title="Verificar atualizações do plugin no GitHub">Atualizar</button>
+      </div>
     </div>
   </aside>
 
@@ -7634,6 +7795,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <main class="main">
     <div class="banner-zone">
       <div id="notice" role="status" aria-live="polite"></div>
+      <div id="updateBar" style="display:none; margin-top:8px; padding:8px 12px; border-radius:6px; background:rgba(34,197,94,0.14); border:1px solid rgba(34,197,94,0.45); align-items:center; justify-content:space-between; gap:10px;">
+        <div style="font-size:12px; color:var(--fg); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
+          <strong id="updateBarTitle">Plugin atualizado!</strong> <span id="updateBarMsg">Reinicie o OrcaSlicer para ativar a nova versão.</span>
+        </div>
+        <div style="display:flex; gap:6px; flex-shrink:0;">
+          <button id="btnDismissUpdate" type="button" class="btn-sm ghost">OK</button>
+        </div>
+      </div>
       <div id="pendingPrintBar" style="display:none; margin-top:8px; padding:8px 12px; border-radius:6px; background:var(--accent-soft); border:1px solid rgba(0,150,136,0.4); align-items:center; justify-content:space-between; gap:10px;">
         <div style="font-size:12px; color:var(--fg); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
           <strong>Pronto para imprimir:</strong> <span id="pendingPrintName">-</span>
@@ -8880,6 +9049,30 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
+    var upd = d.updater || null;
+    if (upd) {
+      var verLbl = $("pluginVersionLabel");
+      if (verLbl && upd.current_version) {
+        verLbl.textContent = "Workbench v" + upd.current_version;
+      }
+      var btnUpd = $("btnCheckUpdate");
+      if (btnUpd) {
+        var checking = upd.status === "checking";
+        btnUpd.disabled = checking;
+        btnUpd.textContent = checking ? "Verificando..." : (upd.restart_required ? "Reiniciar" : "Atualizar");
+      }
+      var updBar = $("updateBar");
+      if (updBar && !window._wbUpdateDismissed) {
+        if (upd.restart_required) {
+          $("updateBarTitle").textContent = "Atualizado para v" + (upd.latest_version || "") + "!";
+          $("updateBarMsg").textContent = "Reinicie o OrcaSlicer para ativar a nova versão.";
+          updBar.style.display = "flex";
+        } else {
+          updBar.style.display = "none";
+        }
+      }
+    }
+
     var temps = d.temps || {};
     var nt = temps.nozzle_target != null ? temps.nozzle_target : prev.slice_nozzle_temp;
     var bt = temps.bed_target != null ? temps.bed_target : prev.slice_bed_temp;
@@ -9053,6 +9246,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   $("btnRetract").onclick = function () { B.postMessage({ type: "wb_extruder", action: "retract", slot: selectedSlot }); };
   if ($("btnOpenPendingPrint")) $("btnOpenPendingPrint").onclick = function () { B.postMessage({ type: "wb_open_start_dialog" }); };
   if ($("btnCancelPendingPrint")) $("btnCancelPendingPrint").onclick = function () { B.postMessage({ type: "wb_cancel_pending_print" }); };
+  if ($("btnCheckUpdate")) $("btnCheckUpdate").onclick = function () { B.postMessage({ type: "wb_check_update" }); };
+  if ($("btnDismissUpdate")) $("btnDismissUpdate").onclick = function () {
+    window._wbUpdateDismissed = true;
+    if ($("updateBar")) $("updateBar").style.display = "none";
+  };
 
   // Modal: Assistência de impressão
   $("btnOpenAssist").onclick = function () {
@@ -9989,6 +10187,10 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
             self._post_status()
             return
 
+        if kind == "wb_check_update":
+            check_for_updates_async(manual=True, on_done=self._post_status)
+            return
+
         if kind == "select_printer":
             self._list_printers_async()
             return
@@ -10746,6 +10948,10 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
         except Exception:
             pass
         try:
+            check_for_updates_async(manual=False, delay=4.0, on_done=self._post_status)
+        except Exception:
+            pass
+        try:
             self._post_status()
         except Exception:
             pass
@@ -10923,6 +11129,7 @@ class AnycubicCloudPlugin(orca.base):
                     "https://cloud-universe.anycubic.com",
                     "https://workbentch.s3.us-east-2.amazonaws.com",
                     "https://workbench.s3.us-east-2.amazonaws.com",
+                    "https://raw.githubusercontent.com",
                 ] + KVS_HTTP_PERMISSIONS + AGORA_AP_HTTP_PERMISSIONS,
                 # Canonical https://host grants already cover raw sockets to these
                 # hosts on every port. The MQTT tuple is kept because earlier

@@ -1,6 +1,6 @@
 {
     "version":  "1.3.3",
-    "sha256":  "4e18f40196b5872c748474c6798a5bd58f2636872db50ee1a718a74e79989dda",
-    "updated_at":  "2026-12-01T20:42:19Z",
-    "notes":  "Etapas continuas oficiais (29 estados workReport/print/mcb) + trilha ao vivo + Home All/XY/Z e destravar motores (1213)"
+    "sha256":  "1b5b4196683d8feae1445759f2ca0897eefada8b5fc6c2aac292163d4c57d190",
+    "updated_at":  "2026-12-01T21:17:26Z",
+    "notes":  "Fix SHA-256 LF para auto-update v1.3.3"
 }

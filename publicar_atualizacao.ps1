@@ -35,15 +35,20 @@ if ($LASTEXITCODE -ne 0) {
     throw "Erro de sintaxe em anycubic_cloud_workbench.py. Publicação abortada."
 }
 
-# 2. Lê PLUGIN_VERSION e calcula SHA-256
+# 2. Lê PLUGIN_VERSION e calcula SHA-256 exatamente em LF (como raw.githubusercontent.com entrega)
 $Content = Get-Content -Raw -Encoding UTF8 $PluginFile
 if ($Content -notmatch 'PLUGIN_VERSION\s*=\s*"([^"]+)"') {
     throw "Não foi possível localizar PLUGIN_VERSION em anycubic_cloud_workbench.py"
 }
 $Version = $Matches[1]
-$Sha256 = (Get-FileHash -Algorithm SHA256 $PluginFile).Hash.ToLower()
+$LfContent = $Content -replace "`r`n", "`n"
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$LfBytes = $Utf8NoBom.GetBytes($LfContent)
+$shaObj = [System.Security.Cryptography.SHA256]::Create()
+$Sha256 = ([System.BitConverter]::ToString($shaObj.ComputeHash($LfBytes)) -replace '-', '').ToLower()
+$shaObj.Dispose()
 
-Write-Host "Publicando Anycubic Cloud Workbench v$Version (SHA256: $Sha256)..." -ForegroundColor Cyan
+Write-Host "Publicando Anycubic Cloud Workbench v$Version (SHA256 LF: $Sha256)..." -ForegroundColor Cyan
 
 # 3. Prepara clone temporário do repositório público
 $TempDir = Join-Path $env:TEMP ("wb_public_release_" + [guid]::NewGuid().ToString("N"))
@@ -85,7 +90,11 @@ try {
     foreach ($f in $PublicFiles) {
         $src = Join-Path $SourceDir $f
         if (Test-Path $src) {
-            Copy-Item -Force $src (Join-Path $TempDir $f)
+            if ($f -eq "anycubic_cloud_workbench.py") {
+                [System.IO.File]::WriteAllBytes((Join-Path $TempDir $f), $LfBytes)
+            } else {
+                Copy-Item -Force $src (Join-Path $TempDir $f)
+            }
         }
     }
 
@@ -97,7 +106,6 @@ try {
         notes      = $Notes
     }
     $ManifestJson = $ManifestObj | ConvertTo-Json -Depth 4
-    $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText((Join-Path $TempDir "version.json"), $ManifestJson + "`n", $Utf8NoBom)
 
     Invoke-Git @("add", "anycubic_cloud_workbench.py", "Instalar_Workbench_Kobra_X.bat", "instalar_anycubic_cloud_workbench.ps1", "README.md", "version.json") | Out-Null

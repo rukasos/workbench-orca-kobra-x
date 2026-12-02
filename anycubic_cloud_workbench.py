@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.3.5"
+# version = "1.3.6"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -156,7 +156,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.3.5"
+PLUGIN_VERSION = "1.3.6"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -4806,6 +4806,19 @@ class _BridgeHandler(BaseHTTPRequestHandler):
                     "popup_pending": True,
                     "created_ts": _now(),
                 })
+                def _open_popup_now():
+                    time.sleep(0.15)
+                    pend = STATE.claim_pending_popup()
+                    if pend is not None:
+                        if not _show_start_print_dialog(pend, page=_active_page_ref):
+                            # Restore popup_pending so tab poll catches it if UI call failed
+                            pend["popup_pending"] = True
+                            STATE.set_pending_print(pend)
+                threading.Thread(
+                    target=_open_popup_now,
+                    name="anycubic-open-start-popup",
+                    daemon=True,
+                ).start()
                 message = "Arquivo %s enviado. Confirme canais e calibrações para iniciar." % result["name"]
             elif print_it:
                 STATE.patch_upload(
@@ -5135,6 +5148,8 @@ _wb_print_started_ts = 0.0
 _wb_last_started_name = ""
 _wb_last_started_slots = None
 _wb_printer_refresh_ts = 0.0
+_active_page_ref = None
+_start_print_win_ref = None
 WB_PREFS_PATH = os.path.join(PLUGIN_DIR, "wb_prefs.json")
 _wb_prefs_lock = threading.Lock()
 _wb_print_prefs = None
@@ -8347,7 +8362,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <button id="btnOpenDiag" type="button" class="btn-sm ghost">MQTT</button>
       </div>
       <div class="row-between">
-        <span class="muted" id="pluginVersionLabel">Workbench v1.3.5</span>
+        <span class="muted" id="pluginVersionLabel">Workbench v1.3.6</span>
         <button id="btnCheckUpdate" type="button" class="btn-sm ghost" title="Verificar atualizações do plugin no GitHub">Atualizar</button>
       </div>
     </div>
@@ -10915,187 +10930,186 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
     # ---- start print confirmation dialog (UI thread) -----------------------
 
     def _open_start_print_window(self, pending):
-        """Open native OrcaSlicer popup to map filament slots and pre-print calibrations."""
-        if not isinstance(pending, dict) or not pending.get("file_id"):
+        _show_start_print_dialog(pending, page=self)
+
+
+def _show_start_print_dialog(pending, page=None):
+    """Open native OrcaSlicer popup to map filament slots and pre-print calibrations."""
+    global _start_print_win_ref
+    if not isinstance(pending, dict) or not pending.get("file_id"):
+        return False
+    try:
+        ui = orca.host.ui
+    except Exception:
+        return False
+
+    def _notify_page(msg_obj=None):
+        p = page or _active_page_ref
+        if p is None:
             return
-        page = self
         try:
-            ui = orca.host.ui
+            if msg_obj is None:
+                p._post_status()
+            else:
+                p.post_message(msg_obj)
         except Exception:
-            return
+            pass
 
-        prev_win = getattr(self, "_start_print_window", None)
-        if prev_win is not None:
-            try:
-                if getattr(prev_win, "is_open", lambda: False)():
-                    prev_win.close()
-            except Exception:
-                pass
-
-        with STATE.lock:
-            printer = dict(STATE.printer or {})
-        fil_info = _extract_filaments(printer, {})
-        printer_slots = fil_info.get("slots") or []
-        meta = pending.get("meta") if isinstance(pending.get("meta"), dict) else {}
-        gcode_fils = meta.get("filaments") or []
-        suggested = _suggest_slot_mapping(gcode_fils, printer_slots)
-        prefs = _get_wb_print_prefs()
-
-        # Fetch all FDM printers on the account so the user can switch target printer right inside this dialog
-        printers_payload = []
+    if _start_print_win_ref is not None:
         try:
-            all_printers = get_printers()
+            if getattr(_start_print_win_ref, "is_open", lambda: False)():
+                _start_print_win_ref.close()
         except Exception:
-            all_printers = []
-        for pr in all_printers:
-            p_slots = (_extract_filaments(pr, {}) or {}).get("slots") or []
-            printers_payload.append({
-                "id": pr.get("id"),
-                "name": pr.get("name") or "Anycubic Kobra X",
-                "model": pr.get("model") or "",
-                "online": pr.get("device_status") == 1,
-                "slots": p_slots,
-                "suggested": _suggest_slot_mapping(gcode_fils, p_slots),
-            })
-        if not printers_payload and printer.get("id"):
-            printers_payload.append({
-                "id": printer.get("id"),
-                "name": printer.get("name") or "Anycubic Kobra X",
-                "model": printer.get("model") or "",
-                "online": printer.get("device_status") == 1,
-                "slots": printer_slots,
-                "suggested": suggested,
-            })
+            pass
 
-        payload = {
-            "file_id": pending.get("file_id"),
-            "name": pending.get("name") or "",
-            "printer_id": pending.get("printer_id") or printer.get("id"),
-            "printer_name": pending.get("printer_name") or printer.get("name") or "Anycubic Kobra X",
-            "thumbnail": meta.get("thumbnail") or "",
-            "time_str": meta.get("time_str") or "",
-            "weight_g": meta.get("weight_g"),
-            "length_m": meta.get("length_m"),
-            "filaments": gcode_fils,
-            "printer_slots": printer_slots,
+    with STATE.lock:
+        printer = dict(STATE.printer or {})
+    fil_info = _extract_filaments(printer, {})
+    printer_slots = fil_info.get("slots") or []
+    meta = pending.get("meta") if isinstance(pending.get("meta"), dict) else {}
+    gcode_fils = meta.get("filaments") or []
+    suggested = _suggest_slot_mapping(gcode_fils, printer_slots)
+    prefs = _get_wb_print_prefs()
+
+    # Fetch all FDM printers on the account so the user can switch target printer right inside this dialog
+    printers_payload = []
+    try:
+        all_printers = get_printers()
+    except Exception:
+        all_printers = []
+    for pr in all_printers:
+        p_slots = (_extract_filaments(pr, {}) or {}).get("slots") or []
+        printers_payload.append({
+            "id": pr.get("id"),
+            "name": pr.get("name") or "Anycubic Kobra X",
+            "model": pr.get("model") or "",
+            "online": pr.get("device_status") == 1,
+            "slots": p_slots,
+            "suggested": _suggest_slot_mapping(gcode_fils, p_slots),
+        })
+    if not printers_payload and printer.get("id"):
+        printers_payload.append({
+            "id": printer.get("id"),
+            "name": printer.get("name") or "Anycubic Kobra X",
+            "model": printer.get("model") or "",
+            "online": printer.get("device_status") == 1,
+            "slots": printer_slots,
             "suggested": suggested,
-            "printers": printers_payload,
-            "prefs": {
-                "auto_leveling": bool(prefs.get("auto_leveling")),
-                "vibration_compensation": bool(prefs.get("vibration_compensation")),
-                "camera_timelapse": bool(prefs.get("camera_timelapse")),
-                "flow_calibration": bool(prefs.get("flow_calibration")),
-                "confirm_before_print": prefs.get("confirm_before_print", True) is not False,
-            },
-        }
-        # Escape </script> safely inside inline JS JSON literal
-        payload_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
-        dialog_html = START_PRINT_DIALOG_HTML.replace("__START_PRINT_PAYLOAD__", payload_json)
+        })
 
-        holder = {}
+    payload = {
+        "file_id": pending.get("file_id"),
+        "name": pending.get("name") or "",
+        "printer_id": pending.get("printer_id") or printer.get("id"),
+        "printer_name": pending.get("printer_name") or printer.get("name") or "Anycubic Kobra X",
+        "thumbnail": meta.get("thumbnail") or "",
+        "time_str": meta.get("time_str") or "",
+        "weight_g": meta.get("weight_g"),
+        "length_m": meta.get("length_m"),
+        "filaments": gcode_fils,
+        "printer_slots": printer_slots,
+        "suggested": suggested,
+        "printers": printers_payload,
+        "prefs": {
+            "auto_leveling": bool(prefs.get("auto_leveling")),
+            "vibration_compensation": bool(prefs.get("vibration_compensation")),
+            "camera_timelapse": bool(prefs.get("camera_timelapse")),
+            "flow_calibration": bool(prefs.get("flow_calibration")),
+            "confirm_before_print": prefs.get("confirm_before_print", True) is not False,
+        },
+    }
+    # Escape </script> safely inside inline JS JSON literal
+    payload_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+    dialog_html = START_PRINT_DIALOG_HTML.replace("__START_PRINT_PAYLOAD__", payload_json)
 
-        def on_submit(res):
-            win = holder.get("window")
-            if win is not None:
-                try:
-                    win.close()
-                except Exception:
-                    pass
-            if not isinstance(res, dict):
-                return
-            action = res.get("action")
-            if action != "start":
-                STATE.clear_pending_print()
-                STATE.set_notice("Impressão cancelada antes do início.")
-                try:
-                    page._post_status()
-                except Exception:
-                    pass
-                return
+    holder = {}
 
-            # Persist confirm_before_print preference
-            if "confirm_before_print" in res:
-                _get_wb_print_prefs()
-                with _wb_prefs_lock:
-                    _wb_print_prefs["confirm_before_print"] = bool(res["confirm_before_print"])
-                    _save_wb_print_prefs_locked()
-
-            STATE.clear_pending_print()
-            STATE.set_notice("Enviando comando para iniciar impressão...")
+    def on_submit(res):
+        win = holder.get("window")
+        if win is not None:
             try:
-                page._post_status()
+                win.close()
             except Exception:
                 pass
+        if not isinstance(res, dict):
+            return
+        action = res.get("action")
+        if action != "start":
+            STATE.clear_pending_print()
+            STATE.set_notice("Impressão cancelada antes do início.")
+            _notify_page()
+            return
 
-            def worker():
-                chosen_pid = res.get("printer_id") or pending.get("printer_id")
-                with STATE.lock:
-                    cur_pid = (STATE.printer or {}).get("id")
-                    cam_was_on = STATE.camera_state in ("starting", "connecting", "viewing", "live")
-                if chosen_pid is not None and str(chosen_pid) != str(cur_pid):
-                    if cam_was_on:
-                        try:
-                            webcam_stop()
-                        except Exception:
-                            pass
-                        try:
-                            page.post_message({"type": "webcam", "state": "idle"})
-                        except Exception:
-                            pass
+        # Persist confirm_before_print preference
+        if "confirm_before_print" in res:
+            _get_wb_print_prefs()
+            with _wb_prefs_lock:
+                _wb_print_prefs["confirm_before_print"] = bool(res["confirm_before_print"])
+                _save_wb_print_prefs_locked()
+
+        STATE.clear_pending_print()
+        STATE.set_notice("Enviando comando para iniciar impressão...")
+        _notify_page()
+
+        def worker():
+            chosen_pid = res.get("printer_id") or pending.get("printer_id")
+            with STATE.lock:
+                cur_pid = (STATE.printer or {}).get("id")
+                cam_was_on = STATE.camera_state in ("starting", "connecting", "viewing", "live")
+            if chosen_pid is not None and str(chosen_pid) != str(cur_pid):
+                if cam_was_on:
                     try:
-                        switched = select_printer_by_id(chosen_pid)
-                        if switched is not None:
-                            start_monitoring_for_selection()
-                            try:
-                                page._post_status()
-                            except Exception:
-                                pass
+                        webcam_stop()
                     except Exception:
                         pass
-                ok, msg = start_print(
-                    res.get("file_id") or pending.get("file_id"),
-                    printer_id=chosen_pid,
-                    options={
-                        "file_name": pending.get("name") or "",
-                        "auto_leveling": bool(res.get("auto_leveling")),
-                        "vibration_compensation": bool(res.get("vibration_compensation")),
-                        "camera_timelapse": bool(res.get("camera_timelapse")),
-                        "flow_calibration": bool(res.get("flow_calibration")),
-                        "ams_box_mapping": res.get("ams_box_mapping") or [],
-                    },
-                )
-                STATE.set_notice(msg, error=not ok)
-                if ok:
-                    time.sleep(1.5)
-                    refresh_printer(force=True)
-                    refresh_project(force=True)
-                    try:
-                        page._post_status()
-                    except Exception:
-                        pass
-                    time.sleep(3.0)
-                    refresh_project(force=True)
+                    _notify_page({"type": "webcam", "state": "idle"})
                 try:
-                    page._post_status()
+                    switched = select_printer_by_id(chosen_pid)
+                    if switched is not None:
+                        start_monitoring_for_selection()
+                        _notify_page()
                 except Exception:
                     pass
+            ok, msg = start_print(
+                res.get("file_id") or pending.get("file_id"),
+                printer_id=chosen_pid,
+                options={
+                    "file_name": pending.get("name") or "",
+                    "auto_leveling": bool(res.get("auto_leveling")),
+                    "vibration_compensation": bool(res.get("vibration_compensation")),
+                    "camera_timelapse": bool(res.get("camera_timelapse")),
+                    "flow_calibration": bool(res.get("flow_calibration")),
+                    "ams_box_mapping": res.get("ams_box_mapping") or [],
+                },
+            )
+            STATE.set_notice(msg, error=not ok)
+            if ok:
+                time.sleep(1.5)
+                refresh_printer(force=True)
+                refresh_project(force=True)
+                _notify_page()
+                time.sleep(3.0)
+                refresh_project(force=True)
+            _notify_page()
 
-            threading.Thread(target=worker, name="anycubic-start-print", daemon=True).start()
+        threading.Thread(target=worker, name="anycubic-start-print", daemon=True).start()
 
-        try:
-            kwargs = {
-                "html": dialog_html,
-                "title": "Iniciar impressão — Anycubic Cloud",
-                "width": 560,
-                "height": 610,
-                "on_submit": on_submit,
-            }
-            if hasattr(ui, "WINDOW_MODELESS"):
-                kwargs["style"] = ui.WINDOW_MODELESS
-            holder["window"] = ui.create_window(**kwargs)
-            self._start_print_window = holder["window"]
-        except Exception as exc:
-            STATE.set_notice("Não foi possível abrir a janela Iniciar impressão: %s" % exc, error=True)
+    try:
+        kwargs = {
+            "html": dialog_html,
+            "title": "Iniciar impressão — Anycubic Cloud",
+            "width": 560,
+            "height": 610,
+            "on_submit": on_submit,
+        }
+        if hasattr(ui, "WINDOW_MODELESS"):
+            kwargs["style"] = ui.WINDOW_MODELESS
+        holder["window"] = ui.create_window(**kwargs)
+        _start_print_win_ref = holder["window"]
+        return True
+    except Exception as exc:
+        STATE.set_notice("Não foi possível abrir a janela Iniciar impressão: %s" % exc, error=True)
+        return False
 
     # ---- async work (on_message runs on the UI thread: never block it) ------
 
@@ -11576,6 +11590,8 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
     # ---- lifecycle ---------------------------------------------------------
 
     def on_load(self):
+        global _active_page_ref
+        _active_page_ref = self
         # Re-sync the Config tab with whatever session was cached on disk. Safe here:
         # the signed-out path hands the HTTP call to a worker thread.
         self._config_synced = False
@@ -11609,6 +11625,9 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
             pass
 
     def on_unload(self):
+        global _active_page_ref
+        if _active_page_ref is self:
+            _active_page_ref = None
         # Close the camera before disconnecting MQTT: stopCapture needs the
         # broker, and order 1002 needs HTTP. Publish stopCapture synchronously
         # (paho only queues it) so the printer stops pushing even if the

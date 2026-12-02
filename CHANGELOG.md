@@ -1,0 +1,60 @@
+# Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
+
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.3.7** em `2026-12-02`).
+
+---
+
+## [1.3.7] — 2026-12-02
+- **Correção crítica de escopo (`67fad41`):** ajustado o escopo de `_show_start_print_dialog`, restaurando todos os métodos da página `AnycubicCloudPage` após a refatoração da v1.3.6.
+
+## [1.3.6] — 2026-12-02
+- **Popup direto após upload (`f589e25`):** a janela **Iniciar impressão** agora abre automaticamente logo após o envio pelo OrcaSlicer, sem exigir que a aba *Anycubic Cloud* esteja aberta antes.
+
+## [1.3.5] — 2026-12-02
+- **Detecção robusta de canal ativo (`f00b0d2`):** fallback inteligente do canal/filamento em uso combinando cache do último envio, `extruder_colour` do fatiamento e `order_id=1206`.
+
+## [1.3.4] — 2026-12-02
+- **Leitura de `channel_no` e `multiColorBox` (`358c6bc`):** refinamento da leitura do slot/filamento ativo no protocolo da Kobra X via `channel_no` e relatórios `multiColorBox`.
+
+## [1.3.3] — 2026-12-01
+- **Acompanhamento contínuo de etapas oficiais (`3bb4340`):** suporte às 29 etapas oficiais da Kobra X via MQTT (`workReport`, `print/report` e `multiColorBox`), exibindo status detalhado em tempo real (*Cortando filamento*, *Retraindo canal X*, *Alimentando canal X*, *Purgando bocal*, *Limpando bocal*, *Aquecendo bocal/mesa*, *Nivelando mesa*, *Calibrando fluxo/offset Z*, *Imprimindo*, etc.) e trilha visual das etapas recentes na tarefa de impressão.
+- **Botões Home e Movimento Manual pelo protocolo oficial (`3bb4340`):**
+  - Casinha acima do movimento manual: **Home todos os eixos (`axis=5`)**.
+  - Centro do controle XY: **Home apenas X e Y (`axis=4`)**.
+  - Centro do controle Z: **Home apenas Z (`axis=3`)**.
+  - Destravar motores / movimento manual usando **`order_id=1213`** (`turnOff`).
+- **Correção no script de publicação (`637f2e0`):** `publicar_atualizacao.ps1` passou a calcular o hash **SHA-256 em LF** para bater exatamente com o arquivo servido no GitHub Raw.
+
+## [1.3.2] — 2026-11-30
+- **Auto-updater integrado via GitHub (`f4c8baa`):** verificação automática de novas versões no repositório público `rukasos/workbench-orca-kobra-x` ao abrir o OrcaSlicer (e botão **Atualizar** no rodapé da barra lateral), com validação de **SHA-256** e sintaxe Python antes de aplicar, preservando o login (`state.json`).
+- **Script de publicação (`publicar_atualizacao.ps1`):** automação para empacotar e publicar novas versões do plugin.
+
+## [1.3.1] — 2026-11-30
+- **Correção do bug de 1% na tarefa ativa (`6887e48`):** `_progress_percent()` escalava `0 <= num <= 1` por 100, transformando **1% de progresso** em **100%** e fazendo o painel zerar a tarefa como *Pronta / Nenhuma impressão ativa* em impressões longas. Corrigido para `0 < num < 1`, protegendo também contra sub-ações emitindo `100%` e bloqueando vazamento de `remain_time` quando ociosa.
+- **Filamento ativo via MQTT e `ams_box_mapping` (`6887e48`):** `_extract_filaments()` passou a ler `multiColorBox/report` (`_wb_mqtt_mcb`), `print/report` e `status/report` em tempo real, com fallback para `ams_box_mapping`, destacando o canal ativo com a etiqueta **Em uso** e os canais participantes com **Na tarefa**.
+- **Limpeza de cache MQTT na troca de impressora (`6887e48`):** `select_printer()` limpa caches de temperatura, ventoinha, luz e filamentos ao alternar entre impressoras.
+
+## [1.3.0] — 2026-11-30
+- **Suporte completo a múltiplas impressoras (`172500d`, `85d388c`):**
+  - Sincronização automática da câmera ao trocar de impressora no painel (evitando manter o vídeo da impressora anterior).
+  - Novo **seletor de impressora** diretamente dentro da janela **Iniciar impressão**, atualizando na hora os 4 canais de filamento e o mapeamento de cores da máquina escolhida sem precisar cancelar o envio.
+  - Incremento oficial de versionamento do plugin para `1.3.0`.
+
+---
+
+## [1.0.0] — Fase de Construção Inicial (2026-11-26 a 2026-11-27)
+
+### 2026-11-27 — Comandos reais da Kobra X, Popup de Envio e Estabilidade
+- **Status de pré-impressão e refinamentos (`6a760d0`):** exibição de *Purgando* / *Aquecendo* em 0%, leitura *payload-first*, reconhecimento de `stoped` (com um `p` do firmware Anycubic) e `max_accel_extruding: 10000` no instalador.
+- **Controles na pré-impressão e movimento manual (`ddfd554`):** correção do botão **Parar** durante a pré-impressão, eliminação de flicker durante a purga, auto-hide da barra de upload e adição dos controles de **Home Todos** + **Movimento Manual**.
+- **Popup "Iniciar impressão" com Preview 3D (`f6f1ebf`):** janela dedicada ao enviar do OrcaSlicer com miniatura 3D do G-code, mapeamento interativo dos 4 canais (`ams_box_mapping`), opções de pré-impressão (nivelamento, compensação de ressonância, timelapse, calibração de fluxo), toasts sem flicker e atualização otimista de cor.
+- **Comandos nativos Kobra X e layout Full HD (`69305d3`):** mapeamento dos comandos reais da Kobra X (`order_id` `1212`, `1243`, `1253`, `1259`, `1261`), remodelação do layout para telas Full HD, correção de estabilidade durante trocas de cor e backup dos perfis Kobra X no OrcaSlicer.
+
+### 2026-11-26 — Nascimento do Workbench, Telemetria MQTT e Gestão de Filamentos
+- **Desbloqueio de estado ao parar (`b6bdf6a`):** limpeza imediata da tarefa ao parar impressão (`free`/`stop`), proteção contra progresso antigo de cache e ajustes de `<select>` no Dark Mode.
+- **Telemetria MQTT em tempo real (`adf5479`):** captura dedicada de `tempature/report`, `fan/report`, `light/report` e `multiColorBox/report` via MQTT + redução do intervalo de refresh HTTP para 15s.
+- **Edição dos 4 canais de filamento e extrusor (`6a0b580`):** modal de edição de cor RGB e material dos 4 canais (`order_id=1211`) e correção de alimentação/retração (`order_id=1208`).
+- **Correção de payload `order_id=6` (`0406d66`):** ajuste do formato `data.settings` para temperatura, ventoinha e velocidade, além de desativar o monitoramento automático da pasta `Downloads`.
+- **Botão de atualização imediata (`ba5bc06`):** ação manual para forçar refresh de status, filamentos, tarefa ativa e reconexão MQTT.
+- **Painel completo de bancada (`848739c`):** inclusão dos 4 filamentos reais com cores RGB da Kobra X, miniatura 3D da tarefa, controles de temperatura/ventoinha/velocidade/luz/eixos/home e limpeza da seção de arquivos/API.
+- **Primeira versão — Nascimento do projeto (`5c0c4e2`):** criação do plugin **Anycubic Cloud Workbench** para OrcaSlicer 2.5+ (baseado no backend MIT `Bob-41/anycubic-plugin` v1.0.0) com interface Dark/Light nativa em PT-BR, câmera ao vivo Agora/KVS, ponte local `127.0.0.1:5766` e instalador 1-clique (`Instalar_Workbench_Kobra_X.bat` + `instalar_anycubic_cloud_workbench.ps1`).

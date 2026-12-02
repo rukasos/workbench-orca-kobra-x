@@ -1,6 +1,6 @@
 {
-    "version":  "1.3.3",
-    "sha256":  "1b5b4196683d8feae1445759f2ca0897eefada8b5fc6c2aac292163d4c57d190",
-    "updated_at":  "2026-12-01T21:17:26Z",
-    "notes":  "Fix SHA-256 LF para auto-update v1.3.3"
+    "version":  "1.3.4",
+    "sha256":  "60cc81713b53f75f696555c686dcf43973d2bf365f51d35adbfe6c69a8ae025f",
+    "updated_at":  "2026-12-02T04:13:04Z",
+    "notes":  "v1.3.4: corrige deteccao do slot/filamento ativo (channel_no 1-based + fallback multi_color_box)"
 }

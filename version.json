@@ -1,6 +1,6 @@
 {
     "version":  "1.3.7",
     "sha256":  "cbdae3fd21337acf48cbe1b956935c50eeda8799166d71dd415bbe966ae5f6dc",
-    "updated_at":  "2026-12-02T15:02:55Z",
-    "notes":  "Docs: adiciona CHANGELOG.md completo (v1.0.0 a v1.3.7) e atualiza README.md"
+    "updated_at":  "2026-12-02T15:05:48Z",
+    "notes":  "Docs: sincroniza CHANGELOG.md (v1.0.0 a v1.3.7) e ajusta README.md"
 }

@@ -39,12 +39,12 @@ A partir da versão **1.3.2**, o plugin verifica atualizações automaticamente 
 2. Extraia o pacote e dê duplo clique em **`Instalar_Workbench_Kobra_X.bat`**.
 3. **Reabra o OrcaSlicer** — seu login e suas impressoras continuam salvos.
 
-### Novidades (v1.3.7)
-- **v1.3.7:** restaura todos os métodos da aba `Anycubic Cloud` corrigindo escopo do popup de início de impressão.
-- **v1.3.6:** abre o popup **Iniciar impressão** imediatamente ao clicar em **Imprimir**, sem precisar trocar para a aba `Anycubic Cloud`.
-- **v1.3.5 / v1.3.4:** detecção do canal/filamento em uso via cache do envio (`ams_box_mapping`), match de cor (`extruder_colour`), `channel_no` 1-based e consulta `1206` (`getInfoMultiColorBox`).
-- **v1.3.3:** acompanhamento contínuo das **29 etapas oficiais** da Kobra X (`workReport` + `print/report` + `multiColorBox`) com trilha visual + botões Home corrigidos (`AXIS_MAP`: Home All `5`, Home XY `4`, Home Z `3`) e destravamento de motores (`1213`).
+### Novidades e Histórico Completo
+- Veja o histórico detalhado desde a v1.0.0 até a versão atual em **[CHANGELOG.md](./CHANGELOG.md)**.
+- **v1.3.7:** correção de escopo de `_show_start_print_dialog` restaurando os métodos de `AnycubicCloudPage`.
+- **v1.3.6:** popup **Iniciar impressão** abre direto após o upload mesmo sem abrir a aba Workbench antes.
+- **v1.3.4 / v1.3.5:** detecção aprimorada do canal/filamento ativo (`channel_no`, `multiColorBox`, cache de envio, `extruder_colour` e `order_id=1206`).
+- **v1.3.3:** acompanhamento contínuo das 29 etapas oficiais (MQTT `workReport` + `print/report` + `multiColorBox`) + botões Home (`AXIS_MAP`) e movimento manual (`order_id=1213`).
 - **v1.3.2:** auto-updater integrado direto do GitHub + botão **Atualizar** na barra lateral.
-- **v1.3.1 / v1.3.0:** suporte multi-impressora (câmera sincronizada + seletor no popup), detecção em 1% e slot ativo via MQTT.
-
-📋 **Histórico completo desde a primeira versão:** veja [CHANGELOG.md](CHANGELOG.md).
+- **v1.3.1:** correção de detecção de impressão ativa em 1% e slot de filamento ativo ao vivo via MQTT.
+- **v1.3.0 (Multi-Impressora):** câmera sincronizada ao trocar de impressora + seletor de impressora na janela **Iniciar impressão** atualizando os 4 canais e o mapeamento de cores na hora.

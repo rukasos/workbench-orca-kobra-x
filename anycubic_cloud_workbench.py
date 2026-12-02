@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.3.6"
+# version = "1.3.7"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -156,7 +156,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.3.6"
+PLUGIN_VERSION = "1.3.7"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -8362,7 +8362,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <button id="btnOpenDiag" type="button" class="btn-sm ghost">MQTT</button>
       </div>
       <div class="row-between">
-        <span class="muted" id="pluginVersionLabel">Workbench v1.3.6</span>
+        <span class="muted" id="pluginVersionLabel">Workbench v1.3.7</span>
         <button id="btnCheckUpdate" type="button" class="btn-sm ghost" title="Verificar atualizações do plugin no GitHub">Atualizar</button>
       </div>
     </div>
@@ -10775,164 +10775,6 @@ def login_async(token: str) -> bool:
 # Capabilities
 # ============================================================================
 
-class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
-    """Main-window 'Anycubic Cloud' tab: live printer dashboard."""
-
-    _config_synced = False
-
-    def get_name(self):
-        return "Anycubic Cloud"
-
-    def get_ui(self):
-        return DASHBOARD_HTML
-
-    # ---- configuration (Config tab) ---------------------------------------
-
-    def get_default_config(self):
-        return {
-            "rs256_token": "",
-            "email": "",
-            "logged_in": False,
-            "watch_dir": "",
-        }
-
-    def has_config_ui(self):
-        return True
-
-    def get_config_ui(self):
-        return CONFIG_UI_HTML
-
-    # ---- page messages -----------------------------------------------------
-
-    def on_message(self, data):
-        if isinstance(data, str):
-            try:
-                data = json.loads(data)
-            except Exception:
-                return
-        if not isinstance(data, dict):
-            return
-
-        kind = data.get("type")
-
-        if kind == "poll":
-            self._sync_config_token()
-            try:
-                self._sync_bridge_key()
-            except Exception:
-                pass
-            try:
-                start_bridge()
-            except Exception:
-                pass
-            if WATCH_BACKGROUND:
-                try:
-                    ensure_watch_thread()
-                except Exception:
-                    pass
-            refresh_printer()
-            refresh_project()
-            pending = STATE.claim_pending_popup()
-            if pending is not None:
-                self._open_start_print_window(pending)
-            self._post_status()
-            return
-
-        if kind == "wb_open_start_dialog":
-            pending = STATE.get_pending_print()
-            if pending is not None:
-                self._open_start_print_window(pending)
-            return
-
-        if kind == "wb_cancel_pending_print":
-            STATE.clear_pending_print()
-            STATE.set_notice("Impressão pendente cancelada.")
-            self._post_status()
-            return
-
-        if kind == "wb_check_update":
-            check_for_updates_async(manual=True, on_done=self._post_status)
-            return
-
-        if kind == "select_printer":
-            self._list_printers_async()
-            return
-
-        if kind == "pick_printer":
-            printer_id = data.get("id")
-            if printer_id is not None:
-                self._pick_printer_async(printer_id)
-            return
-
-        if kind == "refresh_files":
-            self._post_files(force=True)
-            return
-
-        if kind == "set_watch_dir":
-            self._set_watch_dir(data.get("path") or "")
-            return
-
-        if kind == "upload":
-            self._upload_async(data.get("path") or "", bool(data.get("start")))
-            return
-
-        if kind in ("pause_print", "resume_print", "stop_print"):
-            action = kind.split("_", 1)[0]
-            if data.get("confirm") is not True:
-                STATE.set_notice(
-                    "%s requires confirmation. Nothing was sent." % CONTROL_VERBS[action],
-                    error=True,
-                )
-                self._post_status()
-                return
-            self._control_async(action)
-            return
-
-        if kind in ("webcam_start", "webcam_reconnect"):
-            self._webcam_async()
-            return
-
-        if kind in ("webcam_stop", "webcam_failed"):
-            self._webcam_stop_async()
-            return
-
-        if kind == "webcam_agora_offer":
-            sdp = data.get("sdp") or ""
-            if not sdp:
-                self.post_message({
-                    "type": "webcam",
-                    "state": "error",
-                    "error": "The dashboard did not send a camera offer.",
-                })
-                return
-            ok, message = webcam_agora_offer(sdp)
-            if not ok:
-                self.post_message({
-                    "type": "webcam",
-                    "state": "error",
-                    "error": message,
-                })
-            return
-
-        if kind == "webcam_agora_frame":
-            webcam_agora_feed(data.get("data") or "")
-            return
-
-        if kind == "webcam_viewing":
-            webcam_mark_viewing()
-            self._post_status()
-            return
-
-        if kind in ("wb_move_axis", "wb_unlock_motors", "wb_set_temp", "wb_set_fan", "wb_set_speed", "wb_set_light", "wb_extruder", "wb_set_slot", "wb_refresh_all", "wb_set_print_prefs"):
-            self._wb_command_async(kind, data)
-            return
-
-    # ---- start print confirmation dialog (UI thread) -----------------------
-
-    def _open_start_print_window(self, pending):
-        _show_start_print_dialog(pending, page=self)
-
-
 def _show_start_print_dialog(pending, page=None):
     """Open native OrcaSlicer popup to map filament slots and pre-print calibrations."""
     global _start_print_win_ref
@@ -11110,6 +10952,165 @@ def _show_start_print_dialog(pending, page=None):
     except Exception as exc:
         STATE.set_notice("Não foi possível abrir a janela Iniciar impressão: %s" % exc, error=True)
         return False
+
+
+class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
+    """Main-window 'Anycubic Cloud' tab: live printer dashboard."""
+
+    _config_synced = False
+
+    def get_name(self):
+        return "Anycubic Cloud"
+
+    def get_ui(self):
+        return DASHBOARD_HTML
+
+    # ---- configuration (Config tab) ---------------------------------------
+
+    def get_default_config(self):
+        return {
+            "rs256_token": "",
+            "email": "",
+            "logged_in": False,
+            "watch_dir": "",
+        }
+
+    def has_config_ui(self):
+        return True
+
+    def get_config_ui(self):
+        return CONFIG_UI_HTML
+
+    # ---- page messages -----------------------------------------------------
+
+    def on_message(self, data):
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except Exception:
+                return
+        if not isinstance(data, dict):
+            return
+
+        kind = data.get("type")
+
+        if kind == "poll":
+            self._sync_config_token()
+            try:
+                self._sync_bridge_key()
+            except Exception:
+                pass
+            try:
+                start_bridge()
+            except Exception:
+                pass
+            if WATCH_BACKGROUND:
+                try:
+                    ensure_watch_thread()
+                except Exception:
+                    pass
+            refresh_printer()
+            refresh_project()
+            pending = STATE.claim_pending_popup()
+            if pending is not None:
+                self._open_start_print_window(pending)
+            self._post_status()
+            return
+
+        if kind == "wb_open_start_dialog":
+            pending = STATE.get_pending_print()
+            if pending is not None:
+                self._open_start_print_window(pending)
+            return
+
+        if kind == "wb_cancel_pending_print":
+            STATE.clear_pending_print()
+            STATE.set_notice("Impressão pendente cancelada.")
+            self._post_status()
+            return
+
+        if kind == "wb_check_update":
+            check_for_updates_async(manual=True, on_done=self._post_status)
+            return
+
+        if kind == "select_printer":
+            self._list_printers_async()
+            return
+
+        if kind == "pick_printer":
+            printer_id = data.get("id")
+            if printer_id is not None:
+                self._pick_printer_async(printer_id)
+            return
+
+        if kind == "refresh_files":
+            self._post_files(force=True)
+            return
+
+        if kind == "set_watch_dir":
+            self._set_watch_dir(data.get("path") or "")
+            return
+
+        if kind == "upload":
+            self._upload_async(data.get("path") or "", bool(data.get("start")))
+            return
+
+        if kind in ("pause_print", "resume_print", "stop_print"):
+            action = kind.split("_", 1)[0]
+            if data.get("confirm") is not True:
+                STATE.set_notice(
+                    "%s requires confirmation. Nothing was sent." % CONTROL_VERBS[action],
+                    error=True,
+                )
+                self._post_status()
+                return
+            self._control_async(action)
+            return
+
+        if kind in ("webcam_start", "webcam_reconnect"):
+            self._webcam_async()
+            return
+
+        if kind in ("webcam_stop", "webcam_failed"):
+            self._webcam_stop_async()
+            return
+
+        if kind == "webcam_agora_offer":
+            sdp = data.get("sdp") or ""
+            if not sdp:
+                self.post_message({
+                    "type": "webcam",
+                    "state": "error",
+                    "error": "The dashboard did not send a camera offer.",
+                })
+                return
+            ok, message = webcam_agora_offer(sdp)
+            if not ok:
+                self.post_message({
+                    "type": "webcam",
+                    "state": "error",
+                    "error": message,
+                })
+            return
+
+        if kind == "webcam_agora_frame":
+            webcam_agora_feed(data.get("data") or "")
+            return
+
+        if kind == "webcam_viewing":
+            webcam_mark_viewing()
+            self._post_status()
+            return
+
+        if kind in ("wb_move_axis", "wb_unlock_motors", "wb_set_temp", "wb_set_fan", "wb_set_speed", "wb_set_light", "wb_extruder", "wb_set_slot", "wb_refresh_all", "wb_set_print_prefs"):
+            self._wb_command_async(kind, data)
+            return
+
+    # ---- start print confirmation dialog (UI thread) -----------------------
+
+    def _open_start_print_window(self, pending):
+        _show_start_print_dialog(pending, page=self)
+
 
     # ---- async work (on_message runs on the UI thread: never block it) ------
 

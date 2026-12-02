@@ -1,8 +1,13 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.3.7** em `2026-12-02`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.3.8** em `2026-12-02`).
 
 ---
+
+## [1.3.8] — 2026-12-02
+- **Controle de armazenamento na nuvem (cota de 2 GB):**
+  - Por padrão, os G-codes enviados pelo OrcaSlicer agora usam `is_temp_file=1` e `is_delete_file=1` (não ocupando o espaço de 2 GB da nuvem Anycubic).
+  - Adicionado botão rápido **`Nuvem (2 GB): Não salvar / Salvar`** no rodapé lateral e checkbox **`Manter arquivo na nuvem (cota 2 GB)`** no popup *Iniciar impressão*.
 
 ## [1.3.7] — 2026-12-02
 - **Correção crítica de escopo (`67fad41`):** ajustado o escopo de `_show_start_print_dialog`, restaurando todos os métodos da página `AnycubicCloudPage` após a refatoração da v1.3.6.

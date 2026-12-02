@@ -1,6 +1,6 @@
 {
-    "version":  "1.3.7",
-    "sha256":  "cbdae3fd21337acf48cbe1b956935c50eeda8799166d71dd415bbe966ae5f6dc",
-    "updated_at":  "2026-12-02T15:22:04Z",
-    "notes":  "Docs: versiona historico inicial completo no CHANGELOG.md (v1.0.0 a v1.2.4)"
+    "version":  "1.3.8",
+    "sha256":  "5d4e39872228c91f40f7cd534af1449bee6bafc5aa1a0eafd275b4f8140d7797",
+    "updated_at":  "2026-12-02T15:32:07Z",
+    "notes":  "v1.3.8: opcao para nao salvar G-code na nuvem 2 GB (is_temp_file=1 / is_delete_file=1)"
 }

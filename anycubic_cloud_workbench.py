@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.3.7"
+# version = "1.3.8"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -156,7 +156,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.3.7"
+PLUGIN_VERSION = "1.3.8"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -3913,11 +3913,12 @@ def _upload_gcode_common(source, name, size, on_progress=None):
     if not logged_in or not token:
         raise UploadError("Sign in before uploading.")
 
+    save_cloud = bool(_get_wb_print_prefs().get("save_to_cloud", False))
     report("lock", 1.0)
     try:
         lock = _http_json(
             "POST", UPLOAD_LOCK_PATH,
-            {"size": size, "name": name, "is_temp_file": 0},
+            {"size": size, "name": name, "is_temp_file": 0 if save_cloud else 1},
             token=token, timeout=30,
         )
     except Exception as exc:
@@ -4328,7 +4329,7 @@ def _start_print_body(file_id, printer_id, options=None):
             },
             "file_id": int(file_id),
             "hollow_param": None,
-            "is_delete_file": 0,
+            "is_delete_file": 0 if (bool(opts.get("save_to_cloud")) if "save_to_cloud" in opts else bool(_get_wb_print_prefs().get("save_to_cloud", False))) else 1,
             "matrix": "",
             "project_type": 1,
             "punching_param": None,
@@ -5172,6 +5173,7 @@ def _default_wb_print_prefs():
         "flow_calibration": False,
         "camera_timelapse": False,
         "confirm_before_print": True,
+        "save_to_cloud": False,
         "calib_pid": False,
         "calib_noise": False,
         "ai_spaghetti": False,
@@ -5254,6 +5256,7 @@ def wb_set_print_prefs(payload):
             _wb_print_prefs["nozzle_label"] = str(payload["nozzle_label"])
         bool_keys = (
             "auto_leveling", "vibration_compensation", "flow_calibration",
+            "confirm_before_print", "save_to_cloud",
             "calib_pid", "calib_noise",
             "ai_spaghetti", "ai_foreign",
             "assist_runout", "assist_clog", "assist_auto_feed", "assist_belt",
@@ -8358,11 +8361,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         </button>
       </div>
       <div class="row-between">
+        <span class="muted">Nuvem (2 GB)</span>
+        <button id="btnSaveCloud" type="button" class="btn-sm ghost" title="Define se os G-codes enviados ficam salvos na nuvem Anycubic (2 GB) ou se são apagados após uso">Não salvar</button>
+      </div>
+      <div class="row-between">
         <span class="muted">Diagnóstico</span>
         <button id="btnOpenDiag" type="button" class="btn-sm ghost">MQTT</button>
       </div>
       <div class="row-between">
-        <span class="muted" id="pluginVersionLabel">Workbench v1.3.7</span>
+        <span class="muted" id="pluginVersionLabel">Workbench v1.3.8</span>
         <button id="btnCheckUpdate" type="button" class="btn-sm ghost" title="Verificar atualizações do plugin no GitHub">Atualizar</button>
       </div>
     </div>
@@ -9185,6 +9192,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     $("btnOpenCalib").classList.toggle("has-active", anyCalib);
     $("btnOpenAI").classList.toggle("has-active", anyAI);
     $("btnOpenAssist").classList.toggle("has-active", anyAssist);
+
+    var cloudBtn = $("btnSaveCloud");
+    if (cloudBtn) {
+      var saveCloud = !!prefs.save_to_cloud;
+      cloudBtn.textContent = saveCloud ? "Salvar" : "Não salvar";
+      cloudBtn.className = saveCloud ? "btn-sm primary" : "btn-sm ghost";
+    }
 
     var hint = $("calibHint");
     if (hint) {
@@ -10035,6 +10049,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   $("btnOpenDiag").onclick = openDiagModal;
   $("diagModalClose").onclick = closeDiagModal;
+  if ($("btnSaveCloud")) {
+    $("btnSaveCloud").onclick = function () {
+      var nextVal = !(lastPrefs && lastPrefs.save_to_cloud);
+      B.postMessage({
+        type: "wb_set_print_prefs",
+        _section: "cloud_storage",
+        save_to_cloud: nextVal
+      });
+    };
+  }
   ["slotModal", "diagModal", "assistModal", "aiModal", "calibModal", "plateModal", "nozzleModal"].forEach(function (id) {
     $(id).onclick = function (e) { if (e.target === $(id)) closeModal(id); };
   });
@@ -10429,10 +10453,16 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
   </div>
 
   <div class="footer">
-    <label class="remember-chk">
-      <input id="chkConfirm" type="checkbox" checked>
-      <span>Sempre abrir esta tela ao imprimir</span>
-    </label>
+    <div style="display:flex; flex-direction:column; gap:4px;">
+      <label class="remember-chk">
+        <input id="chkConfirm" type="checkbox" checked>
+        <span>Sempre abrir esta tela ao imprimir</span>
+      </label>
+      <label class="remember-chk" title="Se desmarcado, o arquivo é temporário e não ocupa a cota de 2 GB da nuvem Anycubic">
+        <input id="chkSaveCloud" type="checkbox">
+        <span>Manter arquivo na nuvem (cota 2 GB)</span>
+      </label>
+    </div>
     <div class="actions">
       <button id="btnCancel" type="button">Cancelar</button>
       <button id="btnStart" type="button" class="primary">Iniciar impressão</button>
@@ -10596,6 +10626,7 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
   document.getElementById("chkTimelapse").checked = !!prefs.camera_timelapse;
   document.getElementById("chkFlow").checked = !!prefs.flow_calibration;
   document.getElementById("chkConfirm").checked = prefs.confirm_before_print !== false;
+  if (document.getElementById("chkSaveCloud")) document.getElementById("chkSaveCloud").checked = !!prefs.save_to_cloud;
 
   document.getElementById("btnCancel").onclick = function () {
     orca.submit({ action: "cancel" });
@@ -10624,6 +10655,7 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
       camera_timelapse: document.getElementById("chkTimelapse").checked,
       flow_calibration: document.getElementById("chkFlow").checked,
       confirm_before_print: document.getElementById("chkConfirm").checked,
+      save_to_cloud: document.getElementById("chkSaveCloud") ? document.getElementById("chkSaveCloud").checked : false,
       ams_box_mapping: mapping
     });
   };
@@ -10858,6 +10890,7 @@ def _show_start_print_dialog(pending, page=None):
             "camera_timelapse": bool(prefs.get("camera_timelapse")),
             "flow_calibration": bool(prefs.get("flow_calibration")),
             "confirm_before_print": prefs.get("confirm_before_print", True) is not False,
+            "save_to_cloud": bool(prefs.get("save_to_cloud", False)),
         },
     }
     # Escape </script> safely inside inline JS JSON literal
@@ -10882,11 +10915,14 @@ def _show_start_print_dialog(pending, page=None):
             _notify_page()
             return
 
-        # Persist confirm_before_print preference
-        if "confirm_before_print" in res:
+        # Persist confirm_before_print & save_to_cloud preferences
+        if "confirm_before_print" in res or "save_to_cloud" in res:
             _get_wb_print_prefs()
             with _wb_prefs_lock:
-                _wb_print_prefs["confirm_before_print"] = bool(res["confirm_before_print"])
+                if "confirm_before_print" in res:
+                    _wb_print_prefs["confirm_before_print"] = bool(res["confirm_before_print"])
+                if "save_to_cloud" in res:
+                    _wb_print_prefs["save_to_cloud"] = bool(res["save_to_cloud"])
                 _save_wb_print_prefs_locked()
 
         STATE.clear_pending_print()
@@ -10921,6 +10957,7 @@ def _show_start_print_dialog(pending, page=None):
                     "vibration_compensation": bool(res.get("vibration_compensation")),
                     "camera_timelapse": bool(res.get("camera_timelapse")),
                     "flow_calibration": bool(res.get("flow_calibration")),
+                    "save_to_cloud": bool(res.get("save_to_cloud", False)),
                     "ams_box_mapping": res.get("ams_box_mapping") or [],
                 },
             )

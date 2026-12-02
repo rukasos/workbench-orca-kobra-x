@@ -6,7 +6,7 @@ Baseado no backend open-source (MIT) `Bob-41/anycubic-plugin` v1.0.0, com camada
 
 ---
 
-## Pré-requisitos no Notebook Novo
+## Pré-requisitos
 1. **OrcaSlicer 2.5.0+** instalado e aberto ao menos uma vez (com a impressora `Anycubic Kobra X 0.4 nozzle` adicionada).
 2. **Anycubic Slicer Next** instalado e logado na sua conta Anycubic *(para detecção automática do token RS256 sem digitar senha)*.
 3. **LAN Mode desligado** na Kobra X (para ela permanecer conectada na Anycubic Cloud e no app do celular).
@@ -39,9 +39,12 @@ A partir da versão **1.3.2**, o plugin verifica atualizações automaticamente 
 2. Extraia o pacote e dê duplo clique em **`Instalar_Workbench_Kobra_X.bat`**.
 3. **Reabra o OrcaSlicer** — seu login e suas impressoras continuam salvos.
 
-### Novidades (v1.3.3)
-- **Acompanhamento contínuo de etapas (MQTT `workReport` + `print/report` + `multiColorBox`):** identifica todas as 29 etapas oficiais da Kobra X em tempo real (*Cortando filamento*, *Retraindo canal X*, *Alimentando canal X*, *Purgando bocal*, *Limpando bocal*, *Aquecendo bocal/mesa com temperatura alvo*, *Nivelando mesa*, *Calibrando fluxo/offset Z*, *Imprimindo*, etc.) + trilha visual das etapas recentes na tarefa de impressão.
-- **Botões Home corrigidos pelo protocolo oficial (`AXIS_MAP`):** casinha acima do movimento manual faz **Home todos os eixos (`axis=5`)**, centro do círculo XY faz **Home apenas X e Y (`axis=4`)**, centro do Z faz **Home apenas Z (`axis=3`)**, e movimento manual usa **`order_id=1213`** (`turnOff`).
+### Novidades (v1.3.7)
+- **v1.3.7:** restaura todos os métodos da aba `Anycubic Cloud` corrigindo escopo do popup de início de impressão.
+- **v1.3.6:** abre o popup **Iniciar impressão** imediatamente ao clicar em **Imprimir**, sem precisar trocar para a aba `Anycubic Cloud`.
+- **v1.3.5 / v1.3.4:** detecção do canal/filamento em uso via cache do envio (`ams_box_mapping`), match de cor (`extruder_colour`), `channel_no` 1-based e consulta `1206` (`getInfoMultiColorBox`).
+- **v1.3.3:** acompanhamento contínuo das **29 etapas oficiais** da Kobra X (`workReport` + `print/report` + `multiColorBox`) com trilha visual + botões Home corrigidos (`AXIS_MAP`: Home All `5`, Home XY `4`, Home Z `3`) e destravamento de motores (`1213`).
 - **v1.3.2:** auto-updater integrado direto do GitHub + botão **Atualizar** na barra lateral.
-- **v1.3.1:** correção de detecção de impressão ativa em 1% e slot de filamento ativo ao vivo via MQTT.
-- **v1.3.0 (Multi-Impressora):** câmera sincronizada ao trocar de impressora + seletor de impressora na janela **Iniciar impressão** atualizando os 4 canais e o mapeamento de cores na hora.
+- **v1.3.1 / v1.3.0:** suporte multi-impressora (câmera sincronizada + seletor no popup), detecção em 1% e slot ativo via MQTT.
+
+📋 **Histórico completo desde a primeira versão:** veja [CHANGELOG.md](CHANGELOG.md).

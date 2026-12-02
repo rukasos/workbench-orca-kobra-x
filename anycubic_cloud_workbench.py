@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.3.4"
+# version = "1.3.5"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -156,7 +156,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.3.4"
+PLUGIN_VERSION = "1.3.5"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -4382,10 +4382,24 @@ def start_print(file_id, printer_id=None, options=None):
             return False, "Start print request failed: %s" % exc
 
         if resp.get("code") == 1:
-            global _wb_print_started_ts, _wb_last_started_name
+            global _wb_print_started_ts, _wb_last_started_name, _wb_last_started_slots
             _wb_print_started_ts = _now()
             if isinstance(options, dict) and options.get("file_name"):
                 _wb_last_started_name = str(options.get("file_name"))
+            if isinstance(options, dict) and options.get("ams_box_mapping"):
+                chosen_slots = []
+                for m_item in (options.get("ams_box_mapping") or []):
+                    if isinstance(m_item, dict):
+                        si = _valid_slot_idx(m_item.get("ams_index"))
+                        if si is not None and si not in chosen_slots:
+                            chosen_slots.append(si)
+                _wb_last_started_slots = {
+                    "printer_id": printer.get("id"),
+                    "slots": sorted(chosen_slots),
+                    "ts": _now(),
+                }
+            else:
+                _wb_last_started_slots = None
             with STATE.lock:
                 # Clear stale previous job/stop/free payloads so UI immediately shows the starting job
                 STATE.status_payload = None
@@ -5119,6 +5133,7 @@ _wb_mqtt_mcb = None
 _wb_slot_overrides = {}  # slot_index -> {"rgb": [r,g,b], "material": str, "ts": float}
 _wb_print_started_ts = 0.0
 _wb_last_started_name = ""
+_wb_last_started_slots = None
 _wb_printer_refresh_ts = 0.0
 WB_PREFS_PATH = os.path.join(PLUGIN_DIR, "wb_prefs.json")
 _wb_prefs_lock = threading.Lock()
@@ -5434,6 +5449,9 @@ def _extract_filaments(printer, slice_param, mqtt_mcb=None, print_payload=None,
                 break
 
     printing_slots = _extract_printing_slots(project, slice_param) if printing else []
+    if printing and not printing_slots and isinstance(_wb_last_started_slots, dict):
+        if _wb_last_started_slots.get("printer_id") == printer.get("id"):
+            printing_slots = list(_wb_last_started_slots.get("slots") or [])
 
     # Check if live MQTT multiColorBox/report carries fresher box/slot entries WITH slots
     mqtt_boxes = None
@@ -5448,9 +5466,31 @@ def _extract_filaments(printer, slice_param, mqtt_mcb=None, print_payload=None,
         box = boxes[0] if isinstance(boxes[0], dict) else {}
         if loaded_slot is None:
             loaded_slot = _valid_slot_idx(box.get("loaded_slot"))
+        raw_slots = box.get("slots") or []
+        # If cloud omitted ams_box_mapping & loaded_slot, match single/unique extruder_colour RGB to closest loaded spool
+        if printing and not printing_slots and isinstance(slice_param, dict):
+            ext_cols = slice_param.get("extruder_colour")
+            if isinstance(ext_cols, list):
+                matched = []
+                for ec in ext_cols:
+                    if not (isinstance(ec, list) and len(ec) >= 3):
+                        continue
+                    best_i, best_d = None, 999999.0
+                    for s_idx in range(4):
+                        s_obj = raw_slots[s_idx] if s_idx < len(raw_slots) and isinstance(raw_slots[s_idx], dict) else {}
+                        s_rgb = s_obj.get("color")
+                        s_st = _as_int(s_obj.get("status"))
+                        if not (isinstance(s_rgb, list) and len(s_rgb) >= 3) or s_st == 4 or s_rgb[0] < 0:
+                            continue
+                        d = ((ec[0] - s_rgb[0]) ** 2 + (ec[1] - s_rgb[1]) ** 2 + (ec[2] - s_rgb[2]) ** 2) ** 0.5
+                        if d < best_d:
+                            best_d, best_i = d, s_idx
+                    if best_i is not None and best_d <= 90.0 and best_i not in matched:
+                        matched.append(best_i)
+                if matched:
+                    printing_slots = matched
         if loaded_slot is None and printing and len(printing_slots) == 1:
             loaded_slot = printing_slots[0]
-        raw_slots = box.get("slots") or []
         slots = []
         now_ts = _now()
         for idx in range(4):
@@ -8307,7 +8347,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <button id="btnOpenDiag" type="button" class="btn-sm ghost">MQTT</button>
       </div>
       <div class="row-between">
-        <span class="muted" id="pluginVersionLabel">Workbench v1.3.4</span>
+        <span class="muted" id="pluginVersionLabel">Workbench v1.3.5</span>
         <button id="btnCheckUpdate" type="button" class="btn-sm ghost" title="Verificar atualizações do plugin no GitHub">Atualizar</button>
       </div>
     </div>
@@ -11068,6 +11108,10 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
                     with STATE.lock:
                         wanted = (STATE.printer or {}).get("id")
                     if wanted:
+                        try:
+                            _send_wb_order(1206, use_project=False)
+                        except Exception:
+                            pass
                         for item in get_printers():
                             if item.get("id") == wanted:
                                 select_printer(item)

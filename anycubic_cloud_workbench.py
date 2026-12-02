@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.3.3"
+# version = "1.3.4"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -156,7 +156,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.3.3"
+PLUGIN_VERSION = "1.3.4"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -5419,14 +5419,29 @@ def _extract_filaments(printer, slice_param, mqtt_mcb=None, print_payload=None,
             loaded_slot = cand
             break
 
+    # Check 1-based channel_no from live stage, print_payload, status_payload, or mqtt_mcb
+    if loaded_slot is None and isinstance(_wb_stage_current, dict):
+        ch = _as_int((_wb_stage_current.get("params") or {}).get("channel_no"))
+        if ch is not None and 1 <= ch <= 4:
+            loaded_slot = ch - 1
+    if loaded_slot is None:
+        for payload in (mqtt_mcb, print_payload, status_payload):
+            if payload is None:
+                continue
+            ch = _as_int(_find([payload], ["channel_no"]))
+            if ch is not None and 1 <= ch <= 4:
+                loaded_slot = ch - 1
+                break
+
     printing_slots = _extract_printing_slots(project, slice_param) if printing else []
 
-    # Check if live MQTT multiColorBox/report carries fresher box/slot entries
+    # Check if live MQTT multiColorBox/report carries fresher box/slot entries WITH slots
     mqtt_boxes = None
     if isinstance(mqtt_mcb, dict):
         cand_boxes = _find([mqtt_mcb], ["multi_color_box"])
         if isinstance(cand_boxes, list) and cand_boxes:
-            mqtt_boxes = cand_boxes
+            if isinstance(cand_boxes[0], dict) and cand_boxes[0].get("slots"):
+                mqtt_boxes = cand_boxes
 
     boxes = mqtt_boxes or printer.get("multi_color_box")
     if isinstance(boxes, list) and boxes:
@@ -8292,7 +8307,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <button id="btnOpenDiag" type="button" class="btn-sm ghost">MQTT</button>
       </div>
       <div class="row-between">
-        <span class="muted" id="pluginVersionLabel">Workbench v1.3.3</span>
+        <span class="muted" id="pluginVersionLabel">Workbench v1.3.4</span>
         <button id="btnCheckUpdate" type="button" class="btn-sm ghost" title="Verificar atualizações do plugin no GitHub">Atualizar</button>
       </div>
     </div>

@@ -85,7 +85,8 @@ try {
         "anycubic_cloud_workbench.py",
         "Instalar_Workbench_Kobra_X.bat",
         "instalar_anycubic_cloud_workbench.ps1",
-        "README.md"
+        "README.md",
+        "CHANGELOG.md"
     )
     foreach ($f in $PublicFiles) {
         $src = Join-Path $SourceDir $f
@@ -108,7 +109,7 @@ try {
     $ManifestJson = $ManifestObj | ConvertTo-Json -Depth 4
     [System.IO.File]::WriteAllText((Join-Path $TempDir "version.json"), $ManifestJson + "`n", $Utf8NoBom)
 
-    Invoke-Git @("add", "anycubic_cloud_workbench.py", "Instalar_Workbench_Kobra_X.bat", "instalar_anycubic_cloud_workbench.ps1", "README.md", "version.json") | Out-Null
+    Invoke-Git @("add", "anycubic_cloud_workbench.py", "Instalar_Workbench_Kobra_X.bat", "instalar_anycubic_cloud_workbench.ps1", "README.md", "CHANGELOG.md", "version.json") | Out-Null
     $statusRes = Invoke-Git @("status", "--porcelain")
     if (-not $statusRes.Output.Trim()) {
         Write-Host "Nenhuma alteração nova para publicar no repositório público." -ForegroundColor Yellow

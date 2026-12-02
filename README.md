@@ -6,7 +6,7 @@ Baseado no backend open-source (MIT) `Bob-41/anycubic-plugin` v1.0.0, com camada
 
 ---
 
-## Pré-requisitos no Notebook Novo
+## Pré-requisitos
 1. **OrcaSlicer 2.5.0+** instalado e aberto ao menos uma vez (com a impressora `Anycubic Kobra X 0.4 nozzle` adicionada).
 2. **Anycubic Slicer Next** instalado e logado na sua conta Anycubic *(para detecção automática do token RS256 sem digitar senha)*.
 3. **LAN Mode desligado** na Kobra X (para ela permanecer conectada na Anycubic Cloud e no app do celular).

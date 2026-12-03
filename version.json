@@ -1,6 +1,6 @@
 {
-    "version":  "1.4.0",
-    "sha256":  "54bb2c09a7e9535729f813cce6bba71339b99067ccd9755a090cce76114d0d5d",
-    "updated_at":  "2026-12-03T13:24:04Z",
-    "notes":  "Gerenciador de arquivos salvos na impressora (Local), Pendrive (USB) e Nuvem (2 GB) com imprimir e excluir"
+    "version":  "1.4.1",
+    "sha256":  "45db6844c24f1ddcbb2544c1744981a863e01306bd72735a5525f4ab4bb93341",
+    "updated_at":  "2026-12-03T13:44:46Z",
+    "notes":  "Miniaturas 3D das pecas na lista de arquivos salvos (Impressora, USB e Nuvem)"
 }

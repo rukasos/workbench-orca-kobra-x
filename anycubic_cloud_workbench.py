@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.4.0"
+# version = "1.4.1"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -159,7 +159,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.4.0"
+PLUGIN_VERSION = "1.4.1"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -4925,6 +4925,11 @@ class _BridgeHandler(BaseHTTPRequestHandler):
                         bridge.last_job = filename
 
             gcode_meta = _parse_gcode_metadata(data) if print_it else None
+            if isinstance(gcode_meta, dict) and gcode_meta.get("thumbnail"):
+                try:
+                    _wb_remember_thumb(filename, gcode_meta.get("thumbnail"), persist=True)
+                except Exception:
+                    pass
             result = upload_gcode_bytes(data, filename, progress)
             confirm_mode = bool(_get_wb_print_prefs().get("confirm_before_print", True))
             if print_it and confirm_mode:
@@ -6094,6 +6099,10 @@ def wb_extruder(action, slot_index=0):
 # Workbench Extensions: Printer Local / USB (U-Disk) / Cloud File Manager
 # ============================================================================
 _wb_files_lock = threading.Lock()
+_wb_thumbs_path = os.path.join(PLUGIN_DIR, "wb_thumbs.json")
+_wb_thumb_index = {}       # normalized file key -> thumbnail url or data URI
+_wb_thumb_index_ts = 0.0
+_wb_thumb_disk_loaded = False
 _wb_files_state = {
     "printer_id": None,
     "local": [],
@@ -6110,6 +6119,123 @@ _wb_files_state = {
     "cloud_error": "",
     "cloud_store": None,
 }
+
+
+def _wb_thumb_keys(name):
+    s = str(name or "").strip().lower()
+    if not s:
+        return []
+    s = os.path.basename(s.replace("\\", "/"))
+    for ext in (".gcode.3mf", ".gcode", ".gco", ".3mf"):
+        if s.endswith(ext):
+            s = s[:-len(ext)].strip()
+            break
+    keys = [s] if s else []
+    no_dup = re.sub(r"\(\d+\)$", "", s).strip()
+    if no_dup and no_dup not in keys:
+        keys.append(no_dup)
+    return keys
+
+
+def _wb_load_thumb_disk_locked():
+    global _wb_thumb_disk_loaded
+    if _wb_thumb_disk_loaded:
+        return
+    _wb_thumb_disk_loaded = True
+    try:
+        if os.path.exists(_wb_thumbs_path):
+            with open(_wb_thumbs_path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    if isinstance(k, str) and isinstance(v, str) and v:
+                        _wb_thumb_index[k] = v
+    except Exception:
+        pass
+
+
+def _wb_remember_thumb(name, thumb, persist=False):
+    t = str(thumb or "").strip()
+    if not t or not (t.startswith("http://") or t.startswith("https://") or t.startswith("data:image/")):
+        return
+    keys = _wb_thumb_keys(name)
+    if not keys:
+        return
+    with _wb_files_lock:
+        _wb_load_thumb_disk_locked()
+        for k in keys:
+            _wb_thumb_index[k] = t
+        if persist:
+            try:
+                disk = {}
+                if os.path.exists(_wb_thumbs_path):
+                    with open(_wb_thumbs_path, "r", encoding="utf-8") as fh:
+                        loaded = json.load(fh)
+                        if isinstance(loaded, dict):
+                            disk = loaded
+                disk[keys[0]] = t
+                # Keep the cache compact (most recent 60 local uploads)
+                if len(disk) > 60:
+                    for old_k in list(disk.keys())[:-60]:
+                        disk.pop(old_k, None)
+                tmp = _wb_thumbs_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(disk, fh, ensure_ascii=False)
+                os.replace(tmp, _wb_thumbs_path)
+            except Exception:
+                pass
+
+
+def _wb_lookup_thumb(name):
+    keys = _wb_thumb_keys(name)
+    if not keys:
+        return ""
+    with _wb_files_lock:
+        _wb_load_thumb_disk_locked()
+        for k in keys:
+            val = _wb_thumb_index.get(k)
+            if val:
+                return val
+    return ""
+
+
+def _wb_refresh_thumb_index(token, force=False):
+    global _wb_thumb_index_ts
+    if not token:
+        return
+    with _wb_files_lock:
+        _wb_load_thumb_disk_locked()
+        if not force and _wb_thumb_index_ts and (_now() - _wb_thumb_index_ts) < 60.0:
+            return
+        _wb_thumb_index_ts = _now()
+    # 1. Recent cloud projects (almost every file on the printer came through here with 3D `img`)
+    try:
+        r_proj = _http_json("GET", "%s?page=1&limit=100" % PROJECTS_PATH, token=token, timeout=15)
+        for p in ((r_proj.get("data") or []) if isinstance(r_proj, dict) else []):
+            if not isinstance(p, dict):
+                continue
+            img = str(p.get("img") or p.get("thumbnail") or "").strip()
+            if not img:
+                continue
+            for cand in (p.get("gcode_name"), p.get("filename"), p.get("name")):
+                if cand:
+                    _wb_remember_thumb(cand, img, persist=False)
+    except Exception:
+        pass
+    # 2. Cloud saved files
+    try:
+        r_files = _http_json("POST", USER_FILES_PATH, {"page": 1, "limit": 100}, token=token, timeout=15)
+        for it in ((r_files.get("data") or []) if isinstance(r_files, dict) else []):
+            if not isinstance(it, dict):
+                continue
+            thumb = str(it.get("thumbnail") or it.get("img") or "").strip()
+            if not thumb:
+                continue
+            for cand in (it.get("old_filename"), it.get("filename")):
+                if cand:
+                    _wb_remember_thumb(cand, thumb, persist=False)
+    except Exception:
+        pass
 
 
 def _wb_reset_printer_files_if_switched(printer_id):
@@ -6156,6 +6282,7 @@ def _wb_normalize_printer_file_records(records):
             "size": size_int,
             "timestamp": ts_int,
             "path": str(rec.get("path") or rec.get("filepath") or ""),
+            "thumbnail": str(rec.get("thumbnail") or rec.get("img") or rec.get("pic") or "").strip(),
         })
     items.sort(key=lambda x: (x.get("timestamp", 0), x.get("name", "")), reverse=True)
     return items
@@ -6204,21 +6331,30 @@ def _wb_handle_mqtt_file_event(printer_id, payload):
 
 def _get_wb_files_snapshot(printer_id=None):
     _wb_reset_printer_files_if_switched(printer_id)
-    now = _now()
     with _wb_files_lock:
-        # Clear stuck loading flag after 15s if printer never replied over MQTT
-        if _wb_files_state["local_loading"] and _wb_files_state["local_ts"] and (now - _wb_files_state["local_ts"]) > 15.0:
-            pass
+        _wb_load_thumb_disk_locked()
+        def _attach_thumbs(lst):
+            out = []
+            for it in lst:
+                copy_it = dict(it)
+                if not copy_it.get("thumbnail"):
+                    for k in _wb_thumb_keys(copy_it.get("name")):
+                        tv = _wb_thumb_index.get(k)
+                        if tv:
+                            copy_it["thumbnail"] = tv
+                            break
+                out.append(copy_it)
+            return out
         return {
-            "local": list(_wb_files_state["local"]),
+            "local": _attach_thumbs(_wb_files_state["local"]),
             "local_ts": _wb_files_state["local_ts"],
             "local_loading": _wb_files_state["local_loading"],
             "local_error": _wb_files_state["local_error"],
-            "udisk": list(_wb_files_state["udisk"]),
+            "udisk": _attach_thumbs(_wb_files_state["udisk"]),
             "udisk_ts": _wb_files_state["udisk_ts"],
             "udisk_loading": _wb_files_state["udisk_loading"],
             "udisk_error": _wb_files_state["udisk_error"],
-            "cloud": list(_wb_files_state["cloud"]),
+            "cloud": _attach_thumbs(_wb_files_state["cloud"]),
             "cloud_ts": _wb_files_state["cloud_ts"],
             "cloud_loading": _wb_files_state["cloud_loading"],
             "cloud_error": _wb_files_state["cloud_error"],
@@ -6330,6 +6466,12 @@ def wb_list_files(source="local"):
             _wb_files_state[src + "_loading"] = False
             _wb_files_state[src + "_error"] = msg
         return False, msg
+
+    # Populate 3D thumbnail index from cloud projects & cloud files while printer replies over MQTT
+    try:
+        _wb_refresh_thumb_index(token, force=False)
+    except Exception:
+        pass
 
     # Wait briefly for MQTT response so the UI updates right away
     deadline = _now() + 5.0
@@ -8655,12 +8797,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
   .file-row:hover { border-color: var(--border); }
   .file-thumb {
-    width: 40px; height: 40px; border-radius: 5px; flex-shrink: 0;
+    width: 54px; height: 54px; border-radius: 6px; flex-shrink: 0;
     background: var(--surface-2); border: 1px solid var(--border-subtle);
     display: flex; align-items: center; justify-content: center;
-    overflow: hidden; color: var(--fg-muted);
+    overflow: hidden; color: var(--fg-muted); padding: 2px;
   }
-  .file-thumb img { width: 100%; height: 100%; object-fit: cover; }
+  .file-thumb img { width: 100%; height: 100%; object-fit: contain; display: block; border-radius: 4px; }
   .file-info { flex: 1; min-width: 0; }
   .file-name {
     font-size: 12.5px; font-weight: 600; color: var(--fg);
@@ -10869,13 +11011,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       var thumb = document.createElement("div");
       thumb.className = "file-thumb";
+      var cubeSvg = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><path d="M12 2L3 7v10l9 5 9-5V7l-9-5z"/><path d="M3 7l9 5 9-5"/><path d="M12 12v10"/></svg>';
       if (item.thumbnail) {
         var img = document.createElement("img");
         img.src = item.thumbnail;
         img.alt = "";
+        img.loading = "lazy";
+        img.onerror = function () { thumb.innerHTML = cubeSvg; };
         thumb.appendChild(img);
       } else {
-        thumb.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
+        thumb.innerHTML = cubeSvg;
       }
 
       var meta = document.createElement("div");

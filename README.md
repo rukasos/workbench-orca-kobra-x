@@ -6,6 +6,25 @@ Baseado no backend open-source (MIT) `Bob-41/anycubic-plugin` v1.0.0, com camada
 
 ---
 
+## Capturas de Tela
+
+### Painel Principal (Workbench ao vivo)
+Telemetria completa via MQTT, câmera WebRTC, gestão dos 4 canais ACE Pro com indicação do filamento em uso, controle térmico/velocidade/eixos e trilha das 29 etapas oficiais da Kobra X:
+
+![Painel Principal do Anycubic Cloud Workbench](docs/images/workbench-dashboard.png)
+
+### Janela "Iniciar impressão" com Mapeamento Colorido de Filamentos
+Ao clicar em **Imprimir** no OrcaSlicer, abre o popup de confirmação com miniatura 3D, mapeamento de canais com **caixa inteira colorida** (estilo Anycubic Slicer Next), opções de pré-impressão e controle da cota de 2 GB da nuvem:
+
+![Janela Iniciar Impressão com Mapeamento Colorido](docs/images/start-print-dialog.png)
+
+### Gerenciador de Arquivos Salvos (Impressora · USB · Nuvem)
+Liste, filtre, imprima sem refatiar ou exclua arquivos diretamente da memória interna da impressora, pendrive USB ou Nuvem Anycubic — com miniaturas 3D automáticas:
+
+![Gerenciador de Arquivos Salvos](docs/images/saved-files-modal.png)
+
+---
+
 ## Pré-requisitos
 1. **OrcaSlicer 2.5.0+** instalado e aberto ao menos uma vez (com a impressora `Anycubic Kobra X 0.4 nozzle` adicionada).
 2. **Anycubic Slicer Next** instalado e logado na sua conta Anycubic *(para detecção automática do token RS256 sem digitar senha)*.
@@ -41,6 +60,13 @@ A partir da versão **1.3.2**, o plugin verifica atualizações automaticamente 
 
 ### Novidades e Histórico Completo
 - Veja o histórico detalhado desde a v1.0.0 até a versão atual em **[CHANGELOG.md](./CHANGELOG.md)**.
+- **v1.4.2:** injeção automática de estatísticas e `paint_info` no G-code para contabilizar consumo de filamento (`g`/`m`), camadas e dimensões no histórico da Anycubic Cloud.
+- **v1.4.1:** miniaturas 3D automáticas das peças na lista de arquivos salvos.
+- **v1.4.0:** gerenciador de **Arquivos salvos** (Memória interna da impressora, Pendrive USB e Nuvem 2 GB) com imprimir e excluir.
+- **v1.3.11:** mapeamento de filamentos com caixa inteira colorida (estilo Anycubic Slicer Next) e contraste automático.
+- **v1.3.10:** disparo garantido do auto-updater também no primeiro `poll` da aba.
+- **v1.3.9:** correção multi-impressora sem erro HTTP 409 falso e seleção automática de impressora livre.
+- **v1.3.8:** controle de armazenamento na nuvem (cota de 2 GB) com `is_temp_file` / `is_delete_file`.
 - **v1.3.7:** correção de escopo de `_show_start_print_dialog` restaurando os métodos de `AnycubicCloudPage`.
 - **v1.3.6:** popup **Iniciar impressão** abre direto após o upload mesmo sem abrir a aba Workbench antes.
 - **v1.3.4 / v1.3.5:** detecção aprimorada do canal/filamento ativo (`channel_no`, `multiColorBox`, cache de envio, `extruder_colour` e `order_id=1206`).

@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.3.9"
+# version = "1.3.10"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -156,7 +156,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.3.9"
+PLUGIN_VERSION = "1.3.10"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -11264,6 +11264,12 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
                 start_bridge()
             except Exception:
                 pass
+            if not getattr(self, "_auto_update_started", False):
+                self._auto_update_started = True
+                try:
+                    check_for_updates_async(manual=False, delay=2.0, on_done=self._post_status)
+                except Exception:
+                    pass
             if WATCH_BACKGROUND:
                 try:
                     ensure_watch_thread()

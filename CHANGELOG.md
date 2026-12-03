@@ -1,8 +1,15 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.3.8** em `2026-12-02`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.3.9** em `2026-12-03`).
 
 ---
+
+## [1.3.9] — 2026-12-03
+- **Correção definitiva de envio multi-impressora (fim do erro HTTP 409 falso):**
+  - Quando a confirmação **Iniciar impressão** está ativa e há outra impressora online livre na conta, o upload pelo OrcaSlicer não é mais bloqueado pelo status ocupado da impressora exibida no painel.
+  - Isolamento completo de estado por impressora: `select_printer()` agora limpa payloads MQTT antigos (`print_payload`, `status_payload`, `last_message_ts`, `mqtt_printer_id`), `MqttService` descarta mensagens de conexões antigas e o período de carência pós-início (`_wb_print_started_by_printer`) passou a ser rastreado por `printer_id` em vez de uma única variável global.
+  - `_print_in_progress()` e `start_print()` agora validam MQTT e projetos ativos exclusivamente da impressora de destino (`str(id)`), evitando que uma impressão na Impressora 01 bloqueie a Impressora 02.
+  - A janela **Iniciar impressão** agora exibe o status real de cada máquina (`Online`, `Imprimindo`, `Offline`), pré-seleciona automaticamente uma impressora livre caso a atual esteja imprimindo/offline, mostra aviso inline se o usuário selecionar uma ocupada e troca automaticamente a impressora no Workbench ao confirmar o envio.
 
 ## [1.3.8] — 2026-12-02
 - **Controle de armazenamento na nuvem (cota de 2 GB):**

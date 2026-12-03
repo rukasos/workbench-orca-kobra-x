@@ -1,6 +1,6 @@
 {
-    "version":  "1.3.9",
-    "sha256":  "e329f95117519c8f322b7a83449ab906b205083a570358f8cb0aaefc600f9a74",
-    "updated_at":  "2026-12-03T09:14:24Z",
-    "notes":  "Correcao multi-impressora (fim do erro HTTP 409 falso e selecao automatica de impressora livre no popup)"
+    "version":  "1.3.10",
+    "sha256":  "40f4c02eaa95961ebb3c2590d3b5ace2ac8066a629e66c547d838d4b365a1c17",
+    "updated_at":  "2026-12-03T12:34:09Z",
+    "notes":  "Disparo garantido do auto-updater tambem no primeiro poll da aba (alem de on_load)"
 }

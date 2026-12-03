@@ -1,8 +1,11 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.3.9** em `2026-12-03`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.3.10** em `2026-12-03`).
 
 ---
+
+## [1.3.10] — 2026-12-03
+- **Disparo garantido do auto-updater no primeiro `poll`:** além de `on_load()`, o `check_for_updates_async(manual=False)` agora também é acionado automaticamente no primeiro ciclo de `poll` da aba *Anycubic Cloud* (protegido por flag de sessão `_auto_update_started`), garantindo que atualizações sejam verificadas mesmo quando o OrcaSlicer constrói a página em modo *lazy* sem chamar `on_load()`.
 
 ## [1.3.9] — 2026-12-03
 - **Correção definitiva de envio multi-impressora (fim do erro HTTP 409 falso):**

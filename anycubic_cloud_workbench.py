@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.3.10"
+# version = "1.3.11"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -156,7 +156,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.3.10"
+PLUGIN_VERSION = "1.3.11"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -10528,19 +10528,23 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
   }
   .map-top small { font-weight: 500; opacity: 0.85; font-size: 11px; }
   .map-bottom {
-    padding: 6px 8px; background: var(--surface-2);
-    display: flex; align-items: center; gap: 6px;
-  }
-  .map-dot {
-    width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0;
-    border: 1px solid rgba(255,255,255,0.3);
+    padding: 0; background: var(--surface-2);
+    border-top: 1px solid rgba(128,128,128,0.28);
+    display: flex; align-items: stretch;
+    transition: background 0.15s ease, color 0.15s ease;
   }
   .map-bottom select {
-    flex: 1; background: var(--bg); color: var(--fg);
-    border: 1px solid var(--border); border-radius: 4px;
-    padding: 4px 6px; font-size: 12px; outline: none; cursor: pointer;
+    flex: 1; width: 100%; background: transparent; color: inherit;
+    border: none; border-radius: 0;
+    padding: 8px 10px; font-size: 12px; font-weight: 600;
+    outline: none; cursor: pointer;
   }
-  .map-bottom select:focus { border-color: var(--accent); }
+  .map-bottom select:focus {
+    box-shadow: inset 0 0 0 2px rgba(255,255,255,0.45);
+  }
+  .map-bottom select option {
+    background: var(--bg); color: var(--fg); font-weight: 500;
+  }
 
   .checks-grid {
     display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 14px;
@@ -10769,8 +10773,6 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
 
       var bot = document.createElement("div");
       bot.className = "map-bottom";
-      var dot = document.createElement("span");
-      dot.className = "map-dot";
 
       var sel = document.createElement("select");
       for (var k = 0; k < 4; k++) {
@@ -10778,19 +10780,34 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
         var opt = document.createElement("option");
         opt.value = String(k);
         opt.textContent = "Canal " + (k + 1) + " — " + (sl.empty ? "Vazio" : (sl.material || "PLA"));
+        if (!sl.empty && sl.rgb) {
+          opt.style.background = rgbStr(sl.rgb);
+          opt.style.color = textOnRgb(sl.rgb);
+        }
         sel.appendChild(opt);
       }
       var defSlot = (i < suggested.length) ? suggested[i] : Math.min(3, f.paint_index || 0);
       sel.value = String(defSlot);
 
-      function syncDot() {
+      function syncSlotColor() {
         var chosen = slots[Number(sel.value)] || {};
-        dot.style.background = (!chosen.empty && chosen.rgb) ? rgbStr(chosen.rgb) : "transparent";
+        if (!chosen.empty && chosen.rgb) {
+          var bg = rgbStr(chosen.rgb);
+          var fg = textOnRgb(chosen.rgb);
+          bot.style.background = bg;
+          bot.style.color = fg;
+          sel.style.color = fg;
+          sel.style.colorScheme = (fg === "#141416") ? "light" : "dark";
+        } else {
+          bot.style.background = "";
+          bot.style.color = "";
+          sel.style.color = "";
+          sel.style.colorScheme = "dark";
+        }
       }
-      sel.onchange = syncDot;
-      syncDot();
+      sel.onchange = syncSlotColor;
+      syncSlotColor();
 
-      bot.appendChild(dot);
       bot.appendChild(sel);
       card.appendChild(top);
       card.appendChild(bot);

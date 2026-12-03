@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.3.8"
+# version = "1.3.9"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -156,7 +156,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.3.8"
+PLUGIN_VERSION = "1.3.9"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -2148,6 +2148,7 @@ class PluginState:
         self._last_relogin_attempt = 0.0
         self.status_payload = None
         self.print_payload = None
+        self.mqtt_printer_id = None
         self.project = None          # active cloud project (id + pause state)
         self.project_ts = 0.0
         self.project_error = ""
@@ -2447,6 +2448,7 @@ def find_active_project(projects, printer_id):
 
 def select_printer(printer: dict):
     global _projects_ts, _wb_mqtt_temp, _wb_mqtt_temp_ts, _wb_mqtt_fan, _wb_mqtt_light, _wb_mqtt_mcb
+    global _wb_last_started_name
 
     if not isinstance(printer, dict):
         return
@@ -2460,19 +2462,27 @@ def select_printer(printer: dict):
             keep[key] = printer[key]
     with STATE.lock:
         old_id = (STATE.printer or {}).get("id")
+        new_id = keep.get("id")
+        changed = (old_id is None) != (new_id is None) or (str(old_id) != str(new_id))
         STATE.printer = keep
-        if old_id != keep.get("id"):
+        if changed:
             STATE.project = None
             STATE.project_ts = 0.0
             STATE.project_error = ""
+            STATE.status_payload = None
+            STATE.print_payload = None
+            STATE.last_message_ts = 0.0
+            STATE.mqtt_connected = False
+            STATE.mqtt_printer_id = None
             _wb_mqtt_temp = None
             _wb_mqtt_temp_ts = 0.0
             _wb_mqtt_fan = None
             _wb_mqtt_light = None
             _wb_mqtt_mcb = None
+            _wb_last_started_name = ""
             _clear_wb_stages()
     with _projects_lock:
-        if old_id != keep.get("id"):
+        if changed:
             _projects_ts = 0.0
     STATE.save()
 
@@ -2895,6 +2905,7 @@ class MqttService:
         self.thread = None
         self.running = False
         self.error = ""
+        self._printer_id = None
 
     # ---- auth helpers ------------------------------------------------------
 
@@ -2982,8 +2993,9 @@ class MqttService:
             except Exception:
                 pass
         with STATE.lock:
-            STATE.monitoring = False
-            STATE.mqtt_connected = False
+            if STATE.mqtt_service is self:
+                STATE.monitoring = False
+                STATE.mqtt_connected = False
         return True, "Monitoring stopped."
 
     def _run(self):
@@ -2992,6 +3004,7 @@ class MqttService:
                 token = STATE.workbench_token
                 email = STATE.email or "user@example.com"
                 printer = dict(STATE.printer or {})
+            self._printer_id = printer.get("id")
 
             if not token or not printer or not printer.get("key"):
                 raise RuntimeError("Sign in and select a printer before monitoring.")
@@ -3060,17 +3073,19 @@ class MqttService:
             client.loop_forever(retry_first_connection=True)
         except Exception as exc:
             with STATE.lock:
-                STATE.mqtt_error = str(exc)
-                STATE.monitoring = False
-                STATE.mqtt_connected = False
+                if STATE.mqtt_service is self:
+                    STATE.mqtt_error = str(exc)
+                    STATE.monitoring = False
+                    STATE.mqtt_connected = False
             with self.lock:
                 self.running = False
         finally:
             with self.lock:
                 self.client = None
             with STATE.lock:
-                STATE.monitoring = False
-                STATE.mqtt_connected = False
+                if STATE.mqtt_service is self:
+                    STATE.monitoring = False
+                    STATE.mqtt_connected = False
 
     # ---- paho callbacks ----------------------------------------------------
 
@@ -3081,7 +3096,10 @@ class MqttService:
             code = 0
         if code == 0:
             with STATE.lock:
+                if STATE.mqtt_service is not self or not self.running:
+                    return
                 STATE.mqtt_connected = True
+                STATE.mqtt_printer_id = self._printer_id
                 STATE.mqtt_error = ""
                 printer = dict(STATE.printer or {})
             topic = self._topic(printer)
@@ -3089,7 +3107,8 @@ class MqttService:
                 client.subscribe(topic, qos=1)
         else:
             with STATE.lock:
-                STATE.mqtt_error = "MQTT connection refused (rc=%s)" % code
+                if STATE.mqtt_service is self:
+                    STATE.mqtt_error = "MQTT connection refused (rc=%s)" % code
 
     def _on_disconnect(self, client, userdata, flags, reason_code, properties=None):
         try:
@@ -3097,6 +3116,8 @@ class MqttService:
         except Exception:
             code = 0
         with STATE.lock:
+            if STATE.mqtt_service is not self:
+                return
             STATE.mqtt_connected = False
             if code != 0 and self.running:
                 STATE.mqtt_error = "MQTT disconnected (rc=%s), reconnecting..." % code
@@ -3110,6 +3131,12 @@ class MqttService:
                 payload = raw
             topic = msg.topic or ""
             with STATE.lock:
+                if STATE.mqtt_service is not self or not self.running:
+                    return
+                cur_pid = (STATE.printer or {}).get("id")
+                if self._printer_id is not None and cur_pid is not None and str(cur_pid) != str(self._printer_id):
+                    return
+                STATE.mqtt_printer_id = self._printer_id
                 STATE.last_message_ts = _now()
                 STATE.mqtt_error = ""
                 STATE.recent_messages.append({
@@ -3118,7 +3145,7 @@ class MqttService:
                     "ts": round(_now(), 1),
                 })
                 del STATE.recent_messages[:-10]
-                global _wb_mqtt_temp, _wb_mqtt_temp_ts, _wb_mqtt_fan, _wb_mqtt_light, _wb_mqtt_mcb, _wb_light_on, _wb_fan_pct, _wb_print_started_ts
+                global _wb_mqtt_temp, _wb_mqtt_temp_ts, _wb_mqtt_fan, _wb_mqtt_light, _wb_mqtt_mcb, _wb_light_on, _wb_fan_pct
                 global _wb_last_layer_seen, _wb_last_progress_seen, _wb_stage_current
                 _stop_words = {"stop", "stopped", "stoped", "cancel", "cancelled", "canceled"}
                 _idle_words = {"free", "idle", "ready"}
@@ -3128,7 +3155,7 @@ class MqttService:
                     "retract", "load", "unload", "color", "filament", "material",
                     "calib", "check", "prepar", "cut", "switch", "extrud", "chang",
                 )
-                in_startup_grace = (_now() - _wb_print_started_ts) < 90.0
+                in_startup_grace = (_now() - _get_print_started_ts(self._printer_id)) < 90.0
                 if "status/report" in topic:
                     STATE.status_payload = payload
                     p_act = str((payload.get("action") if isinstance(payload, dict) else "") or "").strip()
@@ -3147,7 +3174,7 @@ class MqttService:
                     if st_low in _stop_words:
                         STATE.print_payload = None
                         STATE.project = None
-                        _wb_print_started_ts = 0.0
+                        _clear_print_started_ts(self._printer_id)
                         _clear_wb_stages()
                     elif (st_low in _idle_words or st_low in _finish_words) and not in_startup_grace:
                         # Do not wipe an active HTTP project on slow 5-min status heartbeats
@@ -3184,7 +3211,7 @@ class MqttService:
                         _clear_wb_stages()
                         if is_explicit_stop or is_real_finish:
                             STATE.project = None
-                            _wb_print_started_ts = 0.0
+                            _clear_print_started_ts(self._printer_id)
                     else:
                         # Track live stage transitions continuously (official printStartStatus)
                         stage = None
@@ -4037,25 +4064,48 @@ def _live_print_running(payloads):
     return progress is not None and 0 < progress < 100
 
 
-def _print_in_progress(printer=None):
-    """Is a job running right now, on the best evidence available?"""
+def _print_in_progress(printer=None, projects=None):
+    """Is a job running right now on ``printer`` (or the selected printer)?"""
     with STATE.lock:
+        cur_printer = dict(STATE.printer or {})
         connected = STATE.mqtt_connected
+        mqtt_pid = STATE.mqtt_printer_id
         last_message = STATE.last_message_ts
         print_payload = STATE.print_payload
         status_payload = STATE.status_payload
-        payloads = [print_payload, status_payload]
-        project = dict(STATE.project) if isinstance(STATE.project, dict) else None
+        cached_project = dict(STATE.project) if isinstance(STATE.project, dict) else None
+
+    target_id = (
+        printer.get("id")
+        if isinstance(printer, dict) and printer.get("id") is not None
+        else cur_printer.get("id")
+    )
+
+    # Only use live MQTT payloads if they belong to this exact printer.
+    mqtt_matches = (
+        target_id is not None
+        and mqtt_pid is not None
+        and str(mqtt_pid) == str(target_id)
+    )
+    payloads = [print_payload, status_payload] if mqtt_matches else [None, None]
+
+    # Pick the cloud project belonging to target_id.
+    if projects is not None and target_id is not None:
+        project = find_active_project(projects, target_id)
+    elif cached_project is not None and (target_id is None or _project_for_printer(cached_project, target_id)):
+        project = cached_project
+    else:
+        project = None
 
     STOP_STATES = {"stop", "stopped", "stoped", "cancel", "cancelled", "canceled", "failed"}
     IDLE_STATES = {"free", "idle", "ready", "complete", "completed", "finish", "finished"}
-    in_startup_grace = (_now() - _wb_print_started_ts) < 120.0
+    in_startup_grace = (_now() - _get_print_started_ts(target_id)) < 120.0
     project_is_active = _project_active(project)
     project_progress = _metric_float(project.get("progress")) if project else None
     project_running = project_is_active and (project_progress is None or project_progress < 100)
 
-    age = round(_now() - last_message, 1) if last_message else None
-    if connected and age is not None and age <= STALE_AFTER:
+    age = round(_now() - last_message, 1) if (mqtt_matches and last_message) else None
+    if mqtt_matches and connected and age is not None and age <= STALE_AFTER:
         if _live_print_running(payloads):
             return True
         # Inspect fresh print_payload first; never let a stale status_payload override an active cloud project!
@@ -4085,7 +4135,7 @@ def _print_in_progress(printer=None):
 
 
 def print_preflight(refresh=False):
-    """Check that a new print may be started. Returns ``(ok, message)``."""
+    """Check that a new print may be started on the currently selected printer."""
     with STATE.lock:
         printer = dict(STATE.printer or {})
         logged_in = STATE.is_logged_in()
@@ -4094,6 +4144,7 @@ def print_preflight(refresh=False):
     if not printer.get("id"):
         return False, "Select a printer before uploading to print."
 
+    fresh_projects = None
     if refresh:
         try:
             fresh = select_printer_by_id(printer["id"])
@@ -4101,16 +4152,61 @@ def print_preflight(refresh=False):
             return False, "Could not check the printer: %s" % exc
         if fresh is not None:
             printer = fresh
+        try:
+            fresh_projects = get_projects()
+            active = find_active_project(fresh_projects, printer.get("id"))
+            with STATE.lock:
+                if str((STATE.printer or {}).get("id")) == str(printer.get("id")):
+                    STATE.project = dict(active) if active else None
+                    STATE.project_ts = _now()
+                    STATE.project_error = ""
+        except Exception:
+            fresh_projects = None
 
     if printer.get("device_status") != 1:
         return False, "The printer is offline on Anycubic Cloud. Bring it online before starting a print."
 
     # The cloud's cached printer snapshot stays busy after a job ends, so a
     # stale "busy" is not allowed to block this plugin's own Print button.
-    if _print_in_progress(printer):
+    if _print_in_progress(printer, projects=fresh_projects):
         return False, "A print is already in progress. This plugin will not interrupt it."
 
     return True, ""
+
+
+def print_preflight_for_dialog():
+    """Preflight when the Start Print dialog will let the user choose any printer.
+
+    Never blocks just because the currently selected dashboard printer is busy
+    or offline, as long as another online idle printer exists on the account.
+    """
+    with STATE.lock:
+        logged_in = STATE.is_logged_in()
+    if not logged_in:
+        return False, "Sign in before uploading to print."
+    try:
+        printers = get_printers()
+    except Exception as exc:
+        return False, "Could not check printers: %s" % exc
+    if not printers:
+        return False, "No printers found on this Anycubic account."
+
+    try:
+        projects = get_projects()
+    except Exception:
+        projects = None
+
+    online_printers = [p for p in printers if p.get("device_status") == 1]
+    if not online_printers:
+        return False, "All printers are offline on Anycubic Cloud. Bring a printer online before starting a print."
+
+    for pr in online_printers:
+        if not _print_in_progress(pr, projects=projects):
+            return True, ""
+
+    if len(printers) == 1:
+        return False, "A print is already in progress. This plugin will not interrupt it."
+    return False, "All online printers already have a print in progress. This plugin will not interrupt them."
 
 
 def _parse_hex_rgb(hex_str):
@@ -4360,6 +4456,12 @@ def start_print(file_id, printer_id=None, options=None):
     wanted = printer_id or printer.get("id")
     if not wanted:
         return False, "Select a printer before starting a print."
+    switched_target = (printer.get("id") is None) or (str(wanted) != str(printer.get("id")))
+    if switched_target:
+        try:
+            stop_monitoring()
+        except Exception:
+            pass
     try:
         fresh = select_printer_by_id(wanted)
     except Exception as exc:
@@ -4367,11 +4469,31 @@ def start_print(file_id, printer_id=None, options=None):
     if fresh is None:
         return False, "That printer is no longer on this Anycubic account."
     printer = fresh
+    if switched_target:
+        try:
+            start_monitoring_for_selection()
+        except Exception:
+            pass
 
     if printer.get("device_status") != 1:
         return False, "The printer is offline on Anycubic Cloud."
-    if _print_in_progress(printer):
-        return False, "A print is already in progress. This plugin will not interrupt it."
+
+    fresh_projects = None
+    try:
+        fresh_projects = get_projects()
+        active = find_active_project(fresh_projects, printer.get("id"))
+        with STATE.lock:
+            if str((STATE.printer or {}).get("id")) == str(printer.get("id")):
+                STATE.project = dict(active) if active else None
+                STATE.project_ts = _now()
+                STATE.project_error = ""
+    except Exception:
+        fresh_projects = None
+
+    if _print_in_progress(printer, projects=fresh_projects):
+        return False, "A print is already in progress on %s. This plugin will not interrupt it." % (
+            printer.get("name") or "this printer"
+        )
 
     name = printer.get("name") or "the printer"
     body = _start_print_body(file_id, printer.get("id"), options=options)
@@ -4383,8 +4505,8 @@ def start_print(file_id, printer_id=None, options=None):
             return False, "Start print request failed: %s" % exc
 
         if resp.get("code") == 1:
-            global _wb_print_started_ts, _wb_last_started_name, _wb_last_started_slots
-            _wb_print_started_ts = _now()
+            global _wb_last_started_name, _wb_last_started_slots
+            _set_print_started_ts(printer.get("id"))
             if isinstance(options, dict) and options.get("file_name"):
                 _wb_last_started_name = str(options.get("file_name"))
             if isinstance(options, dict) and options.get("ams_box_mapping"):
@@ -4767,8 +4889,12 @@ class _BridgeHandler(BaseHTTPRequestHandler):
 
         print_it = _field_value(fields, "print").lower() in (
             "true", "1", "yes", "on")
+        confirm_mode = bool(_get_wb_print_prefs().get("confirm_before_print", True))
         if print_it:
-            ok, message = print_preflight(refresh=True)
+            if confirm_mode:
+                ok, message = print_preflight_for_dialog()
+            else:
+                ok, message = print_preflight(refresh=True)
             if not ok:
                 self._error(409, message)
                 return
@@ -5105,10 +5231,9 @@ def control_print(action, confirmed=False):
         # Patch the cache immediately so the dashboard reflects the command
         # without waiting for the next HTTP refresh.
         with STATE.lock:
-            global _wb_print_started_ts
             current = STATE.project
             if action == "stop":
-                _wb_print_started_ts = 0.0
+                _clear_print_started_ts(printer.get("id"))
                 STATE.project = None
                 STATE.print_payload = None
                 STATE.project_ts = _now()
@@ -5146,8 +5271,38 @@ _wb_mqtt_light = None
 _wb_mqtt_mcb = None
 _wb_slot_overrides = {}  # slot_index -> {"rgb": [r,g,b], "material": str, "ts": float}
 _wb_print_started_ts = 0.0
+_wb_print_started_by_printer = {}  # str(printer_id) -> float
 _wb_last_started_name = ""
 _wb_last_started_slots = None
+
+
+def _get_print_started_ts(printer_id=None):
+    pid = printer_id
+    if pid is None:
+        with STATE.lock:
+            pid = (STATE.printer or {}).get("id")
+    if pid is None:
+        return 0.0
+    return float(_wb_print_started_by_printer.get(str(pid), 0.0) or 0.0)
+
+
+def _set_print_started_ts(printer_id, ts=None):
+    global _wb_print_started_ts
+    now_ts = float(ts) if ts is not None else _now()
+    if printer_id is not None:
+        _wb_print_started_by_printer[str(printer_id)] = now_ts
+    _wb_print_started_ts = now_ts
+
+
+def _clear_print_started_ts(printer_id=None):
+    global _wb_print_started_ts
+    pid = printer_id
+    if pid is None:
+        with STATE.lock:
+            pid = (STATE.printer or {}).get("id")
+    if pid is not None:
+        _wb_print_started_by_printer.pop(str(pid), None)
+    _wb_print_started_ts = 0.0
 _wb_printer_refresh_ts = 0.0
 _active_page_ref = None
 _start_print_win_ref = None
@@ -8369,7 +8524,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <button id="btnOpenDiag" type="button" class="btn-sm ghost">MQTT</button>
       </div>
       <div class="row-between">
-        <span class="muted" id="pluginVersionLabel">Workbench v1.3.8</span>
+        <span class="muted" id="pluginVersionLabel">Workbench v1.3.9</span>
         <button id="btnCheckUpdate" type="button" class="btn-sm ghost" title="Verificar atualizações do plugin no GitHub">Atualizar</button>
       </div>
     </div>
@@ -10419,6 +10574,15 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
     background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600;
   }
   button.primary:hover { background: var(--accent-hover); }
+  button.primary:disabled {
+    opacity: 0.45; cursor: not-allowed; background: var(--surface-2); border-color: var(--border); color: var(--fg-muted);
+  }
+  .printer-warn {
+    display: none; margin: -4px 0 10px; padding: 7px 10px; border-radius: 6px;
+    background: rgba(229, 115, 115, 0.14); border: 1px solid rgba(229, 115, 115, 0.42);
+    color: #ffb4b4; font-size: 12px; line-height: 1.35;
+  }
+  .printer-warn.show { display: block; }
 </style>
 </head>
 <body>
@@ -10437,6 +10601,7 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
       <div id="statMat" class="stat-line"></div>
     </div>
   </div>
+  <div id="printerWarn" class="printer-warn"></div>
 
   <div class="sec-title">
     <span>Mapeamento de filamentos</span>
@@ -10508,13 +10673,16 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
 
   var badgeEl = document.getElementById("printerBadge");
   var printerSelEl = document.getElementById("printerSelect");
+  var printerWarnEl = document.getElementById("printerWarn");
+  var btnStartEl = document.getElementById("btnStart");
   if (printersList.length > 1) {
     badgeEl.style.display = "none";
     printerSelEl.style.display = "block";
     printersList.forEach(function (pr) {
       var opt = document.createElement("option");
       opt.value = String(pr.id);
-      opt.textContent = (pr.name || "Impressora") + (pr.online ? " (Online)" : " (Offline)");
+      var statusTag = !pr.online ? " (Offline)" : (pr.busy ? " (Imprimindo)" : " (Online)");
+      opt.textContent = (pr.name || "Impressora") + statusTag;
       printerSelEl.appendChild(opt);
     });
     printerSelEl.value = String(activePrinterId);
@@ -10553,6 +10721,22 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
     activePrinterId = pr.id;
     slots = pr.slots || [];
     suggested = pr.suggested || [];
+
+    if (printerWarnEl && btnStartEl) {
+      if (!pr.online) {
+        printerWarnEl.textContent = (pr.name || "Esta impressora") + " está offline na Anycubic Cloud. Selecione outra impressora disponível.";
+        printerWarnEl.classList.add("show");
+        btnStartEl.disabled = true;
+      } else if (pr.busy) {
+        printerWarnEl.textContent = (pr.name || "Esta impressora") + " já está com uma impressão em andamento. Selecione outra impressora livre.";
+        printerWarnEl.classList.add("show");
+        btnStartEl.disabled = true;
+      } else {
+        printerWarnEl.textContent = "";
+        printerWarnEl.classList.remove("show");
+        btnStartEl.disabled = false;
+      }
+    }
 
     var strip = document.getElementById("printerStrip");
     strip.innerHTML = "";
@@ -10684,8 +10868,11 @@ def list_printers():
 
 def select_printer_by_id(printer_id):
     """Re-fetch the chosen printer and persist it. Returns the full record or None."""
+    if printer_id is None:
+        return None
     for printer in get_printers():
-        if printer.get("id") == printer_id:
+        pid = printer.get("id")
+        if pid is not None and str(pid) == str(printer_id):
             select_printer(printer)
             return printer
     return None
@@ -10845,44 +11032,76 @@ def _show_start_print_dialog(pending, page=None):
     suggested = _suggest_slot_mapping(gcode_fils, printer_slots)
     prefs = _get_wb_print_prefs()
 
-    # Fetch all FDM printers on the account so the user can switch target printer right inside this dialog
+    # Fetch all FDM printers and active projects so the dialog shows live status
+    # and can auto-select an available printer when the current one is printing.
     printers_payload = []
     try:
         all_printers = get_printers()
     except Exception:
         all_printers = []
+    try:
+        all_projects = get_projects()
+    except Exception:
+        all_projects = None
     for pr in all_printers:
         p_slots = (_extract_filaments(pr, {}) or {}).get("slots") or []
+        p_online = pr.get("device_status") == 1
+        p_busy = _print_in_progress(pr, projects=all_projects) if p_online else False
         printers_payload.append({
             "id": pr.get("id"),
             "name": pr.get("name") or "Anycubic Kobra X",
             "model": pr.get("model") or "",
-            "online": pr.get("device_status") == 1,
+            "online": p_online,
+            "busy": p_busy,
             "slots": p_slots,
             "suggested": _suggest_slot_mapping(gcode_fils, p_slots),
         })
     if not printers_payload and printer.get("id"):
+        p_online = printer.get("device_status") == 1
         printers_payload.append({
             "id": printer.get("id"),
             "name": printer.get("name") or "Anycubic Kobra X",
             "model": printer.get("model") or "",
-            "online": printer.get("device_status") == 1,
+            "online": p_online,
+            "busy": _print_in_progress(printer, projects=all_projects) if p_online else False,
             "slots": printer_slots,
             "suggested": suggested,
         })
 
+    default_pid = pending.get("printer_id") or printer.get("id")
+    default_entry = None
+    for entry in printers_payload:
+        if default_pid is not None and str(entry.get("id")) == str(default_pid):
+            default_entry = entry
+            break
+    # If the current dashboard printer is busy or offline, auto-pick the first online idle printer
+    if default_entry is None or (not default_entry.get("online")) or default_entry.get("busy"):
+        for entry in printers_payload:
+            if entry.get("online") and not entry.get("busy"):
+                default_entry = entry
+                break
+    if default_entry is not None:
+        default_pid = default_entry.get("id")
+        default_name = default_entry.get("name") or "Anycubic Kobra X"
+        default_slots = default_entry.get("slots") or printer_slots
+        default_suggested = default_entry.get("suggested") or suggested
+    else:
+        default_name = pending.get("printer_name") or printer.get("name") or "Anycubic Kobra X"
+        default_slots = printer_slots
+        default_suggested = suggested
+
     payload = {
         "file_id": pending.get("file_id"),
         "name": pending.get("name") or "",
-        "printer_id": pending.get("printer_id") or printer.get("id"),
-        "printer_name": pending.get("printer_name") or printer.get("name") or "Anycubic Kobra X",
+        "printer_id": default_pid,
+        "printer_name": default_name,
         "thumbnail": meta.get("thumbnail") or "",
         "time_str": meta.get("time_str") or "",
         "weight_g": meta.get("weight_g"),
         "length_m": meta.get("length_m"),
         "filaments": gcode_fils,
-        "printer_slots": printer_slots,
-        "suggested": suggested,
+        "printer_slots": default_slots,
+        "suggested": default_suggested,
         "printers": printers_payload,
         "prefs": {
             "auto_leveling": bool(prefs.get("auto_leveling")),
@@ -10941,6 +11160,10 @@ def _show_start_print_dialog(pending, page=None):
                     except Exception:
                         pass
                     _notify_page({"type": "webcam", "state": "idle"})
+                try:
+                    stop_monitoring()
+                except Exception:
+                    pass
                 try:
                     switched = select_printer_by_id(chosen_pid)
                     if switched is not None:
@@ -11309,6 +11532,11 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
                     pass
                 try:
                     page.post_message({"type": "webcam", "state": "idle"})
+                except Exception:
+                    pass
+            if switched_device:
+                try:
+                    stop_monitoring()
                 except Exception:
                     pass
             try:

@@ -1,8 +1,16 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.3.11** em `2026-12-03`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.4.0** em `2026-12-03`).
 
 ---
+
+## [1.4.0] — 2026-12-03
+- **Gerenciador de Arquivos Salvos (Impressora, Pendrive USB e Nuvem 2 GB):**
+  - Novo botão **Arquivos salvos** na barra lateral esquerda (*Info do dispositivo*) abrindo o modal com abas **Impressora**, **Pendrive (USB)** e **Nuvem (2 GB)**.
+  - **Listagem em tempo real:** memória interna da impressora (`order_id=103` + MQTT `file/listLocal`), pendrive USB (`order_id=101` + MQTT `file/listUdisk`) e nuvem Anycubic (`POST /work/index/files` + consumo da cota via `/work/index/getUserStore`).
+  - **Impressão direta sem refatiar:** botão **Imprimir** com confirmação inline e checkboxes de pré-impressão (*Nivelamento*, *Ressonância*, *Timelapse* e *Fluxo*) suportando `filetype=1` (Local), `filetype=2` (USB) e `file_id` (Nuvem), bloqueando automaticamente se a impressora já estiver imprimindo ou offline.
+  - **Exclusão segura:** botão **Excluir** com confirmação inline para apagar arquivos antigos da memória interna (`order_id=104`), USB (`order_id=102`) ou Nuvem (`/work/index/delFiles`).
+  - Filtro de busca instantâneo por nome de arquivo.
 
 ## [1.3.11] — 2026-12-03
 - **Mapeamento de filamentos colorido estilo Anycubic Slicer Next:** na janela **Iniciar impressão**, em vez de colorir apenas a bolinha ao lado do seletor, a caixa inteira do canal selecionado (`.map-bottom` + `<select>`) e as opções do dropdown agora assumem a cor do filamento do canal escolhido, com contraste automático de texto (escuro em cores claras, branco em cores escuras) e divisória sutil entre o filamento do projeto e o canal da impressora.

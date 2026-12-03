@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.3.11"
+# version = "1.4.0"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -108,6 +108,9 @@ UPLOAD_UNLOCK_PATH = "/v2/cloud_storage/unlockStorageSpace"
 UPLOAD_CLAIM_PATH = "/v2/profile/newUploadFile"
 SEND_ORDER_PATH = "/work/operation/sendOrder"
 PROJECTS_PATH = "/work/project/getProjects"
+USER_FILES_PATH = "/work/index/files"
+DELETE_CLOUD_FILES_PATH = "/work/index/delFiles"
+USER_STORE_PATH = "/work/index/getUserStore"
 
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_PATH = os.path.join(PLUGIN_DIR, "state.json")
@@ -156,7 +159,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.3.11"
+PLUGIN_VERSION = "1.4.0"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -3314,6 +3317,9 @@ class MqttService:
                     mcb_stage = _extract_mcb_feed_stage(payload)
                     if mcb_stage is not None:
                         _record_wb_stage(mcb_stage, source="mcb")
+                elif ("file/report" in topic or "/file" in topic
+                      or (isinstance(payload, dict) and str(payload.get("type") or "").strip().lower() == "file")):
+                    _wb_handle_mqtt_file_event(self._printer_id, payload)
         except Exception:
             pass
 
@@ -6084,6 +6090,412 @@ def wb_extruder(action, slot_index=0):
     return (True, label) if ok else (False, msg)
 
 
+# ============================================================================
+# Workbench Extensions: Printer Local / USB (U-Disk) / Cloud File Manager
+# ============================================================================
+_wb_files_lock = threading.Lock()
+_wb_files_state = {
+    "printer_id": None,
+    "local": [],
+    "local_ts": 0.0,
+    "local_loading": False,
+    "local_error": "",
+    "udisk": [],
+    "udisk_ts": 0.0,
+    "udisk_loading": False,
+    "udisk_error": "",
+    "cloud": [],
+    "cloud_ts": 0.0,
+    "cloud_loading": False,
+    "cloud_error": "",
+    "cloud_store": None,
+}
+
+
+def _wb_reset_printer_files_if_switched(printer_id):
+    if printer_id is None:
+        return
+    with _wb_files_lock:
+        if _wb_files_state["printer_id"] is not None and str(_wb_files_state["printer_id"]) != str(printer_id):
+            _wb_files_state["local"] = []
+            _wb_files_state["local_ts"] = 0.0
+            _wb_files_state["local_loading"] = False
+            _wb_files_state["local_error"] = ""
+            _wb_files_state["udisk"] = []
+            _wb_files_state["udisk_ts"] = 0.0
+            _wb_files_state["udisk_loading"] = False
+            _wb_files_state["udisk_error"] = ""
+        _wb_files_state["printer_id"] = printer_id
+
+
+def _wb_normalize_printer_file_records(records):
+    items = []
+    if not isinstance(records, list):
+        return items
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        name = str(rec.get("filename") or rec.get("name") or "").strip()
+        if not name:
+            continue
+        is_dir = bool(rec.get("is_dir"))
+        if is_dir:
+            continue
+        ts_val = rec.get("timestamp")
+        try:
+            ts_int = int(ts_val) if ts_val is not None else 0
+        except Exception:
+            ts_int = 0
+        size_val = rec.get("size")
+        try:
+            size_int = int(size_val) if size_val is not None else 0
+        except Exception:
+            size_int = 0
+        items.append({
+            "name": name,
+            "size": size_int,
+            "timestamp": ts_int,
+            "path": str(rec.get("path") or rec.get("filepath") or ""),
+        })
+    items.sort(key=lambda x: (x.get("timestamp", 0), x.get("name", "")), reverse=True)
+    return items
+
+
+def _wb_handle_mqtt_file_event(printer_id, payload):
+    if not isinstance(payload, dict):
+        return
+    action = str(payload.get("action") or "").strip()
+    state = str(payload.get("state") or "").strip().lower()
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    records = data.get("records")
+    if records is None and isinstance(data.get("files"), list):
+        records = data.get("files")
+    with _wb_files_lock:
+        if printer_id is not None:
+            _wb_files_state["printer_id"] = printer_id
+        if action == "listLocal":
+            if state == "done":
+                _wb_files_state["local"] = _wb_normalize_printer_file_records(records or [])
+                _wb_files_state["local_ts"] = _now()
+                _wb_files_state["local_loading"] = False
+                _wb_files_state["local_error"] = ""
+            elif state in ("fail", "failed", "error"):
+                _wb_files_state["local_loading"] = False
+                _wb_files_state["local_error"] = "A impressora não conseguiu listar os arquivos internos."
+        elif action == "listUdisk":
+            if state == "done":
+                _wb_files_state["udisk"] = _wb_normalize_printer_file_records(records or [])
+                _wb_files_state["udisk_ts"] = _now()
+                _wb_files_state["udisk_loading"] = False
+                _wb_files_state["udisk_error"] = ""
+            elif state in ("fail", "failed", "error"):
+                _wb_files_state["udisk"] = []
+                _wb_files_state["udisk_loading"] = False
+                _wb_files_state["udisk_error"] = "Nenhum pendrive USB detectado ou erro ao ler o U-Disk."
+        elif action == "deleteLocal" and state in ("success", "done"):
+            fn = str(data.get("filename") or "").strip()
+            if fn:
+                _wb_files_state["local"] = [x for x in _wb_files_state["local"] if x.get("name") != fn]
+        elif action == "deleteUdisk" and state in ("success", "done"):
+            fn = str(data.get("filename") or "").strip()
+            if fn:
+                _wb_files_state["udisk"] = [x for x in _wb_files_state["udisk"] if x.get("name") != fn]
+
+
+def _get_wb_files_snapshot(printer_id=None):
+    _wb_reset_printer_files_if_switched(printer_id)
+    now = _now()
+    with _wb_files_lock:
+        # Clear stuck loading flag after 15s if printer never replied over MQTT
+        if _wb_files_state["local_loading"] and _wb_files_state["local_ts"] and (now - _wb_files_state["local_ts"]) > 15.0:
+            pass
+        return {
+            "local": list(_wb_files_state["local"]),
+            "local_ts": _wb_files_state["local_ts"],
+            "local_loading": _wb_files_state["local_loading"],
+            "local_error": _wb_files_state["local_error"],
+            "udisk": list(_wb_files_state["udisk"]),
+            "udisk_ts": _wb_files_state["udisk_ts"],
+            "udisk_loading": _wb_files_state["udisk_loading"],
+            "udisk_error": _wb_files_state["udisk_error"],
+            "cloud": list(_wb_files_state["cloud"]),
+            "cloud_ts": _wb_files_state["cloud_ts"],
+            "cloud_loading": _wb_files_state["cloud_loading"],
+            "cloud_error": _wb_files_state["cloud_error"],
+            "cloud_store": dict(_wb_files_state["cloud_store"]) if isinstance(_wb_files_state["cloud_store"], dict) else None,
+        }
+
+
+def wb_list_files(source="local"):
+    """Fetch printer local (order 103), USB/U-Disk (order 101), or Cloud files (/work/index/files)."""
+    src = str(source or "local").strip().lower()
+    if src not in ("local", "udisk", "cloud"):
+        return False, "Origem de arquivos inválida."
+    with STATE.lock:
+        token = STATE.workbench_token
+        logged_in = STATE.is_logged_in()
+        printer = dict(STATE.printer or {})
+        mqtt_ok = STATE.mqtt_connected
+    if not logged_in or not token:
+        return False, "Faça login na Anycubic Cloud primeiro."
+    pid = printer.get("id")
+    _wb_reset_printer_files_if_switched(pid)
+
+    if src == "cloud":
+        with _wb_files_lock:
+            _wb_files_state["cloud_loading"] = True
+            _wb_files_state["cloud_error"] = ""
+        try:
+            body = {"page": 1, "limit": 50}
+            mtype = printer.get("machine_type")
+            if mtype is not None:
+                try:
+                    body["machine_type"] = int(mtype)
+                except Exception:
+                    pass
+            resp = _http_json("POST", USER_FILES_PATH, body, token=token, timeout=20)
+            if resp.get("code") != 1:
+                raise RuntimeError(resp.get("msg") or ("code=%s" % resp.get("code")))
+            raw_list = resp.get("data") or []
+            cloud_items = []
+            for item in raw_list:
+                if not isinstance(item, dict):
+                    continue
+                fid = item.get("id")
+                if fid is None:
+                    continue
+                name = str(item.get("old_filename") or item.get("filename") or ("Arquivo #%s" % fid)).strip()
+                size_int = _as_int(item.get("size")) or 0
+                ts_int = _as_int(item.get("update_time") or item.get("time")) or 0
+                est_sec = _as_int(item.get("estimate"))
+                cloud_items.append({
+                    "id": int(fid),
+                    "gcode_id": _as_int(item.get("gcode_id")),
+                    "name": name,
+                    "size": size_int,
+                    "timestamp": ts_int,
+                    "thumbnail": str(item.get("thumbnail") or "").strip(),
+                    "estimate": est_sec,
+                    "material": str(item.get("material_name") or "").strip(),
+                    "usage": item.get("supplies_usage"),
+                })
+            store_info = None
+            try:
+                sresp = _http_json("POST", USER_STORE_PATH, {}, token=token, timeout=12)
+                sdata = sresp.get("data") if isinstance(sresp, dict) else None
+                if isinstance(sdata, dict):
+                    store_info = {
+                        "used_bytes": _as_int(sdata.get("used_bytes") or sdata.get("used") or sdata.get("user_used_space")) or 0,
+                        "total_bytes": _as_int(sdata.get("total_bytes") or sdata.get("total") or sdata.get("user_total_space")) or (2 * 1024 * 1024 * 1024),
+                    }
+            except Exception:
+                pass
+            with _wb_files_lock:
+                _wb_files_state["cloud"] = cloud_items
+                _wb_files_state["cloud_ts"] = _now()
+                _wb_files_state["cloud_loading"] = False
+                _wb_files_state["cloud_error"] = ""
+                if store_info is not None:
+                    _wb_files_state["cloud_store"] = store_info
+            return True, "%d arquivo(s) na Nuvem Anycubic." % len(cloud_items)
+        except Exception as exc:
+            with _wb_files_lock:
+                _wb_files_state["cloud_loading"] = False
+                _wb_files_state["cloud_error"] = str(exc)
+            return False, "Erro ao listar arquivos da nuvem: %s" % exc
+
+    if not pid:
+        return False, "Selecione uma impressora primeiro."
+    if printer.get("device_status") != 1:
+        err = "A impressora está offline na Anycubic Cloud."
+        with _wb_files_lock:
+            _wb_files_state[src + "_loading"] = False
+            _wb_files_state[src + "_error"] = err
+        return False, err
+
+    if not mqtt_ok:
+        try:
+            start_monitoring_for_selection()
+        except Exception:
+            pass
+
+    order_id = 103 if src == "local" else 101
+    req_ts = _now()
+    with _wb_files_lock:
+        _wb_files_state[src + "_loading"] = True
+        _wb_files_state[src + "_error"] = ""
+    ok, msg = _send_wb_order(order_id, use_project=False, str_order_id=False)
+    if not ok:
+        with _wb_files_lock:
+            _wb_files_state[src + "_loading"] = False
+            _wb_files_state[src + "_error"] = msg
+        return False, msg
+
+    # Wait briefly for MQTT response so the UI updates right away
+    deadline = _now() + 5.0
+    while _now() < deadline:
+        with _wb_files_lock:
+            if not _wb_files_state[src + "_loading"] or _wb_files_state[src + "_ts"] >= req_ts:
+                count = len(_wb_files_state[src])
+                err = _wb_files_state[src + "_error"]
+                if err:
+                    return False, err
+                label = "impressora" if src == "local" else "pendrive USB"
+                return True, "%d arquivo(s) encontrado(s) (%s)." % (count, label)
+        time.sleep(0.25)
+
+    with _wb_files_lock:
+        _wb_files_state[src + "_loading"] = False
+        if not _wb_files_state[src] and not _wb_files_state[src + "_error"]:
+            _wb_files_state[src + "_error"] = (
+                "Sem resposta da impressora via MQTT. Verifique se ela está online e tente Atualizar."
+                if src == "local" else
+                "Nenhum pendrive USB respondeu (verifique se há um USB conectado na impressora)."
+            )
+    return True, "Solicitação enviada para a impressora."
+
+
+def wb_print_saved_file(source, filename="", file_id=None, filepath="", options=None):
+    """Start printing a file already stored on the printer (local/USB) or in Anycubic Cloud."""
+    src = str(source or "local").strip().lower()
+    fname = str(filename or "").strip()
+    opts = dict(options or {}) if isinstance(options, dict) else {}
+    prefs = _get_wb_print_prefs()
+
+    task_settings = {
+        "auto_leveling": 1 if opts.get("auto_leveling", prefs.get("auto_leveling", True)) else 0,
+        "vibration_compensation": 1 if opts.get("vibration_compensation", prefs.get("vibration_compensation", False)) else 0,
+        "camera_timelapse": 1 if opts.get("camera_timelapse", prefs.get("camera_timelapse", False)) else 0,
+        "flow_calibration": 1 if opts.get("flow_calibration", prefs.get("flow_calibration", False)) else 0,
+        "ai_detection": 0,
+    }
+
+    if src == "cloud":
+        if file_id is None:
+            return False, "ID do arquivo na nuvem não informado."
+        start_opts = {
+            "auto_leveling": bool(task_settings["auto_leveling"]),
+            "vibration_compensation": bool(task_settings["vibration_compensation"]),
+            "camera_timelapse": bool(task_settings["camera_timelapse"]),
+            "flow_calibration": bool(task_settings["flow_calibration"]),
+            "is_delete_file": 0,
+            "file_name": fname,
+        }
+        return start_print(int(file_id), options=start_opts)
+
+    if src not in ("local", "udisk"):
+        return False, "Origem de arquivo inválida."
+    if not fname:
+        return False, "Nome do arquivo não informado."
+
+    with STATE.lock:
+        printer = dict(STATE.printer or {})
+        token = STATE.workbench_token
+        logged_in = STATE.is_logged_in()
+    if not logged_in or not token:
+        return False, "Faça login na Anycubic Cloud antes de iniciar uma impressão."
+    pid = printer.get("id")
+    if not pid:
+        return False, "Selecione uma impressora primeiro."
+    try:
+        fresh = select_printer_by_id(pid)
+    except Exception as exc:
+        return False, "Não foi possível verificar a impressora: %s" % exc
+    if fresh is None:
+        return False, "Impressora não encontrada nesta conta."
+    printer = fresh
+    if printer.get("device_status") != 1:
+        return False, "A impressora está offline na Anycubic Cloud."
+
+    fresh_projects = None
+    try:
+        fresh_projects = get_projects()
+        active = find_active_project(fresh_projects, printer.get("id"))
+        with STATE.lock:
+            if str((STATE.printer or {}).get("id")) == str(printer.get("id")):
+                STATE.project = dict(active) if active else None
+                STATE.project_ts = _now()
+                STATE.project_error = ""
+    except Exception:
+        fresh_projects = None
+
+    if _print_in_progress(printer, projects=fresh_projects):
+        return False, "Já existe uma impressão em andamento em %s." % (printer.get("name") or "esta impressora")
+
+    clean_path = "/" + str(filepath or "").lstrip("/")
+    filetype = 1 if src == "local" else 2
+    body = {
+        "order_id": 1,
+        "printer_id": int(printer.get("id")),
+        "project_id": 0,
+        "order_type": 1,
+        "data": {
+            "filetype": filetype,
+            "file_key": "",
+            "file_name": fname,
+            "filename": fname,
+            "filepath": clean_path,
+            "task_settings": task_settings,
+        },
+        "settings": None,
+    }
+    try:
+        resp = _http_json("POST", SEND_ORDER_PATH, body, token=token, timeout=30)
+    except Exception as exc:
+        return False, "Falha ao enviar comando de impressão: %s" % exc
+
+    if resp.get("code") == 1:
+        global _wb_last_started_name, _wb_last_started_slots
+        _set_print_started_ts(printer.get("id"))
+        _wb_last_started_name = fname
+        _wb_last_started_slots = None
+        return True, "Impressão iniciada em %s: %s" % (printer.get("name") or "impressora", fname)
+    return False, "A Anycubic Cloud recusou a impressão: %s" % (resp.get("msg") or resp)
+
+
+def wb_delete_saved_file(source, filename="", file_id=None, filepath=""):
+    """Delete a file from printer local memory (order 104), USB (order 102), or Cloud (/work/index/delFiles)."""
+    src = str(source or "local").strip().lower()
+    fname = str(filename or "").strip()
+    with STATE.lock:
+        token = STATE.workbench_token
+        logged_in = STATE.is_logged_in()
+    if not logged_in or not token:
+        return False, "Faça login na Anycubic Cloud primeiro."
+
+    if src == "cloud":
+        if file_id is None:
+            return False, "ID do arquivo na nuvem não informado."
+        try:
+            resp = _http_json("POST", DELETE_CLOUD_FILES_PATH, {"idArr": [int(file_id)]}, token=token, timeout=20)
+            if resp.get("code") != 1:
+                return False, "Erro ao excluir da nuvem: %s" % (resp.get("msg") or resp)
+            with _wb_files_lock:
+                _wb_files_state["cloud"] = [x for x in _wb_files_state["cloud"] if x.get("id") != int(file_id)]
+            return True, "Arquivo removido da Nuvem Anycubic: %s" % (fname or ("#%s" % file_id))
+        except Exception as exc:
+            return False, "Falha ao excluir da nuvem: %s" % exc
+
+    if src not in ("local", "udisk"):
+        return False, "Origem de arquivo inválida."
+    if not fname:
+        return False, "Nome do arquivo não informado."
+
+    order_id = 104 if src == "local" else 102
+    clean_path = "/" + str(filepath or "").lstrip("/")
+    ok, msg = _send_wb_order(
+        order_id,
+        data={"filename": fname, "filetype": -1, "path": clean_path},
+        use_project=False,
+        str_order_id=False,
+    )
+    if not ok:
+        return False, msg
+    with _wb_files_lock:
+        _wb_files_state[src] = [x for x in _wb_files_state[src] if x.get("name") != fname]
+    return True, "Arquivo excluído: %s" % fname
+
+
 def build_status():
     with STATE.lock:
         printer = dict(STATE.printer or {})
@@ -6492,6 +6904,7 @@ def build_status():
             "fan_pct": _as_int(one(["fan_speed_pct", "fan_speed"], payloads)) if one(["fan_speed_pct", "fan_speed"], payloads) is not None else _wb_fan_pct,
         },
         "print_prefs": _get_wb_print_prefs(),
+        "printer_files": _get_wb_files_snapshot(printer.get("id")),
         "updater": updater_status(),
         "raw": raw,
     }
@@ -8220,6 +8633,67 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
   .modal-card.wide { max-width: 680px; }
 
+  .files-toolbar {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; flex-wrap: wrap;
+  }
+  .files-search {
+    width: 100%; padding: 7px 10px; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--bg); color: var(--fg);
+    font-size: 12px; outline: none;
+  }
+  .files-search:focus { border-color: var(--accent); }
+  .files-list {
+    max-height: 310px; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 6px;
+    padding-right: 2px;
+  }
+  .file-row {
+    display: flex; align-items: center; gap: 10px;
+    padding: 8px 10px; border-radius: 6px;
+    background: var(--bg); border: 1px solid var(--border-subtle);
+  }
+  .file-row:hover { border-color: var(--border); }
+  .file-thumb {
+    width: 40px; height: 40px; border-radius: 5px; flex-shrink: 0;
+    background: var(--surface-2); border: 1px solid var(--border-subtle);
+    display: flex; align-items: center; justify-content: center;
+    overflow: hidden; color: var(--fg-muted);
+  }
+  .file-thumb img { width: 100%; height: 100%; object-fit: cover; }
+  .file-info { flex: 1; min-width: 0; }
+  .file-name {
+    font-size: 12.5px; font-weight: 600; color: var(--fg);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .file-sub {
+    font-size: 11px; color: var(--fg-muted); margin-top: 2px;
+    display: flex; gap: 8px; flex-wrap: wrap;
+  }
+  .file-actions { display: flex; gap: 6px; flex-shrink: 0; }
+  .files-opts {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+    padding: 8px 10px; border-radius: 6px;
+    background: var(--bg); border: 1px solid var(--border-subtle);
+    font-size: 11.5px; color: var(--fg-muted);
+  }
+  .files-opts label {
+    display: inline-flex; align-items: center; gap: 5px; cursor: pointer; color: var(--fg);
+  }
+  .files-opts input { accent-color: var(--accent); margin: 0; cursor: pointer; }
+  .files-confirm {
+    display: none; padding: 9px 12px; border-radius: 6px;
+    background: var(--accent-soft); border: 1px solid rgba(0,150,136,0.45);
+    align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .files-confirm.danger {
+    background: rgba(229,115,115,0.14); border-color: rgba(229,115,115,0.45);
+  }
+  .files-confirm.open { display: flex; }
+  .files-empty {
+    padding: 26px 12px; text-align: center; color: var(--fg-muted); font-size: 12px;
+  }
+
   .modal-head {
     display: flex;
     align-items: center;
@@ -8491,6 +8965,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <span class="dev-card-meta">
             <span class="dev-card-lbl">Bocal</span>
             <span class="dev-card-val" id="devNozzle">0.4mm Aço end.</span>
+          </span>
+          <span class="dev-card-chev">›</span>
+        </button>
+        <button id="btnOpenFiles" type="button" class="dev-card" title="Ver e imprimir arquivos salvos na impressora, USB ou Nuvem">
+          <span class="dev-card-meta">
+            <span class="dev-card-lbl">Arquivos salvos</span>
+            <span class="dev-card-val" id="devFilesSummary">Impressora · USB · Nuvem</span>
           </span>
           <span class="dev-card-chev">›</span>
         </button>
@@ -9063,6 +9544,54 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   </div>
 </div>
 
+<!-- MODAL: ARQUIVOS DA IMPRESSORA / USB / NUVEM -->
+<div id="filesModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="filesModalTitle">
+  <div class="modal-card wide" style="max-width:660px;">
+    <div class="modal-head">
+      <div>
+        <h3 id="filesModalTitle">Arquivos salvos</h3>
+        <div class="muted" id="filesModalSub" style="font-size:11px; margin-top:2px;">Memória interna da impressora, USB e Nuvem Anycubic</div>
+      </div>
+      <div style="display:flex; gap:6px; align-items:center;">
+        <button id="btnFilesReload" type="button" class="btn-sm">Atualizar</button>
+        <button id="filesModalClose" type="button" class="btn-sm ghost" aria-label="Fechar">✕</button>
+      </div>
+    </div>
+    <div class="modal-body">
+      <div class="files-toolbar">
+        <div class="seg-group" id="filesTabGroup">
+          <button type="button" data-src="local" class="active">Impressora</button>
+          <button type="button" data-src="udisk">Pendrive (USB)</button>
+          <button type="button" data-src="cloud">Nuvem (2 GB)</button>
+        </div>
+        <span class="muted num" id="filesCountInfo" style="font-size:11.5px;"></span>
+      </div>
+
+      <input id="filesSearchInput" type="text" class="files-search" placeholder="Filtrar arquivos por nome...">
+
+      <div id="filesConfirmBar" class="files-confirm">
+        <div id="filesConfirmText" style="font-size:12px; color:var(--fg); overflow:hidden; text-overflow:ellipsis;"></div>
+        <div style="display:flex; gap:6px; flex-shrink:0;">
+          <button id="btnFilesConfirmCancel" type="button" class="btn-sm ghost">Cancelar</button>
+          <button id="btnFilesConfirmGo" type="button" class="btn-sm primary">Confirmar</button>
+        </div>
+      </div>
+
+      <div id="filesListContainer" class="files-list">
+        <div class="files-empty">Carregando arquivos...</div>
+      </div>
+
+      <div class="files-opts" title="Opções aplicadas ao iniciar impressão de um arquivo salvo">
+        <span style="font-weight:600; color:var(--fg-muted);">Pré-impressão:</span>
+        <label><input id="fChkLevel" type="checkbox"><span>Nivelamento</span></label>
+        <label><input id="fChkRes" type="checkbox"><span>Ressonância</span></label>
+        <label><input id="fChkTimelapse" type="checkbox"><span>Timelapse</span></label>
+        <label><input id="fChkFlow" type="checkbox"><span>Fluxo</span></label>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- MODAL: DIAGNÓSTICO MQTT -->
 <div id="diagModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="diagModalTitle">
   <div class="modal-card wide">
@@ -9314,7 +9843,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   function openModal(id) { $(id).classList.add("open"); }
   function closeModal(id) { $(id).classList.remove("open"); }
   function closeAllModals() {
-    ["slotModal", "diagModal", "assistModal", "aiModal", "calibModal", "plateModal", "nozzleModal"].forEach(closeModal);
+    ["slotModal", "diagModal", "assistModal", "aiModal", "calibModal", "plateModal", "nozzleModal", "filesModal"].forEach(closeModal);
   }
   function openDiagModal() { openModal("diagModal"); }
   function closeDiagModal() { closeModal("diagModal"); }
@@ -9871,6 +10400,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
+    if (typeof renderPrinterFiles === "function") {
+      renderPrinterFiles(d);
+    }
+
     var temps = d.temps || {};
     var nt = temps.nozzle_target != null ? temps.nozzle_target : prev.slice_nozzle_temp;
     var bt = temps.bed_target != null ? temps.bed_target : prev.slice_bed_temp;
@@ -10202,6 +10735,246 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     closeModal("nozzleModal");
   };
 
+  // Modal: Arquivos salvos (Impressora Local / Pendrive USB / Nuvem)
+  var filesActiveTab = "local";
+  var filesPendingAction = null;
+
+  function fmtBytes(n) {
+    var v = Number(n) || 0;
+    if (v <= 0) return "";
+    if (v >= 1024 * 1024 * 1024) return (v / (1024 * 1024 * 1024)).toFixed(2).replace(".", ",") + " GB";
+    if (v >= 1024 * 1024) return (v / (1024 * 1024)).toFixed(1).replace(".", ",") + " MB";
+    if (v >= 1024) return Math.round(v / 1024) + " KB";
+    return v + " B";
+  }
+
+  function fmtFileTime(ts) {
+    var n = Number(ts) || 0;
+    if (n <= 0) return "";
+    if (n < 10000000000) n = n * 1000;
+    try {
+      var dt = new Date(n);
+      var dd = String(dt.getDate()).padStart(2, "0");
+      var mm = String(dt.getMonth() + 1).padStart(2, "0");
+      var hh = String(dt.getHours()).padStart(2, "0");
+      var mi = String(dt.getMinutes()).padStart(2, "0");
+      return dd + "/" + mm + " " + hh + ":" + mi;
+    } catch (e) { return ""; }
+  }
+
+  function fmtEstSeconds(sec) {
+    var s = Number(sec) || 0;
+    if (s <= 0) return "";
+    var h = Math.floor(s / 3600);
+    var m = Math.round((s % 3600) / 60);
+    return h > 0 ? (h + "h " + m + "m") : (m + "m");
+  }
+
+  function clearFilesConfirm() {
+    filesPendingAction = null;
+    var bar = $("filesConfirmBar");
+    if (bar) { bar.classList.remove("open", "danger"); }
+  }
+
+  function askFilesConfirm(actionType, item) {
+    filesPendingAction = { action: actionType, source: filesActiveTab, item: item };
+    var bar = $("filesConfirmBar");
+    var txt = $("filesConfirmText");
+    var go = $("btnFilesConfirmGo");
+    if (!bar || !txt || !go) return;
+    if (actionType === "delete") {
+      bar.classList.add("danger");
+      txt.innerHTML = "Excluir permanentemente <b>" + (item.name || "este arquivo").replace(/</g, "&lt;") + "</b>?";
+      go.textContent = "Excluir";
+      go.className = "btn-sm danger";
+    } else {
+      bar.classList.remove("danger");
+      var prName = (lastStatus && lastStatus.printer && lastStatus.printer.name) ? lastStatus.printer.name : "impressora";
+      txt.innerHTML = "Iniciar impressão de <b>" + (item.name || "este arquivo").replace(/</g, "&lt;") + "</b> em " + prName.replace(/</g, "&lt;") + "?";
+      go.textContent = "Imprimir agora";
+      go.className = "btn-sm primary";
+    }
+    bar.classList.add("open");
+  }
+
+  function requestFilesTab(src) {
+    filesActiveTab = src;
+    clearFilesConfirm();
+    document.querySelectorAll("#filesTabGroup button").forEach(function (b) {
+      b.classList.toggle("active", b.getAttribute("data-src") === src);
+    });
+    B.postMessage({ type: "wb_list_files", source: src });
+    if (lastStatus) renderPrinterFiles(lastStatus);
+  }
+
+  function renderPrinterFiles(d) {
+    var pf = (d && d.printer_files) ? d.printer_files : null;
+    if (!pf) return;
+    var summary = $("devFilesSummary");
+    if (summary) {
+      var lc = Array.isArray(pf.local) ? pf.local.length : 0;
+      var cc = Array.isArray(pf.cloud) ? pf.cloud.length : 0;
+      if (lc > 0 || cc > 0) {
+        summary.textContent = lc + " local · " + cc + " nuvem";
+      } else {
+        summary.textContent = "Impressora · USB · Nuvem";
+      }
+    }
+
+    var modal = $("filesModal");
+    if (!modal || !modal.classList.contains("open")) return;
+
+    var src = filesActiveTab;
+    var rawItems = Array.isArray(pf[src]) ? pf[src] : [];
+    var isLoading = !!pf[src + "_loading"];
+    var errMsg = pf[src + "_error"] || "";
+    var query = ($("filesSearchInput") && $("filesSearchInput").value || "").trim().toLowerCase();
+    var filtered = rawItems.filter(function (it) {
+      if (!query) return true;
+      return String(it.name || "").toLowerCase().indexOf(query) >= 0;
+    });
+
+    var info = $("filesCountInfo");
+    if (info) {
+      if (src === "cloud" && pf.cloud_store && pf.cloud_store.total_bytes) {
+        info.textContent = filtered.length + " arquivo(s) · " + fmtBytes(pf.cloud_store.used_bytes) + " / " + fmtBytes(pf.cloud_store.total_bytes);
+      } else {
+        info.textContent = isLoading ? "Carregando..." : (filtered.length + " arquivo(s)");
+      }
+    }
+
+    var box = $("filesListContainer");
+    if (!box) return;
+    if (isLoading && !rawItems.length) {
+      box.innerHTML = '<div class="files-empty">Buscando arquivos... aguarde alguns segundos.</div>';
+      return;
+    }
+    if (errMsg && !rawItems.length) {
+      box.innerHTML = '<div class="files-empty">' + errMsg.replace(/</g, "&lt;") + '</div>';
+      return;
+    }
+    if (!filtered.length) {
+      box.innerHTML = '<div class="files-empty">' + (query ? "Nenhum arquivo corresponde ao filtro." : "Nenhum arquivo encontrado aqui.") + '</div>';
+      return;
+    }
+
+    var online = !!(d.printer && d.printer.online);
+    var busy = !!d.printing;
+    var canPrint = online && !busy;
+
+    box.innerHTML = "";
+    filtered.forEach(function (item) {
+      var row = document.createElement("div");
+      row.className = "file-row";
+
+      var thumb = document.createElement("div");
+      thumb.className = "file-thumb";
+      if (item.thumbnail) {
+        var img = document.createElement("img");
+        img.src = item.thumbnail;
+        img.alt = "";
+        thumb.appendChild(img);
+      } else {
+        thumb.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
+      }
+
+      var meta = document.createElement("div");
+      meta.className = "file-info";
+      var nm = document.createElement("div");
+      nm.className = "file-name";
+      nm.textContent = item.name || "Sem nome";
+      nm.title = item.name || "";
+      var sub = document.createElement("div");
+      sub.className = "file-sub";
+      var parts = [];
+      if (item.size) parts.push(fmtBytes(item.size));
+      if (item.estimate) parts.push(fmtEstSeconds(item.estimate));
+      if (item.material) parts.push(item.material);
+      if (item.timestamp) parts.push(fmtFileTime(item.timestamp));
+      sub.textContent = parts.join(" · ") || (src === "local" ? "Memória interna" : (src === "udisk" ? "Pendrive USB" : "Nuvem Anycubic"));
+      meta.appendChild(nm);
+      meta.appendChild(sub);
+
+      var acts = document.createElement("div");
+      acts.className = "file-actions";
+
+      var btnPrint = document.createElement("button");
+      btnPrint.type = "button";
+      btnPrint.className = "btn-sm primary";
+      btnPrint.textContent = "Imprimir";
+      btnPrint.disabled = !canPrint;
+      btnPrint.title = !online ? "Impressora offline" : (busy ? "Impressora já está imprimindo" : "Iniciar impressão deste arquivo");
+      btnPrint.onclick = function () { askFilesConfirm("print", item); };
+
+      var btnDel = document.createElement("button");
+      btnDel.type = "button";
+      btnDel.className = "btn-sm ghost";
+      btnDel.textContent = "Excluir";
+      btnDel.title = "Remover arquivo";
+      btnDel.onclick = function () { askFilesConfirm("delete", item); };
+
+      acts.appendChild(btnPrint);
+      acts.appendChild(btnDel);
+
+      row.appendChild(thumb);
+      row.appendChild(meta);
+      row.appendChild(acts);
+      box.appendChild(row);
+    });
+  }
+
+  if ($("btnOpenFiles")) {
+    $("btnOpenFiles").onclick = function () {
+      if ($("fChkLevel")) $("fChkLevel").checked = lastPrefs.auto_leveling !== false;
+      if ($("fChkRes")) $("fChkRes").checked = !!lastPrefs.vibration_compensation;
+      if ($("fChkTimelapse")) $("fChkTimelapse").checked = !!lastPrefs.camera_timelapse;
+      if ($("fChkFlow")) $("fChkFlow").checked = !!lastPrefs.flow_calibration;
+      if ($("filesSearchInput")) $("filesSearchInput").value = "";
+      openModal("filesModal");
+      requestFilesTab(filesActiveTab || "local");
+    };
+  }
+  if ($("filesModalClose")) $("filesModalClose").onclick = function () { clearFilesConfirm(); closeModal("filesModal"); };
+  if ($("btnFilesReload")) $("btnFilesReload").onclick = function () { requestFilesTab(filesActiveTab); };
+  if ($("filesSearchInput")) {
+    $("filesSearchInput").oninput = function () { if (lastStatus) renderPrinterFiles(lastStatus); };
+  }
+  document.querySelectorAll("#filesTabGroup button").forEach(function (b) {
+    b.onclick = function () { requestFilesTab(b.getAttribute("data-src") || "local"); };
+  });
+  if ($("btnFilesConfirmCancel")) $("btnFilesConfirmCancel").onclick = clearFilesConfirm;
+  if ($("btnFilesConfirmGo")) {
+    $("btnFilesConfirmGo").onclick = function () {
+      if (!filesPendingAction) return;
+      var act = filesPendingAction;
+      clearFilesConfirm();
+      if (act.action === "delete") {
+        B.postMessage({
+          type: "wb_delete_saved_file",
+          source: act.source,
+          filename: act.item.name || "",
+          file_id: act.item.id != null ? act.item.id : null,
+          filepath: act.item.path || ""
+        });
+      } else {
+        B.postMessage({
+          type: "wb_print_saved_file",
+          source: act.source,
+          filename: act.item.name || "",
+          file_id: act.item.id != null ? act.item.id : null,
+          filepath: act.item.path || "",
+          options: {
+            auto_leveling: !!($("fChkLevel") && $("fChkLevel").checked),
+            vibration_compensation: !!($("fChkRes") && $("fChkRes").checked),
+            camera_timelapse: !!($("fChkTimelapse") && $("fChkTimelapse").checked),
+            flow_calibration: !!($("fChkFlow") && $("fChkFlow").checked)
+          }
+        });
+        closeModal("filesModal");
+      }
+    };
+  }
+
   $("btnOpenDiag").onclick = openDiagModal;
   $("diagModalClose").onclick = closeDiagModal;
   if ($("btnSaveCloud")) {
@@ -10214,7 +10987,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       });
     };
   }
-  ["slotModal", "diagModal", "assistModal", "aiModal", "calibModal", "plateModal", "nozzleModal"].forEach(function (id) {
+  ["slotModal", "diagModal", "assistModal", "aiModal", "calibModal", "plateModal", "nozzleModal", "filesModal"].forEach(function (id) {
     $(id).onclick = function (e) { if (e.target === $(id)) closeModal(id); };
   });
   document.addEventListener("keydown", function (e) {
@@ -11385,7 +12158,7 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
             self._post_status()
             return
 
-        if kind in ("wb_move_axis", "wb_unlock_motors", "wb_set_temp", "wb_set_fan", "wb_set_speed", "wb_set_light", "wb_extruder", "wb_set_slot", "wb_refresh_all", "wb_set_print_prefs"):
+        if kind in ("wb_move_axis", "wb_unlock_motors", "wb_set_temp", "wb_set_fan", "wb_set_speed", "wb_set_light", "wb_extruder", "wb_set_slot", "wb_refresh_all", "wb_set_print_prefs", "wb_list_files", "wb_print_saved_file", "wb_delete_saved_file"):
             self._wb_command_async(kind, data)
             return
 
@@ -11444,12 +12217,29 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
                     ok, msg = wb_set_slot(data.get("slot", 0), data.get("rgb"), data.get("material", "PLA"))
                 elif kind == "wb_set_print_prefs":
                     ok, msg = wb_set_print_prefs(data)
+                elif kind == "wb_list_files":
+                    ok, msg = wb_list_files(data.get("source", "local"))
+                elif kind == "wb_print_saved_file":
+                    ok, msg = wb_print_saved_file(
+                        data.get("source", "local"),
+                        filename=data.get("filename", ""),
+                        file_id=data.get("file_id"),
+                        filepath=data.get("filepath", ""),
+                        options=data.get("options"),
+                    )
+                elif kind == "wb_delete_saved_file":
+                    ok, msg = wb_delete_saved_file(
+                        data.get("source", "local"),
+                        filename=data.get("filename", ""),
+                        file_id=data.get("file_id"),
+                        filepath=data.get("filepath", ""),
+                    )
                 else:
                     ok, msg = False, "Comando desconhecido."
             except Exception as exc:
                 ok, msg = False, "Erro no comando: %s" % exc
-            # Do not flash banner/toast on every routine jog/temp/fan/light click unless it fails
-            if (not ok) or kind not in ("wb_move_axis", "wb_set_fan", "wb_set_light"):
+            # Do not flash banner/toast on every routine jog/temp/fan/light/list click unless it fails
+            if (not ok) or kind not in ("wb_move_axis", "wb_set_fan", "wb_set_light", "wb_list_files"):
                 STATE.set_notice(msg, error=not ok)
             # Push immediate optimistic update to the UI before any delayed cloud refresh
             try:

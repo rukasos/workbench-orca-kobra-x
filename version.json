@@ -1,6 +1,6 @@
 {
-    "version":  "1.3.11",
-    "sha256":  "6ad8988f0f3565b2e423db69ad56ca7b9eb7a14ec86bc671e416a587f4d152d3",
-    "updated_at":  "2026-12-03T12:37:12Z",
-    "notes":  "Caixa inteira colorida conforme o filamento no mapeamento de filamentos (estilo Anycubic Slicer Next)"
+    "version":  "1.4.0",
+    "sha256":  "54bb2c09a7e9535729f813cce6bba71339b99067ccd9755a090cce76114d0d5d",
+    "updated_at":  "2026-12-03T13:24:04Z",
+    "notes":  "Gerenciador de arquivos salvos na impressora (Local), Pendrive (USB) e Nuvem (2 GB) com imprimir e excluir"
 }

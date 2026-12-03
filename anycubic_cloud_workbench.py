@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.4.1"
+# version = "1.4.2"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -159,7 +159,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.4.1"
+PLUGIN_VERSION = "1.4.2"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -4032,6 +4032,7 @@ def upload_gcode_bytes(data, name, on_progress=None):
     body = bytes(data)
     if not body:
         raise UploadError("That G-code file is empty.")
+    body = _ensure_anycubic_gcode_metadata(body)
     return _upload_gcode_common(body, name, len(body), on_progress)
 
 
@@ -4236,12 +4237,14 @@ def _rgb_to_hex(rgb):
 
 
 def _parse_gcode_metadata(gcode_bytes):
-    """Extract thumbnail, time, weight/length and used filament colors from G-code bytes."""
+    """Extract thumbnail, time, weight/length, layers, dimensions and used filament colors from G-code bytes."""
     meta = {
         "thumbnail": "",
         "time_str": "",
         "weight_g": None,
         "length_m": None,
+        "total_layers": None,
+        "model_size": "",
         "filaments": [],
     }
     if not gcode_bytes:
@@ -4345,9 +4348,98 @@ def _parse_gcode_metadata(gcode_bytes):
                 "grams": g_val,
             })
         meta["filaments"] = filaments
+
+        # 5. Total layers
+        mlay = re.search(r";\s*total layer number\s*[:=]\s*(\d+)", text, re.IGNORECASE)
+        if not mlay:
+            mlay = re.search(r";\s*total_layers\s*[:=]\s*(\d+)", text, re.IGNORECASE)
+        if mlay:
+            meta["total_layers"] = int(mlay.group(1))
+
+        # 6. Model dimensions (X, Y, Z in mm)
+        msize = re.search(r";\s*model_size\s*[:=]\s*([0-9.,\s]+)", text, re.IGNORECASE)
+        if msize:
+            meta["model_size"] = msize.group(1).strip()
+        else:
+            sx = sy = sz = None
+            mxy = re.search(r";\s*first_layer_print_size\s*[:=]\s*([0-9.]+)\s*,\s*([0-9.]+)", text, re.IGNORECASE)
+            if mxy:
+                sx, sy = float(mxy.group(1)), float(mxy.group(2))
+            else:
+                mmin = re.search(r";\s*first_layer_print_min\s*[:=]\s*([0-9.]+)\s*,\s*([0-9.]+)", text, re.IGNORECASE)
+                mmax = re.search(r";\s*first_layer_print_max\s*[:=]\s*([0-9.]+)\s*,\s*([0-9.]+)", text, re.IGNORECASE)
+                if mmin and mmax:
+                    sx = max(0.0, float(mmax.group(1)) - float(mmin.group(1)))
+                    sy = max(0.0, float(mmax.group(2)) - float(mmin.group(2)))
+            mz = re.search(r";\s*max_z_height\s*[:=]\s*([0-9.]+)", text, re.IGNORECASE)
+            if mz:
+                sz = float(mz.group(1))
+            if sx is not None and sy is not None and sz is not None:
+                meta["model_size"] = "%.2f,%.2f,%.2f" % (sx, sy, sz)
     except Exception:
         pass
     return meta
+
+
+def _ensure_anycubic_gcode_metadata(gcode_bytes):
+    """Append Anycubic Slicer Next compatible footer blocks (total filament used,
+    ams_info/paint_info and statistics) when missing so Anycubic Cloud records
+    filament consumption (g/m), total layers and model dimensions in print history."""
+    if not gcode_bytes:
+        return gcode_bytes
+    try:
+        tail_sample = gcode_bytes[-65536:].decode("utf-8", errors="ignore")
+        has_stats = bool(re.search(r";\s*statistics\s*=\s*begin", tail_sample, re.IGNORECASE))
+        has_ams = bool(re.search(r";\s*ams_info\s*=\s*begin", tail_sample, re.IGNORECASE))
+        has_total_used_g = bool(re.search(r";\s*total filament used \[g\]\s*=", tail_sample, re.IGNORECASE))
+        if has_stats and has_ams and has_total_used_g:
+            return gcode_bytes
+
+        meta = _parse_gcode_metadata(gcode_bytes)
+        lines = []
+
+        # Exact total filament used [g] comment expected by Anycubic Cloud parser
+        if not has_total_used_g and meta.get("weight_g") is not None:
+            lines.append("; total filament used [g] = %.2f" % float(meta["weight_g"]))
+
+        # Exact ams_info / paint_info block used to display material & weight pills in history
+        if not has_ams and meta.get("filaments"):
+            paint_info = []
+            for f in meta["filaments"]:
+                paint_info.append({
+                    "material_type": str(f.get("material") or "PLA"),
+                    "paint_color": list(f.get("color") or [140, 140, 140]),
+                    "paint_index": int(f.get("paint_index", 0)),
+                })
+            lines.append("")
+            lines.append("; ams_info = begin")
+            lines.append("; paint_info = " + json.dumps(paint_info, separators=(",", ":")))
+            lines.append("; ams_info = end")
+
+        # Exact statistics block used by Anycubic Cloud for consumption, time, dimensions & layers
+        if not has_stats:
+            stat_lines = []
+            if meta.get("length_m") is not None:
+                stat_lines.append("; used_filament = %.2f" % float(meta["length_m"]))
+            if meta.get("time_str"):
+                stat_lines.append("; print_time = %s" % meta["time_str"])
+            if meta.get("model_size"):
+                stat_lines.append("; model_size = %s" % meta["model_size"])
+            if meta.get("total_layers") is not None:
+                stat_lines.append("; total_layers = %d" % int(meta["total_layers"]))
+            if stat_lines:
+                lines.append("")
+                lines.append("; statistics = begin")
+                lines.extend(stat_lines)
+                lines.append("; statistics = end")
+
+        if not lines:
+            return gcode_bytes
+
+        suffix = ("\n" + "\n".join(lines) + "\n").encode("utf-8")
+        return bytes(gcode_bytes) + suffix
+    except Exception:
+        return gcode_bytes
 
 
 def _suggest_slot_mapping(gcode_filaments, printer_slots):

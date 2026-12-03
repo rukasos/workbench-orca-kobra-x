@@ -1,8 +1,13 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.4.1** em `2026-12-03`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.4.2** em `2026-12-03`).
 
 ---
+
+## [1.4.2] — 2026-12-03
+- **Contabilização completa de filamento, camadas e dimensões no histórico Anycubic Cloud:**
+  - Adicionado `_ensure_anycubic_gcode_metadata()` antes do upload para a nuvem: quando o `.gcode` vem do OrcaSlicer sem os blocos finais nativos do Anycubic Slicer Next, o plugin anexa automaticamente `; total filament used [g]`, `; ams_info = begin / ; paint_info = [...] / ; ams_info = end` e `; statistics = begin` (`used_filament`, `print_time`, `model_size` e `total_layers`).
+  - Corrige o histórico de impressão exibindo `Consumo estimado: 0,0 g`, `Camadas: 0` e dimensões ausentes nos envios feitos pelo OrcaSlicer.
 
 ## [1.4.1] — 2026-12-03
 - **Miniaturas 3D das peças na lista de arquivos salvos:**

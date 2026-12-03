@@ -1,6 +1,6 @@
 {
-    "version":  "1.4.1",
-    "sha256":  "45db6844c24f1ddcbb2544c1744981a863e01306bd72735a5525f4ab4bb93341",
-    "updated_at":  "2026-12-03T13:44:46Z",
-    "notes":  "Miniaturas 3D das pecas na lista de arquivos salvos (Impressora, USB e Nuvem)"
+    "version":  "1.4.2",
+    "sha256":  "436dcf7904c3992aac3f4634648f5731fe618f39416520c4c01813d55cf8f191",
+    "updated_at":  "2026-12-03T14:07:00Z",
+    "notes":  "Contabilizacao de consumo de filamento (g/m), camadas e dimensoes no historico Anycubic Cloud nos envios pelo OrcaSlicer"
 }

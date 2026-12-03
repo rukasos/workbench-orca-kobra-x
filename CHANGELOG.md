@@ -1,8 +1,13 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.4.0** em `2026-12-03`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.4.1** em `2026-12-03`).
 
 ---
+
+## [1.4.1] — 2026-12-03
+- **Miniaturas 3D das peças na lista de arquivos salvos:**
+  - Miniaturas ampliadas (`54x54px`, `object-fit: contain`) com cruzamento automático por nome entre a memória interna da impressora/USB, o histórico de projetos da Anycubic Cloud (`getProjects`), os arquivos da Nuvem (`/work/index/files`) e cache local persistente (`wb_thumbs.json`) das prévias extraídas nos envios pelo OrcaSlicer.
+  - Fallback automático para ícone 3D isométrico quando a peça ainda não possui miniatura conhecida ou se a imagem falhar.
 
 ## [1.4.0] — 2026-12-03
 - **Gerenciador de Arquivos Salvos (Impressora, Pendrive USB e Nuvem 2 GB):**

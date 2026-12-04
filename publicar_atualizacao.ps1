@@ -1,6 +1,7 @@
 ﻿param(
     [string]$Notes = "",
-    [string]$PublicRepoUrl = "https://github.com/rukasos/workbench-orca-kobra-x.git"
+    [string]$PublicRepoUrl = "https://github.com/rukasos/workbench-orca-kobra-x.git",
+    [switch]$SkipOrcaCloudRelease
 )
 
 $ErrorActionPreference = "Continue"
@@ -149,6 +150,69 @@ try {
         }
         Write-Host "Publicado com sucesso: v$Version em $PublicRepoUrl" -ForegroundColor Green
     }
+
+    # 4. Cria automaticamente a GitHub Release v$Version (se ainda nao existir) para disparar o workflow OIDC do Orca Cloud
+    if (-not $SkipOrcaCloudRelease -and $PublicRepoUrl -match 'github\.com/([^/]+/[^/.]+)') {
+        $OwnerRepo = $Matches[1]
+        $TagName = "v$Version"
+        $GhToken = ""
+        if ($originUrl -and $originUrl -match '^https://(?:[^:@]+:)?([^@]+)@github\.com/') {
+            $GhToken = $Matches[1]
+        }
+        if (-not $GhToken) {
+            try {
+                $credIn = "protocol=https`nhost=github.com`n`n"
+                $credOut = $credIn | git credential fill 2>$null
+                foreach ($line in $credOut) {
+                    if ($line -match '^password=(.+)$') { $GhToken = $Matches[1].Trim() }
+                }
+            } catch {}
+        }
+        if ($GhToken) {
+            $Headers = @{
+                "Authorization" = "Bearer $GhToken"
+                "Accept"        = "application/vnd.github+json"
+                "User-Agent"    = "AnycubicCloudWorkbench-Release"
+            }
+            $ReleaseExists = $false
+            try {
+                Invoke-RestMethod -Uri "https://api.github.com/repos/$OwnerRepo/releases/tags/$TagName" -Headers $Headers -Method Get -TimeoutSec 15 | Out-Null
+                $ReleaseExists = $true
+            } catch {
+                $ReleaseExists = $false
+            }
+            if ($ReleaseExists) {
+                Write-Host "GitHub Release $TagName já existe em $OwnerRepo (Orca Cloud já acionado para esta versão)." -ForegroundColor Yellow
+            } else {
+                # Extrai a secao da versao atual do CHANGELOG.md (ou usa -Notes)
+                $ReleaseBody = $Notes
+                $ChangelogPath = Join-Path $SourceDir "CHANGELOG.md"
+                if (Test-Path $ChangelogPath) {
+                    $clRaw = Get-Content -Raw -Encoding UTF8 $ChangelogPath
+                    $verEsc = [regex]::Escape($Version)
+                    if ($clRaw -match "(?ms)^##\s*\[$verEsc\][^\r\n]*\r?\n(.*?)(?=^##\s*\[|\z)") {
+                        $ReleaseBody = $Matches[1].Trim()
+                    }
+                }
+                if (-not $ReleaseBody) { $ReleaseBody = "Anycubic Cloud Workbench $TagName" }
+                if ($ReleaseBody.Length -gt 3800) { $ReleaseBody = $ReleaseBody.Substring(0, 3800) }
+                $RelPayload = @{
+                    tag_name         = $TagName
+                    target_commitish = "main"
+                    name             = $TagName
+                    body             = $ReleaseBody
+                    draft            = $false
+                    prerelease       = $false
+                } | ConvertTo-Json -Depth 4
+                $RelBytes = $Utf8NoBom.GetBytes($RelPayload)
+                $relResp = Invoke-RestMethod -Uri "https://api.github.com/repos/$OwnerRepo/releases" -Headers $Headers -Method Post -Body $RelBytes -ContentType "application/json; charset=utf-8" -TimeoutSec 20
+                Write-Host "GitHub Release $TagName criada com sucesso! Workflow 'Publish to OrcaCloud' acionado automaticamente ($($relResp.html_url))." -ForegroundColor Green
+            }
+        } else {
+            Write-Host "Aviso: token GitHub não encontrado para criar a Release $TagName automaticamente." -ForegroundColor Yellow
+        }
+    }
+
     Pop-Location
 }
 finally {

@@ -1,6 +1,6 @@
 {
     "version":  "1.5.0",
     "sha256":  "cc2c159b89b9d9eca48bc5695132532c7dc3509fd9585a59937c3ff55bf73ad1",
-    "updated_at":  "2026-12-04T14:04:48Z",
-    "notes":  "Adiciona workflow GitHub Actions para publicacao automatica no Orca Cloud"
+    "updated_at":  "2026-12-04T14:07:33Z",
+    "notes":  "Seletor de idioma Portugues (BR) / English em todo o Workbench e janela Iniciar impressao"
 }

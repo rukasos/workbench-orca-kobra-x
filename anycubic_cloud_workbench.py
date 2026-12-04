@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.4.2"
+# version = "1.5.0"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -159,7 +159,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.4.2"
+PLUGIN_VERSION = "1.5.0"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -5440,6 +5440,7 @@ def _default_wb_print_prefs():
         "assist_clog": True,
         "assist_auto_feed": False,
         "assist_belt": True,
+        "language": "pt",
     }
 
 
@@ -5512,6 +5513,10 @@ def wb_set_print_prefs(payload):
             nozzle_hw_val = {"diameter": diam, "material": mat}
         if payload.get("nozzle_label") is not None:
             _wb_print_prefs["nozzle_label"] = str(payload["nozzle_label"])
+        if payload.get("language") is not None:
+            lang_val = str(payload["language"]).strip().lower()
+            if lang_val in ("pt", "en"):
+                _wb_print_prefs["language"] = lang_val
         bool_keys = (
             "auto_leveling", "vibration_compensation", "flow_calibration",
             "confirm_before_print", "save_to_cloud",
@@ -5528,6 +5533,10 @@ def wb_set_print_prefs(payload):
         _save_wb_print_prefs_locked()
         prefs_snap = dict(_wb_print_prefs)
         cur_plate = PLATE_LABELS.get(_wb_print_prefs["plate_type"], _wb_print_prefs["plate_type"])
+
+    if section == "language":
+        lang_now = prefs_snap.get("language", "pt")
+        return True, ("Language changed to English." if lang_now == "en" else "Idioma alterado para Português (BR).")
 
     with STATE.lock:
         printer_snap = dict(STATE.printer or {})
@@ -9231,6 +9240,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         </button>
       </div>
       <div class="row-between">
+        <span class="muted">Idioma</span>
+        <button id="btnLang" type="button" class="btn-sm ghost" title="Alternar idioma (Português / English)">PT-BR</button>
+      </div>
+      <div class="row-between">
         <span class="muted">Nuvem (2 GB)</span>
         <button id="btnSaveCloud" type="button" class="btn-sm ghost" title="Define se os G-codes enviados ficam salvos na nuvem Anycubic (2 GB) ou se são apagados após uso">Não salvar</button>
       </div>
@@ -10637,6 +10650,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     if (typeof renderPrinterFiles === "function") {
       renderPrinterFiles(d);
     }
+    if (d.print_prefs && d.print_prefs.language && !window._wbLangManualLock) {
+      currentLang = (d.print_prefs.language === "en") ? "en" : "pt";
+    }
+    if (typeof applyDashboardLang === "function") {
+      applyDashboardLang(currentLang);
+    }
 
     var temps = d.temps || {};
     var nt = temps.nozzle_target != null ? temps.nozzle_target : prev.slice_nozzle_temp;
@@ -11214,6 +11233,216 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   $("btnOpenDiag").onclick = openDiagModal;
   $("diagModalClose").onclick = closeDiagModal;
+
+  // Language switcher (PT-BR / English)
+  var currentLang = "pt";
+  try {
+    var savedLang = localStorage.getItem("wb_lang");
+    if (savedLang === "en" || savedLang === "pt") currentLang = savedLang;
+  } catch (e) {}
+
+  var I18N_EN = {
+    "Impressora": "Printer",
+    "Trocar": "Switch",
+    "Info do dispositivo": "Device Info",
+    "Modelo": "Model",
+    "Uso total": "Total usage",
+    "Sinal": "Signal",
+    "Placa de impressão": "Build Plate",
+    "PEI Texturizada": "Textured PEI",
+    "PEI Lisa": "Smooth PEI",
+    "Placa Fria": "Cool Plate",
+    "Bocal": "Nozzle",
+    "0.4mm Aço end.": "0.4mm Hardened",
+    "0.4mm Latão": "0.4mm Brass",
+    "Arquivos salvos": "Saved Files",
+    "Impressora · USB · Nuvem": "Printer · USB · Cloud",
+    "Ponte ativa": "Bridge active",
+    "Ponte offline": "Bridge offline",
+    "Ponte...": "Bridge...",
+    "Copiar API": "Copy API",
+    "Copiado!": "Copied!",
+    "Verificando conta...": "Checking account...",
+    "Desconectado": "Signed out",
+    "Tema": "Theme",
+    "Claro": "Light",
+    "Escuro": "Dark",
+    "Idioma": "Language",
+    "Nuvem (2 GB)": "Cloud (2 GB)",
+    "Não salvar": "Don't save",
+    "Salvar": "Save",
+    "Diagnóstico": "Diagnostics",
+    "Atualizar": "Refresh",
+    "Verificando...": "Checking...",
+    "Reiniciar": "Restart",
+    "Câmera": "Camera",
+    "Desligada": "Off",
+    "Ao vivo": "Live",
+    "Conectando...": "Connecting...",
+    "Aguardando": "Waiting",
+    "Pronta": "Ready",
+    "Imprimindo": "Printing",
+    "Pausada": "Paused",
+    "Online": "Online",
+    "Offline": "Offline",
+    "Luz": "Light",
+    "Luz ON": "Light ON",
+    "Iniciar": "Start",
+    "Reconectar": "Reconnect",
+    "Parar": "Stop",
+    "Pausar": "Pause",
+    "Retomar": "Resume",
+    "Visualização via nuvem sem interferir na impressão ativa.": "Cloud live view without interfering with active prints.",
+    "Transmissão ao vivo ativa.": "Live stream active.",
+    "Gestão de materiais": "Material Management",
+    "4 canais": "4 channels",
+    "Em uso": "In use",
+    "Na tarefa": "In job",
+    "Vazio": "Empty",
+    "Clique no filamento para selecionar": "Click a filament to select",
+    "Editar": "Edit",
+    "Mover eixo": "Move Axis",
+    "Extrusor": "Extruder",
+    "Pronto": "Ready",
+    "Bloqueado na impressão": "Locked while printing",
+    "Tarefa de impressão": "Print Task",
+    "Nenhuma impressão ativa": "No active print",
+    "Pronta para imprimir": "Ready to print",
+    "Controles disponíveis durante impressão.": "Controls available during printing.",
+    "Aguardando trabalho": "Waiting for job",
+    "Camadas": "Layers",
+    "Restante": "Remaining",
+    "Término": "Finish",
+    "Filamento": "Filament",
+    "Controle de impressão": "Print Control",
+    "Mesa": "Bed",
+    "Definir": "Set",
+    "Modo de velocidade": "Speed Mode",
+    "Silencioso": "Silent",
+    "Padrão": "Standard",
+    "Esporte": "Sport",
+    "Ventoinha": "Fan",
+    "Assistência": "Assistance",
+    "Detecção IA": "AI Detection",
+    "Calibração": "Calibration",
+    "Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.": "Changing the build plate in Device Info enables Auto Leveling automatically.",
+    "Calibração pré-impressão ativa para o próximo envio do OrcaSlicer.": "Pre-print calibration active for the next OrcaSlicer upload.",
+    "Fechar": "Close",
+    "Cancelar": "Cancel",
+    "Confirmar": "Confirm",
+    "Excluir": "Delete",
+    "Imprimir": "Print",
+    "Imprimir agora": "Print now",
+    "Pendrive (USB)": "USB Drive",
+    "Memória interna da impressora, USB e Nuvem Anycubic": "Printer internal memory, USB drive, and Anycubic Cloud",
+    "Pré-impressão:": "Pre-print:",
+    "Nivelamento": "Bed Leveling",
+    "Ressonância": "Resonance",
+    "Fluxo": "Flow",
+    "Carregando arquivos...": "Loading files...",
+    "Buscando arquivos... aguarde alguns segundos.": "Fetching files... please wait a few seconds.",
+    "Nenhum arquivo encontrado aqui.": "No files found here.",
+    "Nenhum arquivo corresponde ao filtro.": "No files match your filter.",
+    "Memória interna": "Internal memory",
+    "Pendrive USB": "USB drive",
+    "Nuvem Anycubic": "Anycubic Cloud",
+    "Assistência de impressão": "Print Assistance",
+    "Alerta de ruptura de filamento": "Filament runout alert",
+    "Alerta de entupimento de filamento": "Filament clog alert",
+    "Alimentação automática (ACE Pro)": "Auto filament backup (ACE Pro)",
+    "Detecção de correia / perda de passo": "Belt / step-loss detection",
+    "Configurações de Detecção IA": "AI Detection Settings",
+    "Detecção de espaguete (IA)": "Spaghetti detection (AI)",
+    "Detecção de objeto estranho na mesa": "Foreign object detection",
+    "Calibração da impressora": "Printer Calibration",
+    "Nivelamento automático da mesa": "Auto bed leveling",
+    "Compensação de ressonância (Input Shaping)": "Resonance compensation (Input Shaping)",
+    "Calibração de fluxo": "Flow calibration",
+    "Configurações da placa": "Build Plate Settings",
+    "Configurações do bico": "Nozzle Settings",
+    "Diagnóstico MQTT (payloads brutos)": "MQTT Diagnostics (raw payloads)",
+    "Selecionar impressora da conta": "Select printer from account",
+    "Login Anycubic Cloud necessário": "Anycubic Cloud login required",
+    "Pronto para imprimir:": "Ready to print:",
+    "Iniciar impressão": "Start Print",
+    "Aquecendo mesa e bocal": "Heating bed & nozzle",
+    "Nivelamento da mesa": "Bed leveling",
+    "Cortando filamento": "Cutting filament",
+    "Purgando bocal": "Purging nozzle",
+    "Limpando bocal": "Cleaning nozzle",
+    "Verificando arquivo": "Checking file",
+    "Aguardando confirmação": "Waiting for confirmation"
+  };
+
+  function translateTextToEn(pt) {
+    var trimmed = pt.trim();
+    if (!trimmed) return pt;
+    if (I18N_EN[trimmed]) return pt.replace(trimmed, I18N_EN[trimmed]);
+    var out = trimmed;
+    out = out.replace(/^Alvo\\s+/, "Target ");
+    out = out.replace(/^Editar Canal\\s+(\\d+)$/, "Edit Channel $1");
+    out = out.replace(/^Editar Filamento — Canal\\s+(\\d+)$/, "Edit Filament — Channel $1");
+    out = out.replace(/^Canal\\s+(\\d+)\\s+em uso$/, "Channel $1 in use");
+    out = out.replace(/^Canais?\\s+([\\d,\\s]+)\\s+na tarefa$/, "Channel(s) $1 in job");
+    out = out.replace(/^Canal\\s+(\\d+)$/, "Channel $1");
+    out = out.replace(/^(\\d+)\\s+local\\s+·\\s+(\\d+)\\s+nuvem$/, "$1 local · $2 cloud");
+    out = out.replace(/^(\\d+)\\s+arquivo\\(s\\)/, "$1 file(s)");
+    out = out.replace(/^há\\s+(\\d+)s$/, "$1s ago");
+    out = out.replace(/^há\\s+(\\d+)m$/, "$1m ago");
+    out = out.replace(/^Purgando canal\\s+(\\d+)$/, "Purging channel $1");
+    out = out.replace(/^Alimentando canal\\s+(\\d+)$/, "Feeding channel $1");
+    out = out.replace(/^Retraindo canal\\s+(\\d+)$/, "Retracting channel $1");
+    out = out.replace(/^Atualizado para v/, "Updated to v");
+    if (out !== trimmed) return pt.replace(trimmed, out);
+    return pt;
+  }
+
+  function applyDashboardLang(lang) {
+    var isEn = (lang === "en");
+    var btn = $("btnLang");
+    if (btn) btn.textContent = isEn ? "English" : "PT-BR";
+    var searchIn = $("filesSearchInput");
+    if (searchIn) searchIn.placeholder = isEn ? "Filter files by name..." : "Filtrar arquivos por nome...";
+    var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null, false);
+    var node;
+    while ((node = walker.nextNode())) {
+      var parent = node.parentElement;
+      if (!parent) continue;
+      var tag = parent.tagName;
+      if (tag === "SCRIPT" || tag === "STYLE" || tag === "PRE" || parent.id === "btnLang" || parent.id === "loginState" || parent.id === "devCn" || parent.id === "printerModel") continue;
+      var cur = node.nodeValue || "";
+      if (!cur.trim()) continue;
+      if (isEn) {
+        if (node._i18nLastEn !== cur) {
+          node._i18nPt = cur;
+        }
+        var en = translateTextToEn(node._i18nPt || cur);
+        if (en !== cur) {
+          node.nodeValue = en;
+          node._i18nLastEn = en;
+        }
+      } else if (node._i18nPt && node._i18nLastEn === cur) {
+        node.nodeValue = node._i18nPt;
+        node._i18nLastEn = null;
+      }
+    }
+  }
+
+  if ($("btnLang")) {
+    $("btnLang").onclick = function () {
+      currentLang = (currentLang === "en") ? "pt" : "en";
+      window._wbLangManualLock = true;
+      setTimeout(function () { window._wbLangManualLock = false; }, 3500);
+      try { localStorage.setItem("wb_lang", currentLang); } catch (e) {}
+      applyDashboardLang(currentLang);
+      B.postMessage({
+        type: "wb_set_print_prefs",
+        _section: "language",
+        language: currentLang
+      });
+    };
+  }
+  applyDashboardLang(currentLang);
   if ($("btnSaveCloud")) {
     $("btnSaveCloud").onclick = function () {
       var nextVal = !(lastPrefs && lastPrefs.save_to_cloud);
@@ -11832,12 +12061,59 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
   renderForPrinter(activePrinterId);
 
   var prefs = PAYLOAD.prefs || {};
+  var isEn = (prefs.language === "en");
   document.getElementById("chkLevel").checked = !!prefs.auto_leveling;
   document.getElementById("chkRes").checked = !!prefs.vibration_compensation;
   document.getElementById("chkTimelapse").checked = !!prefs.camera_timelapse;
   document.getElementById("chkFlow").checked = !!prefs.flow_calibration;
   document.getElementById("chkConfirm").checked = prefs.confirm_before_print !== false;
   if (document.getElementById("chkSaveCloud")) document.getElementById("chkSaveCloud").checked = !!prefs.save_to_cloud;
+
+  if (isEn) {
+    document.title = "Start Print — Anycubic Cloud";
+    var spMap = {
+      "Tarefa de impressão:": "Print task:",
+      "Sem miniatura 3D no G-code": "No 3D thumbnail in G-code",
+      "Mapeamento de filamentos": "Filament mapping",
+      "Pré-impressão e calibração": "Pre-print & calibration",
+      "Nivelamento da mesa": "Bed Leveling",
+      "Compensação de Ressonância": "Resonance Compensation",
+      "Calibração de Fluxo": "Flow Calibration",
+      "Sempre abrir esta tela ao imprimir": "Always open this dialog when printing",
+      "Manter arquivo na nuvem (cota 2 GB)": "Keep file in cloud (2 GB quota)",
+      "Cancelar": "Cancel",
+      "Iniciar impressão": "Start Print",
+      "Tempo:": "Time:",
+      "Filamento:": "Filament:"
+    };
+    function applyStartPrintEn() {
+      var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null, false);
+      var n;
+      while ((n = w.nextNode())) {
+        if (!n.parentElement || n.parentElement.tagName === "SCRIPT" || n.parentElement.tagName === "STYLE") continue;
+        var v = n.nodeValue || "";
+        var tr = v.trim();
+        if (!tr) continue;
+        if (spMap[tr]) {
+          n.nodeValue = v.replace(tr, spMap[tr]);
+        } else if (/^Canal\\s+\\d+\\s+—\\s+/.test(tr)) {
+          n.nodeValue = v.replace(tr, tr.replace(/^Canal\\s+/, "Channel ").replace(/—\\s+Vazio$/, "— Empty"));
+        } else if (tr.indexOf(" (Imprimindo)") >= 0) {
+          n.nodeValue = v.replace(" (Imprimindo)", " (Printing)");
+        } else if (tr.indexOf("está offline na Anycubic Cloud") >= 0) {
+          n.nodeValue = "This printer is offline on Anycubic Cloud. Select another available printer.";
+        } else if (tr.indexOf("já está com uma impressão em andamento") >= 0) {
+          n.nodeValue = "This printer already has a print in progress. Select another idle printer.";
+        }
+      }
+    }
+    applyStartPrintEn();
+    var origPrinterChange = printerSelEl.onchange;
+    printerSelEl.onchange = function () {
+      if (origPrinterChange) origPrinterChange();
+      applyStartPrintEn();
+    };
+  }
 
   document.getElementById("btnCancel").onclick = function () {
     orca.submit({ action: "cancel" });

@@ -1,6 +1,6 @@
 {
-    "version":  "1.4.2",
-    "sha256":  "436dcf7904c3992aac3f4634648f5731fe618f39416520c4c01813d55cf8f191",
-    "updated_at":  "2026-12-04T13:31:36Z",
-    "notes":  "Ajuste de texto no README"
+    "version":  "1.5.0",
+    "sha256":  "cc2c159b89b9d9eca48bc5695132532c7dc3509fd9585a59937c3ff55bf73ad1",
+    "updated_at":  "2026-12-04T13:54:29Z",
+    "notes":  "Seletor de idioma Portugues (BR) / English em todo o Workbench e janela Iniciar impressao"
 }

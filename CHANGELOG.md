@@ -1,8 +1,13 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.4.2** em `2026-12-03`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.5.0** em `2026-12-04`).
 
 ---
+
+## [1.5.0] — 2026-12-04
+- **Seletor de idioma Português (BR) / English:**
+  - Novo botão **Idioma / Language (`PT-BR` ↔ `English`)** no rodapé da barra lateral esquerda, salvo de forma persistente em `wb_prefs.json`.
+  - Tradução instantânea em toda a interface do Workbench (painel principal, câmera, gestão de 4 canais, controles térmicos/eixos, modais de *Arquivos salvos*, *Assistência*, *Detecção IA*, *Calibração*, *Placa*, *Bocal* e *MQTT*) e também na janela **Iniciar impressão / Start Print**.
 
 ## [1.4.2] — 2026-12-03
 - **Contabilização completa de filamento, camadas e dimensões no histórico Anycubic Cloud:**

@@ -26,7 +26,7 @@
 
 Local plugin for **OrcaSlicer 2.5.0+** that integrates **Anycubic Kobra X** (and multi-color **ACE Pro** printers) via **Anycubic Cloud** — remote printing outside your LAN, live MQTT telemetry, WebRTC camera (Agora & AWS KVS), and a local OctoPrint-compatible bridge (`127.0.0.1:5766`), with a native desktop slicer UI (Dark Mode by default + Light/Dark toggle).
 
-> Based on the open-source (MIT) backend `Bob-41/anycubic-plugin`, redesigned with a full workbench UI and multi-color workflow. **No credentials or tokens are stored in this repository.**
+> Based on the open-source (MIT) backend `Bob-41/anycubic-plugin`, redesigned with a full workbench UI and multi-color workflow.
 
 ### Key Features
 - **Live Telemetry & 29 Official Print Stages (MQTT):** Real-time nozzle/bed temperatures, progress, layers, remaining time, and continuous stage trail (heating, bed leveling, filament cut/retract/feed, purging, printing).
@@ -70,7 +70,7 @@ If this plugin helped you print on your **Anycubic Kobra X** from OrcaSlicer, co
 
 Plugin local para **OrcaSlicer 2.5.0+** que integra a **Anycubic Kobra X** pela **Anycubic Cloud** (impressão remota fora da rede local, telemetria ao vivo, câmera Agora/KVS e ponte local `127.0.0.1:5766`), com interface nativa estilo fatiador desktop (Dark Mode padrão + botão alternar Claro/Escuro).
 
-> Baseado no backend open-source (MIT) `Bob-41/anycubic-plugin` v1.0.0, com camada de interface redesenhada em Português do Brasil. **Nenhuma credencial ou token é armazenada neste repositório.**
+> Baseado no backend open-source (MIT) `Bob-41/anycubic-plugin` v1.0.0, com camada de interface redesenhada em Português do Brasil.
 
 ### Principais Recursos
 - **Telemetria ao vivo e 29 etapas oficiais (MQTT):** temperaturas de bocal/mesa, progresso, camadas, tempo restante e trilha contínua das etapas (aquecendo, nivelamento, corte/retração/alimentação, purga, imprimindo).

@@ -1,5 +1,7 @@
 # Anycubic Cloud Workbench para OrcaSlicer 2.5+ (Kobra X)
 
+[![Apoie no Ko-fi](https://img.shields.io/badge/Ko--fi-Apoie%20o%20projeto-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/rukasus)
+
 Plugin local para **OrcaSlicer 2.5.0+** que integra a **Anycubic Kobra X** pela **Anycubic Cloud** (impressão remota fora da rede local, telemetria ao vivo, câmera Agora/KVS e ponte local `127.0.0.1:5766`), com interface nativa estilo fatiador desktop (Dark Mode padrão + botão alternar Claro/Escuro).
 
 Baseado no backend open-source (MIT) `Bob-41/anycubic-plugin` v1.0.0, com camada de interface redesenhada em Português do Brasil. **Nenhuma credencial ou token é armazenada neste repositório.**
@@ -74,3 +76,10 @@ A partir da versão **1.3.2**, o plugin verifica atualizações automaticamente 
 - **v1.3.2:** auto-updater integrado direto do GitHub + botão **Atualizar** na barra lateral.
 - **v1.3.1:** correção de detecção de impressão ativa em 1% e slot de filamento ativo ao vivo via MQTT.
 - **v1.3.0 (Multi-Impressora):** câmera sincronizada ao trocar de impressora + seletor de impressora na janela **Iniciar impressão** atualizando os 4 canais e o mapeamento de cores na hora.
+
+---
+
+## Apoie o Projeto / Support
+Se este plugin ajudou você a usar sua **Anycubic Kobra X** no OrcaSlicer, considere pagar um café no Ko-fi:
+
+[![Ko-fi rukasus](https://img.shields.io/badge/Apoiar%20no%20Ko--fi-ko--fi.com%2Frukasus-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/rukasus)

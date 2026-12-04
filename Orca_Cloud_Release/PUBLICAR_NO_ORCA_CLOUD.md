@@ -2,7 +2,7 @@
 
 Todos os arquivos prontos para subir estão nesta pasta (`Orca_Cloud_Release/`):
 
-- **Arquivo do Plugin (sem auto-updater externo):** `anycubic_cloud_workbench.py`
+- **Arquivo do Plugin (sem auto-updater externo):** `anycubic_cloud_workbench_any.py`
 - **Ícone oficial (1024×1024):** `icon.png`
 - **Capturas de tela sanitizadas:** `screenshots/workbench-dashboard.png`, `screenshots/start-print-dialog.png`, `screenshots/saved-files-modal.png`
 
@@ -16,7 +16,7 @@ Todos os arquivos prontos para subir estão nesta pasta (`Orca_Cloud_Release/`):
 2. No menu lateral esquerdo, clique em **Plugins** → aba **Shared**.
 3. Clique no botão **`+` (Create Plugin)** no canto inferior direito.
 4. Preencha os campos com os textos prontos abaixo:
-   - **Plugin Files:** arraste `Orca_Cloud_Release/anycubic_cloud_workbench.py`
+   - **Plugin Files:** arraste `Orca_Cloud_Release/anycubic_cloud_workbench_any.py`
    - **Thumbnail / Icon:** envie `Orca_Cloud_Release/icon.png`
    - **Gallery / Screenshots (se disponível):** envie as 3 imagens da pasta `Orca_Cloud_Release/screenshots/`
 5. Ative a chave **Public plugin** e clique em **Create plugin**.

@@ -1,0 +1,68 @@
+name: Publish to OrcaCloud
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  PLUGIN_FILES: "Orca_Cloud_Release/anycubic_cloud_workbench_any.py"
+  PUBLISH_URL: "https://api.orcaslicer.com/api/v1/plugin-publish/plugins/55483486-fcea-4403-b58f-14c037ad39bc/releases"
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build clean Orca Cloud plugin (without external GitHub auto-updater)
+        run: |
+          python3 gerar_versao_orca_cloud.py
+          python3 -W error::SyntaxWarning -m py_compile "$PLUGIN_FILES"
+
+      - name: Publish release to OrcaCloud
+        run: |
+          set -euo pipefail
+          oidc_token="$(curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=orcacloud" | jq -r .value)"
+          version="${GITHUB_REF_NAME#v}"
+          changelog="$(jq -r '.release.body // ""' "$GITHUB_EVENT_PATH" | head -c 4000)"
+          metadata="$(jq -cn \
+            --arg version "$version" \
+            --arg changelog "$changelog" \
+            '{version: $version, changelog: $changelog}')"
+
+          form_args=()
+          for pattern in $PLUGIN_FILES; do
+            for filepath in $pattern; do
+              [ -e "$filepath" ] || continue
+              form_args+=(-F "files=@$filepath")
+            done
+          done
+
+          if [ "${#form_args[@]}" -eq 0 ]; then
+            echo "No plugin files matched PLUGIN_FILES=$PLUGIN_FILES" >&2
+            exit 1
+          fi
+
+          response_json="response.json"
+          status=$(curl -sS -w "%{http_code}" -o "$response_json" \
+            -H "Authorization: Bearer $oidc_token" \
+            "${form_args[@]}" \
+            -F "metadata=$metadata" \
+            "$PUBLISH_URL")
+
+          if [ "$status" != "201" ]; then
+            echo "Publish failed with HTTP $status" >&2
+            jq -c '.error // .' response.json >&2 || cat response.json >&2 || true
+            exit 1
+          fi
+
+          jq -c --arg status "$status" '{status: $status, version, level: .security.level}' response.json

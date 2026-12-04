@@ -83,6 +83,7 @@ try {
     # Copia apenas arquivos públicos seguros (nunca state.json / wb_prefs.json / __pycache__)
     $PublicFiles = @(
         "anycubic_cloud_workbench.py",
+        "gerar_versao_orca_cloud.py",
         "Instalar_Workbench_Kobra_X.bat",
         "instalar_anycubic_cloud_workbench.ps1",
         "README.md",
@@ -97,6 +98,14 @@ try {
                 Copy-Item -Force $src (Join-Path $TempDir $f)
             }
         }
+    }
+
+    # Copia workflow do GitHub Actions para publicacao automatica no Orca Cloud
+    $SrcWorkflow = Join-Path $SourceDir ".github\workflows\publish-orcacloud.yml"
+    if (Test-Path $SrcWorkflow) {
+        $DstWfDir = Join-Path $TempDir ".github\workflows"
+        New-Item -ItemType Directory -Path $DstWfDir -Force | Out-Null
+        Copy-Item -Force $SrcWorkflow (Join-Path $DstWfDir "publish-orcacloud.yml")
     }
 
     # Copia imagens de documentação (screenshots sanitizados) se existirem
@@ -117,9 +126,12 @@ try {
     $ManifestJson = $ManifestObj | ConvertTo-Json -Depth 4
     [System.IO.File]::WriteAllText((Join-Path $TempDir "version.json"), $ManifestJson + "`n", $Utf8NoBom)
 
-    $AddArgs = @("add", "anycubic_cloud_workbench.py", "Instalar_Workbench_Kobra_X.bat", "instalar_anycubic_cloud_workbench.ps1", "README.md", "CHANGELOG.md", "version.json")
+    $AddArgs = @("add", "anycubic_cloud_workbench.py", "gerar_versao_orca_cloud.py", "Instalar_Workbench_Kobra_X.bat", "instalar_anycubic_cloud_workbench.ps1", "README.md", "CHANGELOG.md", "version.json")
     if (Test-Path (Join-Path $TempDir "docs\images")) {
         $AddArgs += "docs/images"
+    }
+    if (Test-Path (Join-Path $TempDir ".github\workflows\publish-orcacloud.yml")) {
+        $AddArgs += ".github/workflows/publish-orcacloud.yml"
     }
     Invoke-Git $AddArgs | Out-Null
     $statusRes = Invoke-Git @("status", "--porcelain")

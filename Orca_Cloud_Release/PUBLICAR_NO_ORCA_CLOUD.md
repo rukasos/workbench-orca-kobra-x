@@ -26,7 +26,7 @@ Todos os arquivos prontos para subir estão nesta pasta (`Orca_Cloud_Release/`):
 ## Campos do Formulário (Copiar e Colar)
 
 - **Name:** `Anycubic Cloud Workbench`
-- **Version:** `1.4.2`
+- **Version:** `1.5.0`
 - **Minimum OrcaSlicer version:** `2.5.0`
 - **Tags:** `anycubic`, `kobra-x`, `cloud`, `ace-pro`, `multicolor`, `webcam`, `printer-control`
 - **License:** `MIT`
@@ -49,6 +49,7 @@ Full-featured **Anycubic Cloud** workbench page and local OctoPrint-compatible b
 - **Color-Matched "Start Print" Dialog:** Opens automatically after slicing & uploading from OrcaSlicer with 3D preview, full-color channel mapping cards, pre-print calibration toggles (Auto Leveling, Vibration Compensation, Timelapse, Flow Calibration), multi-printer selector, and 2 GB cloud quota control (`is_temp_file` / `is_delete_file`).
 - **Saved Files Manager (Printer · USB · Cloud):** Browse, search, start printing without re-slicing, or delete files stored on the printer's internal memory, USB drive (U-Disk), or Anycubic Cloud — with automatic 3D thumbnails.
 - **Full Anycubic Cloud History Compatibility:** Automatically appends missing Anycubic Slicer Next metadata blocks (`total filament used [g]`, `ams_info` / `paint_info`, and `statistics`) before upload so filament consumption (g/m), layers, and model dimensions are recorded accurately in Anycubic Cloud history.
+- **Bilingual UI (English & Portuguese BR):** 1-click **Language (`PT-BR` / `English`)** switcher in the sidebar footer, persisted across restarts and applied to both the main dashboard and the Start Print dialog.
 - **Printer Controls:** Temperature targets, speed modes (Silent / Standard / Sport), fan control, axis movement (XY/Z/Home), motor unlock, and extruder feed/retract.
 
 ## Quick Setup

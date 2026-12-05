@@ -1,7 +1,7 @@
 # Anycubic Cloud Workbench for OrcaSlicer 2.5+ (Kobra X)
 
 [![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20this%20project-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/rukasus)
-[![Version](https://img.shields.io/badge/Version-v1.5.0-009688?style=for-the-badge)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v1.5.1-009688?style=for-the-badge)](./CHANGELOG.md)
 [![OrcaSlicer](https://img.shields.io/badge/OrcaSlicer-2.5.0%2B-2563EB?style=for-the-badge)](https://github.com/SoftFever/OrcaSlicer)
 [![License: MIT](https://img.shields.io/badge/License-MIT-475569?style=for-the-badge)](./CHANGELOG.md)
 
@@ -54,6 +54,19 @@ Local plugin for **OrcaSlicer 2.5.0+** that integrates **Anycubic Kobra X** (and
    - **`Select Printer`** *(choose your **Anycubic Kobra X**)*
 6. On the **Prepare** tab, select **`Anycubic Kobra X 0.4 nozzle - Anycubic Cloud`** and click **Print**.
 
+### How to Sign In / Get Your RS256 Token (Beginners, Windows & macOS)
+1. **Easiest method (1 click — Windows, macOS & Linux):**
+   - Open **Anycubic Slicer Next** and sign in to your Anycubic account (you can close it afterwards).
+   - In OrcaSlicer, open the **Anycubic Cloud** tab and click **Detectar automaticamente (Anycubic Slicer Next)** — the plugin scans `.log` and `.log.0` files automatically and signs you in.
+2. **Manual method on macOS (Anycubic Slicer Next v2.0.0.7+):**
+   - Newer macOS builds write logs to `.log.0` files. After signing in to Anycubic Slicer Next, open **Terminal** and run:
+     ```bash
+     grep -rhoE 'eyJhbGciOiJSUzI1NiIs[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+' ~/Library/Application\ Support/AnycubicSlicerNext/log/ | tail -n 1 | pbcopy
+     ```
+   - This copies your latest RS256 token to your clipboard. Paste (`Cmd+V`) directly into the **Anycubic Cloud** tab login box and click **Entrar / Sign in**.
+3. **Manual method on Windows:**
+   - Open `%APPDATA%\AnycubicSlicerNext\log\`, search any recent `.log` / `.log.0` file for `eyJhbGciOiJSUzI1NiIs`, copy the token (or the whole log line), and paste it directly into the **Anycubic Cloud** tab.
+
 ### Automatic Updates (v1.3.2+)
 - Automatically checks `rukasos/workbench-orca-kobra-x` on startup (or via the **Atualizar** button in the sidebar).
 - Verifies **SHA-256** and Python syntax before applying, keeping your login (`state.json`) untouched.
@@ -97,6 +110,19 @@ Plugin local para **OrcaSlicer 2.5.0+** que integra a **Anycubic Kobra X** pela 
    - **`Anycubic Login`** *(detecta o token nos logs do Anycubic Slicer Next)*
    - **`Select Printer`** *(selecione a sua **Anycubic Kobra X**)*
 6. Na aba **Preparar**, selecione **`Anycubic Kobra X 0.4 nozzle - Anycubic Cloud`** e clique em **Imprimir**.
+
+### Guia Passo a Passo de Login (Iniciantes, Windows & macOS)
+1. **Jeito mais fácil (1 clique — Windows, macOS e Linux):**
+   - Instale e abra o **Anycubic Slicer Next** e faça login na sua conta Anycubic (pode fechar depois).
+   - No OrcaSlicer, abra a aba **Anycubic Cloud** e clique no botão **Detectar automaticamente (Anycubic Slicer Next)** — o plugin lê os arquivos `.log` e `.log.0` e faz o login sozinho.
+2. **Modo manual no Windows:**
+   - Abra a pasta `%APPDATA%\AnycubicSlicerNext\log\`, abra o arquivo `.log` ou `.log.0` mais recente no Bloco de Notas, procure por `eyJhbGciOiJSUzI1NiIs`, copie o token (ou a linha inteira) e cole direto no campo da aba **Anycubic Cloud**.
+3. **Modo manual no macOS (Anycubic Slicer Next v2.0.0.7+):**
+   - Após logar no Anycubic Slicer Next, abra o **Terminal** e execute:
+     ```bash
+     grep -rhoE 'eyJhbGciOiJSUzI1NiIs[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+' ~/Library/Application\ Support/AnycubicSlicerNext/log/ | tail -n 1 | pbcopy
+     ```
+   - O token já fica copiado — é só colar (`Cmd+V`) na aba **Anycubic Cloud** e clicar em **Entrar**.
 
 ### Atualização Automática (v1.3.2+)
 - Verifica atualizações automaticamente no repositório público `rukasos/workbench-orca-kobra-x` ao abrir o OrcaSlicer (ou ao clicar em **Atualizar** no rodapé da barra lateral).

@@ -1,8 +1,11 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.5.1** em `2026-12-05`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.5.2** em `2026-12-05`).
 
 ---
+
+## [1.5.2] — 2026-12-05
+- **Tradução completa do card de login guiado (`PT-BR` ↔ `English`):** o novo card de login na aba *Anycubic Cloud* (título, botão de auto-detecção, instruções passo a passo, placeholder e guia manual Windows/macOS) agora acompanha automaticamente o seletor de idioma.
 
 ## [1.5.1] — 2026-12-05
 - **Detecção automática de token RS256 aprimorada (macOS v2.0.0.7+, Windows e Linux):**

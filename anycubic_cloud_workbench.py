@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.5.1"
+# version = "1.5.2"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -159,7 +159,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.5.1"
+PLUGIN_VERSION = "1.5.2"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -9349,10 +9349,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     <section id="signinBlock">
       <div class="row-between" style="gap:8px; flex-wrap:wrap;">
-        <strong style="font-size:13px;">Conectar conta Anycubic Cloud</strong>
+        <strong id="signinTitle" style="font-size:13px;">Conectar conta Anycubic Cloud</strong>
         <button id="btnAutoDetectLogin" type="button" class="btn-sm primary">Detectar automaticamente (Anycubic Slicer Next)</button>
       </div>
-      <div class="secondary" style="margin-top:6px; line-height:1.45;">
+      <div id="signinSteps" class="secondary" style="margin-top:6px; line-height:1.45;">
         1. Abra o <b>Anycubic Slicer Next</b> e faça login na sua conta Anycubic.<br>
         2. Clique em <b>Detectar automaticamente</b> acima, ou cole abaixo o seu token RS256 (começa com <code>eyJ...</code>):
       </div>
@@ -9363,8 +9363,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <button id="btnQuickLogin" type="button" class="btn-sm primary">Entrar</button>
       </div>
       <details style="margin-top:8px; font-size:11.5px; color:var(--fg-muted);">
-        <summary style="cursor:pointer;">Como encontrar o token manualmente (Windows / macOS / Linux)?</summary>
-        <div style="margin-top:6px; line-height:1.5;">
+        <summary id="signinManualSummary" style="cursor:pointer;">Como encontrar o token manualmente (Windows / macOS / Linux)?</summary>
+        <div id="signinManualBody" style="margin-top:6px; line-height:1.5;">
           <b>Windows:</b> procure por <code>eyJhbGciOiJSUzI1NiIs</code> nos logs em <code>%APPDATA%\\AnycubicSlicerNext\\log\\</code> (arquivos <code>.log</code> ou <code>.log.0</code>).<br>
           <b>macOS (v2.0.0.7+):</b> abra o Terminal após logar no Anycubic Slicer Next e execute:<br>
           <code style="display:block; margin:4px 0; padding:5px 7px; background:var(--surface-2); border-radius:5px; user-select:all; word-break:break-all;">grep -rhoE 'eyJhbGciOiJSUzI1NiIs[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+' ~/Library/Application\\ Support/AnycubicSlicerNext/log/ | tail -n 1 | pbcopy</code>
@@ -11477,13 +11477,28 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     if (btn) btn.textContent = isEn ? "English" : "PT-BR";
     var searchIn = $("filesSearchInput");
     if (searchIn) searchIn.placeholder = isEn ? "Filter files by name..." : "Filtrar arquivos por nome...";
+    if ($("signinTitle")) $("signinTitle").textContent = isEn ? "Sign in to Anycubic Cloud" : "Conectar conta Anycubic Cloud";
+    if ($("btnAutoDetectLogin")) $("btnAutoDetectLogin").textContent = isEn ? "Auto-detect (Anycubic Slicer Next)" : "Detectar automaticamente (Anycubic Slicer Next)";
+    if ($("signinSteps")) {
+      $("signinSteps").innerHTML = isEn
+        ? '1. Open <b>Anycubic Slicer Next</b> and sign in to your Anycubic account.<br>2. Click <b>Auto-detect</b> above, or paste your RS256 token below (starts with <code>eyJ...</code>):'
+        : '1. Abra o <b>Anycubic Slicer Next</b> e faça login na sua conta Anycubic.<br>2. Clique em <b>Detectar automaticamente</b> acima, ou cole abaixo o seu token RS256 (começa com <code>eyJ...</code>):';
+    }
+    if ($("quickTokenInput")) $("quickTokenInput").placeholder = isEn ? "Paste RS256 token (eyJ...) or log line here..." : "Cole o token RS256 (eyJ...) ou linha do log aqui...";
+    if ($("btnQuickLogin")) $("btnQuickLogin").textContent = isEn ? "Sign in" : "Entrar";
+    if ($("signinManualSummary")) $("signinManualSummary").textContent = isEn ? "How to find the token manually (Windows / macOS / Linux)?" : "Como encontrar o token manualmente (Windows / macOS / Linux)?";
+    if ($("signinManualBody")) {
+      $("signinManualBody").innerHTML = isEn
+        ? '<b>Windows:</b> search for <code>eyJhbGciOiJSUzI1NiIs</code> inside <code>%APPDATA%\\\\AnycubicSlicerNext\\\\log\\\\</code> (<code>.log</code> or <code>.log.0</code> files).<br><b>macOS (v2.0.0.7+):</b> open Terminal after signing in to Anycubic Slicer Next and run:<br><code style="display:block; margin:4px 0; padding:5px 7px; background:var(--surface-2); border-radius:5px; user-select:all; word-break:break-all;">grep -rhoE \'eyJhbGciOiJSUzI1NiIs[A-Za-z0-9_-]+\\\\.[A-Za-z0-9_-]+\\\\.[A-Za-z0-9_-]+\' ~/Library/Application\\\\ Support/AnycubicSlicerNext/log/ | tail -n 1 | pbcopy</code>Then paste (Cmd+V) above and click <b>Sign in</b>.'
+        : '<b>Windows:</b> procure por <code>eyJhbGciOiJSUzI1NiIs</code> nos logs em <code>%APPDATA%\\\\AnycubicSlicerNext\\\\log\\\\</code> (arquivos <code>.log</code> ou <code>.log.0</code>).<br><b>macOS (v2.0.0.7+):</b> abra o Terminal após logar no Anycubic Slicer Next e execute:<br><code style="display:block; margin:4px 0; padding:5px 7px; background:var(--surface-2); border-radius:5px; user-select:all; word-break:break-all;">grep -rhoE \'eyJhbGciOiJSUzI1NiIs[A-Za-z0-9_-]+\\\\.[A-Za-z0-9_-]+\\\\.[A-Za-z0-9_-]+\' ~/Library/Application\\\\ Support/AnycubicSlicerNext/log/ | tail -n 1 | pbcopy</code>Depois é só colar (Cmd+V) no campo acima e clicar em <b>Entrar</b>.';
+    }
     var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null, false);
     var node;
     while ((node = walker.nextNode())) {
       var parent = node.parentElement;
       if (!parent) continue;
       var tag = parent.tagName;
-      if (tag === "SCRIPT" || tag === "STYLE" || tag === "PRE" || parent.id === "btnLang" || parent.id === "loginState" || parent.id === "devCn" || parent.id === "printerModel") continue;
+      if (tag === "SCRIPT" || tag === "STYLE" || tag === "PRE" || parent.id === "btnLang" || parent.id === "loginState" || parent.id === "devCn" || parent.id === "printerModel" || (parent.closest && parent.closest("#signinBlock"))) continue;
       var cur = node.nodeValue || "";
       if (!cur.trim()) continue;
       if (isEn) {

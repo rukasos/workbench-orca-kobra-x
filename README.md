@@ -1,7 +1,7 @@
 # Anycubic Cloud Workbench for OrcaSlicer 2.5+ (Kobra X)
 
 [![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20this%20project-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/rukasus)
-[![Version](https://img.shields.io/badge/Version-v1.5.1-009688?style=for-the-badge)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v1.5.2-009688?style=for-the-badge)](./CHANGELOG.md)
 [![OrcaSlicer](https://img.shields.io/badge/OrcaSlicer-2.5.0%2B-2563EB?style=for-the-badge)](https://github.com/SoftFever/OrcaSlicer)
 [![License: MIT](https://img.shields.io/badge/License-MIT-475569?style=for-the-badge)](./CHANGELOG.md)
 

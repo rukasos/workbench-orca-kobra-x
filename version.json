@@ -1,6 +1,6 @@
 {
-    "version":  "1.5.1",
-    "sha256":  "f23d20753c90f7f48b3155c22b15f20910bb05b3bfdfce9eddea4ea19c20c840",
-    "updated_at":  "2026-12-05T16:18:06Z",
-    "notes":  "Deteccao automatica de token RS256 em .log.0 (macOS v2.0.0.7+) e login guiado para iniciantes"
+    "version":  "1.5.2",
+    "sha256":  "10be36201af8b589a923ba01bbd8e7ac401b8900ed07e291abaaf96cdf308216",
+    "updated_at":  "2026-12-05T16:23:26Z",
+    "notes":  "Traducao completa PT-BR/English no card de login guiado"
 }

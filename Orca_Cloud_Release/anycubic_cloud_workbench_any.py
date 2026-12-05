@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.5.2"
+# version = "1.5.3"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -159,7 +159,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.5.2"
+PLUGIN_VERSION = "1.5.3"
 
 # Updates are managed natively by OrcaSlicer Plugin Hub (Orca Cloud).
 def updater_status() -> dict:
@@ -9163,7 +9163,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <button id="btnOpenDiag" type="button" class="btn-sm ghost">MQTT</button>
       </div>
       <div class="row-between">
-        <span class="muted" id="pluginVersionLabel">Workbench v1.5.2</span>
+        <span class="muted" id="pluginVersionLabel">Workbench v1.5.3</span>
         <span class="muted" style="font-size:11px;">Orca Cloud</span>
       </div>
     </div>
@@ -11331,9 +11331,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     if ($("btnQuickLogin")) $("btnQuickLogin").textContent = isEn ? "Sign in" : "Entrar";
     if ($("signinManualSummary")) $("signinManualSummary").textContent = isEn ? "How to find the token manually (Windows / macOS / Linux)?" : "Como encontrar o token manualmente (Windows / macOS / Linux)?";
     if ($("signinManualBody")) {
+      var macCmd = "grep -rhoE &#39;eyJhbGciOiJSUzI1NiIs[A-Za-z0-9_-]+\\\\.[A-Za-z0-9_-]+\\\\.[A-Za-z0-9_-]+&#39; ~/Library/Application\\\\ Support/AnycubicSlicerNext/log/ | tail -n 1 | pbcopy";
       $("signinManualBody").innerHTML = isEn
-        ? '<b>Windows:</b> search for <code>eyJhbGciOiJSUzI1NiIs</code> inside <code>%APPDATA%\\\\AnycubicSlicerNext\\\\log\\\\</code> (<code>.log</code> or <code>.log.0</code> files).<br><b>macOS (v2.0.0.7+):</b> open Terminal after signing in to Anycubic Slicer Next and run:<br><code style="display:block; margin:4px 0; padding:5px 7px; background:var(--surface-2); border-radius:5px; user-select:all; word-break:break-all;">grep -rhoE \'eyJhbGciOiJSUzI1NiIs[A-Za-z0-9_-]+\\\\.[A-Za-z0-9_-]+\\\\.[A-Za-z0-9_-]+\' ~/Library/Application\\\\ Support/AnycubicSlicerNext/log/ | tail -n 1 | pbcopy</code>Then paste (Cmd+V) above and click <b>Sign in</b>.'
-        : '<b>Windows:</b> procure por <code>eyJhbGciOiJSUzI1NiIs</code> nos logs em <code>%APPDATA%\\\\AnycubicSlicerNext\\\\log\\\\</code> (arquivos <code>.log</code> ou <code>.log.0</code>).<br><b>macOS (v2.0.0.7+):</b> abra o Terminal após logar no Anycubic Slicer Next e execute:<br><code style="display:block; margin:4px 0; padding:5px 7px; background:var(--surface-2); border-radius:5px; user-select:all; word-break:break-all;">grep -rhoE \'eyJhbGciOiJSUzI1NiIs[A-Za-z0-9_-]+\\\\.[A-Za-z0-9_-]+\\\\.[A-Za-z0-9_-]+\' ~/Library/Application\\\\ Support/AnycubicSlicerNext/log/ | tail -n 1 | pbcopy</code>Depois é só colar (Cmd+V) no campo acima e clicar em <b>Entrar</b>.';
+        ? '<b>Windows:</b> search for <code>eyJhbGciOiJSUzI1NiIs</code> inside <code>%APPDATA%\\\\AnycubicSlicerNext\\\\log\\\\</code> (<code>.log</code> or <code>.log.0</code> files).<br><b>macOS (v2.0.0.7+):</b> open Terminal after signing in to Anycubic Slicer Next and run:<br><code style="display:block; margin:4px 0; padding:5px 7px; background:var(--surface-2); border-radius:5px; user-select:all; word-break:break-all;">' + macCmd + '</code>Then paste (Cmd+V) above and click <b>Sign in</b>.'
+        : '<b>Windows:</b> procure por <code>eyJhbGciOiJSUzI1NiIs</code> nos logs em <code>%APPDATA%\\\\AnycubicSlicerNext\\\\log\\\\</code> (arquivos <code>.log</code> ou <code>.log.0</code>).<br><b>macOS (v2.0.0.7+):</b> abra o Terminal após logar no Anycubic Slicer Next e execute:<br><code style="display:block; margin:4px 0; padding:5px 7px; background:var(--surface-2); border-radius:5px; user-select:all; word-break:break-all;">' + macCmd + '</code>Depois é só colar (Cmd+V) no campo acima e clicar em <b>Entrar</b>.';
     }
     var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null, false);
     var node;

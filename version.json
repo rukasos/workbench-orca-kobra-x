@@ -1,6 +1,6 @@
 {
-    "version":  "1.5.2",
-    "sha256":  "10be36201af8b589a923ba01bbd8e7ac401b8900ed07e291abaaf96cdf308216",
-    "updated_at":  "2026-12-05T16:23:26Z",
-    "notes":  "Traducao completa PT-BR/English no card de login guiado"
+    "version":  "1.5.3",
+    "sha256":  "3ca54e32b8a013cf9ff7d4b5ac9d13cc3ddbdbb6fb8c3904ec57ee0fff622920",
+    "updated_at":  "2026-12-05T16:32:30Z",
+    "notes":  "Correcao critica de sintaxe JS no card de login (destrava Verificando conta)"
 }

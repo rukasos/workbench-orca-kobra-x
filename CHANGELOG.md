@@ -1,8 +1,16 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.5.0** em `2026-12-04`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.5.1** em `2026-12-05`).
 
 ---
+
+## [1.5.1] — 2026-12-05
+- **Detecção automática de token RS256 aprimorada (macOS v2.0.0.7+, Windows e Linux):**
+  - `_find_anycubic_log_token()` agora varre arquivos `*.log*` (incluindo `.log.0`, `.log.1`, etc.) e `*.txt`, além de fallback em arquivos `.conf`/`.json` da pasta do Anycubic Slicer Next.
+  - `_token_from_log_text()` agora aceita tokens RS256 tanto em `id_token=...` quanto em JSON/texto bruto e seleciona sempre o token **mais recente** do arquivo.
+- **Login guiado para iniciantes direto na aba `Anycubic Cloud`:**
+  - Novo card de login com botão **Detectar automaticamente (Anycubic Slicer Next)** em 1 clique, campo direto para colar o token RS256 (ou linha do log) e tutorial expansível passo a passo para Windows e macOS.
+  - Guia detalhado de login para iniciantes (Windows e macOS) adicionado ao `README.md` e à aba `Configuração`.
 
 ## [1.5.0] — 2026-12-04
 - **Seletor de idioma Português (BR) / English:**

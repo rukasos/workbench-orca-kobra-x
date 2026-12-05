@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.5.0"
+# version = "1.5.1"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -159,7 +159,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.5.0"
+PLUGIN_VERSION = "1.5.1"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -536,45 +536,100 @@ def _jwt_exp(token: str) -> int:
 
 
 _LOG_TOKEN_RE = re.compile(
-    r"id_token=(eyJhbGciOiJSUzI1NiIs[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)")
+    r"id_token=(eyJhbGciOiJSUzI1NiIs[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)"
+)
+_ANY_RS256_RE = re.compile(
+    r"(eyJhbGciOiJSUzI1NiIs[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)"
+)
 
 
 def _token_from_log_text(content: str):
-    """Return the first RS256 id_token found in log text, whatever its key id."""
-    match = _LOG_TOKEN_RE.search(content or "")
-    if match and len(match.group(1)) >= 100:
-        return match.group(1)
+    """Return the newest RS256 token found in log/config text (URL, JSON, or raw)."""
+    text = content or ""
+    matches = [m for m in _LOG_TOKEN_RE.findall(text) if len(m) >= 100]
+    if matches:
+        return matches[-1]
+    raw_matches = [m for m in _ANY_RS256_RE.findall(text) if len(m) >= 100]
+    if raw_matches:
+        return raw_matches[-1]
     return None
 
 
 def _find_anycubic_log_token():
-    """Search Anycubic Slicer Next logs for an RS256 token (id_token URL param)."""
-    import glob, os, re
+    """Search Anycubic Slicer Next logs (.log, .log.0, .txt) and configs for an RS256 token."""
+    import glob
     log_dirs = [
         os.path.expanduser("~/Library/Application Support/AnycubicSlicerNext/log"),
         os.path.expanduser("~/Library/Application Support/Anycubic Slicer Next/log"),
         os.path.expanduser("~/.config/AnycubicSlicerNext/log"),
         os.path.expanduser("~/.config/Anycubic Slicer Next/log"),
     ]
+    config_dirs = [
+        os.path.expanduser("~/Library/Application Support/AnycubicSlicerNext"),
+        os.path.expanduser("~/Library/Application Support/Anycubic Slicer Next"),
+        os.path.expanduser("~/.config/AnycubicSlicerNext"),
+        os.path.expanduser("~/.config/Anycubic Slicer Next"),
+    ]
     if os.name == "nt":
         appdata = os.environ.get("APPDATA", "")
-        if appdata:
-            log_dirs.extend([
-                os.path.join(appdata, "AnycubicSlicerNext", "log"),
-                os.path.join(appdata, "Anycubic Slicer Next", "log"),
-            ])
+        localappdata = os.environ.get("LOCALAPPDATA", "")
+        for base in (appdata, localappdata):
+            if base:
+                log_dirs.extend([
+                    os.path.join(base, "AnycubicSlicerNext", "log"),
+                    os.path.join(base, "Anycubic Slicer Next", "log"),
+                ])
+                config_dirs.extend([
+                    os.path.join(base, "AnycubicSlicerNext"),
+                    os.path.join(base, "Anycubic Slicer Next"),
+                ])
+
+    candidates = []
     for log_dir in log_dirs:
         if not os.path.isdir(log_dir):
             continue
-        for log_file in sorted(glob.glob(os.path.join(log_dir, "*.log")), key=os.path.getmtime, reverse=True)[:5]:
-            try:
-                with open(log_file, "r", encoding="utf-8", errors="ignore") as f:
-                    content = f.read()
-                found = _token_from_log_text(content)
-                if found:
-                    return found
-            except Exception:
-                continue
+        for pattern in ("*.log*", "*.txt"):
+            for path in glob.glob(os.path.join(log_dir, pattern)):
+                if os.path.isfile(path) and not path.lower().endswith(".enc"):
+                    candidates.append(path)
+    # Deduplicate and scan newest log files first (covers .log and .log.0 on macOS v2.0.0.7+)
+    seen = set()
+    unique_logs = []
+    for p in candidates:
+        if p not in seen:
+            seen.add(p)
+            unique_logs.append(p)
+    unique_logs.sort(key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0, reverse=True)
+    for log_file in unique_logs[:15]:
+        try:
+            with open(log_file, "r", encoding="utf-8", errors="ignore") as f:
+                content = f.read()
+            found = _token_from_log_text(content)
+            if found:
+                return found
+        except Exception:
+            continue
+
+    # Fallback: check top-level config/json files in AnycubicSlicerNext data dir
+    for cfg_dir in config_dirs:
+        if not os.path.isdir(cfg_dir):
+            continue
+        for pattern in ("*.conf", "*.json"):
+            for path in sorted(
+                glob.glob(os.path.join(cfg_dir, pattern)),
+                key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0,
+                reverse=True,
+            )[:8]:
+                try:
+                    if not os.path.isfile(path) or os.path.getsize(path) > 4 * 1024 * 1024:
+                        continue
+                    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                        content = f.read()
+                    found = _token_from_log_text(content)
+                    if found:
+                        return found
+                except Exception:
+                    continue
     return None
 
 
@@ -9293,10 +9348,29 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </section>
 
     <section id="signinBlock">
-      <strong style="font-size:13px;">Login Anycubic Cloud necessário</strong>
-      <div class="secondary" style="margin-top:4px;">
-        Execute <b>Anycubic Login</b> na janela de Plugins ou cole o token RS256 na aba <b>Configuração</b>.
+      <div class="row-between" style="gap:8px; flex-wrap:wrap;">
+        <strong style="font-size:13px;">Conectar conta Anycubic Cloud</strong>
+        <button id="btnAutoDetectLogin" type="button" class="btn-sm primary">Detectar automaticamente (Anycubic Slicer Next)</button>
       </div>
+      <div class="secondary" style="margin-top:6px; line-height:1.45;">
+        1. Abra o <b>Anycubic Slicer Next</b> e faça login na sua conta Anycubic.<br>
+        2. Clique em <b>Detectar automaticamente</b> acima, ou cole abaixo o seu token RS256 (começa com <code>eyJ...</code>):
+      </div>
+      <div class="row" style="margin-top:8px; gap:6px;">
+        <input id="quickTokenInput" type="text" spellcheck="false"
+               placeholder="Cole o token RS256 (eyJ...) ou linha do log aqui..."
+               style="flex:1; min-width:180px; background:var(--surface-2); color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-size:12px; font-family:ui-monospace,monospace;">
+        <button id="btnQuickLogin" type="button" class="btn-sm primary">Entrar</button>
+      </div>
+      <details style="margin-top:8px; font-size:11.5px; color:var(--fg-muted);">
+        <summary style="cursor:pointer;">Como encontrar o token manualmente (Windows / macOS / Linux)?</summary>
+        <div style="margin-top:6px; line-height:1.5;">
+          <b>Windows:</b> procure por <code>eyJhbGciOiJSUzI1NiIs</code> nos logs em <code>%APPDATA%\\AnycubicSlicerNext\\log\\</code> (arquivos <code>.log</code> ou <code>.log.0</code>).<br>
+          <b>macOS (v2.0.0.7+):</b> abra o Terminal após logar no Anycubic Slicer Next e execute:<br>
+          <code style="display:block; margin:4px 0; padding:5px 7px; background:var(--surface-2); border-radius:5px; user-select:all; word-break:break-all;">grep -rhoE 'eyJhbGciOiJSUzI1NiIs[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+' ~/Library/Application\\ Support/AnycubicSlicerNext/log/ | tail -n 1 | pbcopy</code>
+          Depois é só colar (Cmd+V) no campo acima e clicar em <b>Entrar</b>.
+        </div>
+      </details>
     </section>
 
     <div id="uploadBox" style="display:none;">
@@ -11443,6 +11517,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     };
   }
   applyDashboardLang(currentLang);
+  if ($("btnAutoDetectLogin")) {
+    $("btnAutoDetectLogin").onclick = function () {
+      B.postMessage({ type: "wb_autodetect_login" });
+    };
+  }
+  if ($("btnQuickLogin")) {
+    $("btnQuickLogin").onclick = function () {
+      var inp = $("quickTokenInput");
+      var tok = inp ? (inp.value || "").trim() : "";
+      if (!tok) { if (inp) inp.focus(); return; }
+      B.postMessage({ type: "wb_login_token", token: tok });
+    };
+  }
   if ($("btnSaveCloud")) {
     $("btnSaveCloud").onclick = function () {
       var nextVal = !(lastPrefs && lastPrefs.save_to_cloud);
@@ -11522,11 +11609,13 @@ CONFIG_UI_HTML = """<!DOCTYPE html>
   </div>
 
   <details>
-    <summary class="muted">Where do I get the token?</summary>
+    <summary class="muted">Where do I get the token? (Windows / macOS / Linux)</summary>
     <div class="muted" style="margin-top:8px; line-height:1.5">
       1. Open <b>Anycubic Slicer Next</b> and sign in with your Anycubic account.<br>
-      2. The token appears in the log files. The plugin can auto-detect it — just click <b>Sign in</b> on the Anycubic Cloud tab.<br>
-      3. Or manually: open the log folder and search for <code>eyJhbGciOiJSUzI1NiIs</code>.<br>
+      2. Open the <b>Anycubic Cloud</b> tab and click <b>Detectar automaticamente</b> — the plugin scans both <code>.log</code> and <code>.log.0</code> files automatically.<br>
+      3. <b>macOS (v2.0.0.7+) manual tip:</b> run in Terminal to copy the token to your clipboard:<br>
+      <code>grep -rhoE 'eyJhbGciOiJSUzI1NiIs[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+' ~/Library/Application\\ Support/AnycubicSlicerNext/log/ | tail -n 1 | pbcopy</code><br>
+      4. <b>Windows manual tip:</b> search for <code>eyJhbGciOiJSUzI1NiIs</code> inside <code>%APPDATA%\\AnycubicSlicerNext\\log\\</code>.<br>
       The token is valid for about a year and stops working if you change your password.
     </div>
   </details>
@@ -12600,6 +12689,31 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
 
         if kind == "wb_check_update":
             check_for_updates_async(manual=True, on_done=self._post_status)
+            return
+
+        if kind == "wb_autodetect_login":
+            def _auto_detect_worker():
+                tok = _find_anycubic_log_token()
+                if not tok:
+                    STATE.set_notice(
+                        "Token não encontrado nos logs do Anycubic Slicer Next. Abra o Anycubic Slicer Next, faça login e tente novamente (ou cole o token no campo).",
+                        error=True,
+                        persistent=True,
+                    )
+                    self._post_status()
+                    return
+                STATE.set_notice("Token detectado! Conectando à Anycubic Cloud...")
+                self._post_status()
+                login_async(tok)
+            threading.Thread(target=_auto_detect_worker, name="anycubic-autodetect-login", daemon=True).start()
+            return
+
+        if kind == "wb_login_token":
+            tok = str(data.get("token") or "").strip()
+            if tok:
+                STATE.set_notice("Conectando à Anycubic Cloud...")
+                self._post_status()
+                login_async(tok)
             return
 
         if kind == "select_printer":

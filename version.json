@@ -1,6 +1,6 @@
 {
-    "version":  "1.5.0",
-    "sha256":  "cc2c159b89b9d9eca48bc5695132532c7dc3509fd9585a59937c3ff55bf73ad1",
-    "updated_at":  "2026-12-04T14:07:33Z",
-    "notes":  "Seletor de idioma Portugues (BR) / English em todo o Workbench e janela Iniciar impressao"
+    "version":  "1.5.1",
+    "sha256":  "f23d20753c90f7f48b3155c22b15f20910bb05b3bfdfce9eddea4ea19c20c840",
+    "updated_at":  "2026-12-05T16:18:06Z",
+    "notes":  "Deteccao automatica de token RS256 em .log.0 (macOS v2.0.0.7+) e login guiado para iniciantes"
 }

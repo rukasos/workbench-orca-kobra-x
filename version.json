@@ -1,6 +1,6 @@
 {
-    "version":  "1.5.3",
-    "sha256":  "3ca54e32b8a013cf9ff7d4b5ac9d13cc3ddbdbb6fb8c3904ec57ee0fff622920",
-    "updated_at":  "2026-12-05T16:32:30Z",
-    "notes":  "Correcao critica de sintaxe JS no card de login (destrava Verificando conta)"
+    "version":  "1.5.4",
+    "sha256":  "142caad8f37823416840a6edbf186588f85701cca276c6307bf8013590e3eff9",
+    "updated_at":  "2026-12-05T22:43:36Z",
+    "notes":  "Complete English translations across dashboard, hover tooltips, camera placeholder, and Start Print dialog"
 }

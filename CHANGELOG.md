@@ -1,8 +1,13 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.5.3** em `2026-12-05`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.5.4** em `2026-12-05`).
 
 ---
+
+## [1.5.4] — 2026-12-05
+- **Tradução completa para English no painel, tooltips e janela Start Print:**
+  - `applyDashboardLang` agora roda ao final de `render()` e também traduz todos os atributos `title` (hover tooltips), corrigindo `Light`, `Printing`, `In progress`, `Target 230°C`, `3s ago`, `0.4mm Hardened Steel`, mensagem da câmera desligada e tooltips de mesa/bico/nuvem.
+  - `_show_start_print_dialog` agora envia `prefs.language` e usa o título nativo `Start Print — Anycubic Cloud`, traduzindo 100% da janela de confirmação de impressão e seus tooltips para inglês quando `English` está selecionado.
 
 ## [1.5.3] — 2026-12-05
 - **Correção crítica de sintaxe JS no `applyDashboardLang`:** corrigido escape de aspas simples (`&#39;`) na tradução do comando macOS dentro do card de login, que impedia a execução do `<script>` do painel e mantinha o status preso em *"Verificando conta..."*.

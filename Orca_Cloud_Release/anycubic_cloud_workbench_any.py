@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.5.3"
+# version = "1.5.4"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -159,7 +159,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.5.3"
+PLUGIN_VERSION = "1.5.4"
 
 # Updates are managed natively by OrcaSlicer Plugin Hub (Orca Cloud).
 def updater_status() -> dict:
@@ -9163,7 +9163,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <button id="btnOpenDiag" type="button" class="btn-sm ghost">MQTT</button>
       </div>
       <div class="row-between">
-        <span class="muted" id="pluginVersionLabel">Workbench v1.5.3</span>
+        <span class="muted" id="pluginVersionLabel">Workbench v1.5.4</span>
         <span class="muted" style="font-size:11px;">Orca Cloud</span>
       </div>
     </div>
@@ -10575,9 +10575,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     if (d.print_prefs && d.print_prefs.language && !window._wbLangManualLock) {
       currentLang = (d.print_prefs.language === "en") ? "en" : "pt";
     }
-    if (typeof applyDashboardLang === "function") {
-      applyDashboardLang(currentLang);
-    }
 
     var temps = d.temps || {};
     var nt = temps.nozzle_target != null ? temps.nozzle_target : prev.slice_nozzle_temp;
@@ -10669,6 +10666,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       : "Nenhum dado MQTT recebido ainda.";
 
     $("autoNote").style.display = (printer.name && !d.monitoring) ? "block" : "none";
+    if (typeof applyDashboardLang === "function") {
+      applyDashboardLang(currentLang);
+    }
   }
 
   B.onMessage(render);
@@ -11288,7 +11288,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     "Purgando bocal": "Purging nozzle",
     "Limpando bocal": "Cleaning nozzle",
     "Verificando arquivo": "Checking file",
-    "Aguardando confirmação": "Waiting for confirmation"
+    "Aguardando confirmação": "Waiting for confirmation",
+    "Luz": "Light",
+    "Luz ON": "Light ON",
+    "Imprimindo": "Printing",
+    "Em andamento": "In progress",
+    "Pronta para imprimir": "Ready to print",
+    "Câmera desligada. Clique em Iniciar para abrir o vídeo ao vivo.": "Camera is off. Click Start to open the live view.",
+    "Configurações da mesa aquecida / placa": "Heated bed / build plate settings",
+    "Configurações da mesa aquecida": "Heated bed settings",
+    "Configurações do bico (diâmetro e material)": "Nozzle settings (diameter & material)",
+    "Ligar/Desligar luz da câmera": "Toggle camera light",
+    "Tela cheia": "Fullscreen",
+    "Forçar atualização da Anycubic Cloud": "Force refresh from Anycubic Cloud",
+    "Trocar impressora": "Switch printer",
+    "Ver/Imprimir/Excluir arquivos da impressora, pendrive USB e Nuvem": "Browse, print, or delete files on printer, USB drive, and Cloud",
+    "Clique para alternar entre Não salvar na nuvem (temporário, economiza cota 2 GB) e Salvar na nuvem": "Click to toggle between Don't save to cloud (temporary, saves 2 GB quota) and Save to cloud"
   };
 
   function translateTextToEn(pt) {
@@ -11297,6 +11312,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     if (I18N_EN[trimmed]) return pt.replace(trimmed, I18N_EN[trimmed]);
     var out = trimmed;
     out = out.replace(/^Alvo\\s+/, "Target ");
+    out = out.replace(/Aço End\\./g, "Hardened Steel");
+    out = out.replace(/Aço Inox/g, "Stainless Steel");
+    out = out.replace(/Latão/g, "Brass");
+    out = out.replace(/\\(antigo\\)/g, "(stale)");
     out = out.replace(/^Editar Canal\\s+(\\d+)$/, "Edit Channel $1");
     out = out.replace(/^Editar Filamento — Canal\\s+(\\d+)$/, "Edit Filament — Channel $1");
     out = out.replace(/^Canal\\s+(\\d+)\\s+em uso$/, "Channel $1 in use");
@@ -11359,6 +11378,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         node._i18nLastEn = null;
       }
     }
+    document.querySelectorAll("[title]").forEach(function (el) {
+      if (el.id === "file") return;
+      var t = el.getAttribute("title") || "";
+      if (!t.trim()) return;
+      if (isEn) {
+        if (el._i18nTitleLastEn !== t) el._i18nTitlePt = t;
+        var tEn = translateTextToEn(el._i18nTitlePt || t);
+        if (tEn !== t) {
+          el.setAttribute("title", tEn);
+          el._i18nTitleLastEn = tEn;
+        }
+      } else if (el._i18nTitlePt && el._i18nTitleLastEn === t) {
+        el.setAttribute("title", el._i18nTitlePt);
+        el._i18nTitleLastEn = null;
+      }
+    });
   }
 
   if ($("btnLang")) {
@@ -12054,6 +12089,19 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
           n.nodeValue = "This printer already has a print in progress. Select another idle printer.";
         }
       }
+      var titleMap = {
+        "Escolher impressora de destino": "Choose target printer",
+        "Canais carregados na impressora": "Loaded filament channels on printer",
+        "Se desmarcado, o arquivo é temporário e não ocupa a cota de 2 GB da nuvem Anycubic": "If unchecked, the file is temporary and does not count toward your 2 GB Anycubic Cloud storage quota."
+      };
+      document.querySelectorAll("[title]").forEach(function (el) {
+        var t = el.getAttribute("title") || "";
+        if (titleMap[t]) {
+          el.setAttribute("title", titleMap[t]);
+        } else if (/^Canal\\s+\\d+:/.test(t)) {
+          el.setAttribute("title", t.replace(/^Canal\\s+/, "Channel ").replace(/:\\s+Vazio$/, ": Empty"));
+        }
+      });
     }
     applyStartPrintEn();
     var origPrinterChange = printerSelEl.onchange;
@@ -12361,6 +12409,7 @@ def _show_start_print_dialog(pending, page=None):
             "flow_calibration": bool(prefs.get("flow_calibration")),
             "confirm_before_print": prefs.get("confirm_before_print", True) is not False,
             "save_to_cloud": bool(prefs.get("save_to_cloud", False)),
+            "language": str(prefs.get("language") or "pt"),
         },
     }
     # Escape </script> safely inside inline JS JSON literal
@@ -12448,9 +12497,10 @@ def _show_start_print_dialog(pending, page=None):
         threading.Thread(target=worker, name="anycubic-start-print", daemon=True).start()
 
     try:
+        win_title = "Start Print — Anycubic Cloud" if str(prefs.get("language") or "pt") == "en" else "Iniciar impressão — Anycubic Cloud"
         kwargs = {
             "html": dialog_html,
-            "title": "Iniciar impressão — Anycubic Cloud",
+            "title": win_title,
             "width": 560,
             "height": 610,
             "on_submit": on_submit,

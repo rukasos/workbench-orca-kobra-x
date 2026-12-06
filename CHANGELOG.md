@@ -4,12 +4,12 @@ Histórico completo da criação e evolução do plugin **Anycubic Cloud Workben
 
 ---
 
-## [1.5.5] - 2026-12-05
-- Login, impressora e preferencias (ex.: Nivelamento da mesa) agora persistem entre atualizacoes do Orca Cloud (plugin_data + espelho no config nativo do OrcaSlicer).
-- Traducao English completa: observador de DOM ao vivo (modais, avisos, cliques), tooltips, etapas de impressao, mensagens do backend e +90 padroes.
-- Multi-impressoras e multi-modelos: ate 8 canais (2x ACE Pro), edicao de cor/material dos canais 5-8 na 2a unidade, impressoras sem ACE (carretel externo) nao recebem use_ams, estado isolado por impressora, 40 tarefas recentes.
-- Secadora ACE Pro: exibicao somente leitura (status, alvo, tempo restante, temperatura interna) quando a impressora reporta drying_status; some em impressoras sem ACE (ex.: Kobra X). Controle de secagem fica fora desta versao por falta de protocolo verificado.
-- Correcoes: erro de aspas JS que travava Verificando conta, auditoria de bugs (get_config retornando dict, comparacao de id, _active_page_ref).
+## [1.5.5] — 2026-12-05
+- **Controle preciso de Ventoinha (0% a 100%):** adicionado slider contínuo (`0–100%`) acompanhado de campo numérico e botão **Definir / Set** (mantendo os atalhos `0%`, `50%`, `100%`).
+- **Persistência entre atualizações do Orca Cloud:** login, impressora selecionada e preferências (incluindo *Nivelamento da mesa* no modal *Iniciar impressão*) agora ficam salvos em `plugin_data` e espelhados no `config.json` nativo do OrcaSlicer.
+- **Tradução English 100% completa:** observador de DOM ao vivo (`MutationObserver`), descrição de detecção de correia em *Print Assistance*, tempos estimados em *Calibration*, todos os tooltips do *Move Axis* (incluindo *Home all axes*, *Home X & Y*, *Home Z*), etapas de impressão e mensagens do backend.
+- **Suporte ampliado a múltiplas impressoras e modelos (ACE Pro):** até 8 canais (2× ACE Pro) com edição de canais 5–8 na 2ª unidade, exibição de status da secadora ACE Pro (`drying_status`) quando disponível, suporte a impressoras sem ACE (carretel externo) e isolamento de estado por impressora.
+- **Correções:** auditoria de tipos (`get_config()` retornando `dict`), normalização de IDs `str(id)` e `_active_page_ref` em carregamento lazy.
 
 ## [1.5.4] — 2026-12-05
 - **Tradução completa para English no painel, tooltips e janela Start Print:**

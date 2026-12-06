@@ -8408,6 +8408,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     font-variant-numeric: tabular-nums;
   }
 
+  .fan-custom-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 6px;
+  }
+
+  .fan-custom-row input[type="range"] {
+    flex: 1;
+    min-width: 80px;
+    accent-color: var(--accent);
+    cursor: pointer;
+    height: 4px;
+  }
+
   .ctrl-row {
     display: flex;
     align-items: center;
@@ -9738,6 +9753,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               <button type="button" data-fan="100">100%</button>
             </div>
           </div>
+          <div class="fan-custom-row">
+            <input id="fanSlider" type="range" min="0" max="100" step="1" value="0" title="Ajustar velocidade da ventoinha (%)" aria-label="Controle deslizante da ventoinha">
+            <input id="inFan" type="number" min="0" max="100" step="5" placeholder="%" aria-label="Porcentagem da ventoinha">
+            <button id="btnSetFan" type="button" class="btn-sm">Definir</button>
+          </div>
 
           <div class="ctrl-actions">
             <button id="btnOpenAssist" type="button" class="ctrl-nav-btn" title="Assistência de impressão">
@@ -10447,6 +10467,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     $("btnSetBed").disabled = !online;
     $("btnLight").disabled = !online;
     document.querySelectorAll("#fanGroup button").forEach(function (b) { b.disabled = !online; });
+    if ($("fanSlider")) $("fanSlider").disabled = !online;
+    if ($("inFan")) $("inFan").disabled = !online;
+    if ($("btnSetFan")) $("btnSetFan").disabled = !online;
 
     // Speed mode only during active print
     document.querySelectorAll("#speedGroup button").forEach(function (b) { b.disabled = !(online && printing); });
@@ -10885,6 +10908,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     $("btnLight").className = lightOn ? "btn-sm primary" : "btn-sm ghost";
     var fanVal = ctrl.fan_pct != null ? ctrl.fan_pct : prev.slice_fan_min;
     $("fanDisplay").textContent = (fanVal != null) ? ("(" + fanVal + "%)") : "";
+    if (fanVal != null) {
+      var fv = Math.max(0, Math.min(100, Math.round(Number(fanVal) || 0)));
+      if ($("fanSlider") && document.activeElement !== $("fanSlider") && document.activeElement !== $("inFan")) {
+        $("fanSlider").value = String(fv);
+        if ($("inFan")) $("inFan").value = String(fv);
+      }
+    }
     if (ctrl.speed_mode) {
       document.querySelectorAll("#speedGroup button").forEach(function (b) {
         b.classList.toggle("active", Number(b.getAttribute("data-speed")) === Number(ctrl.speed_mode));
@@ -11016,9 +11046,41 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   document.querySelectorAll("#fanGroup button").forEach(function (btn) {
     btn.onclick = function () {
       var pct = Number(btn.getAttribute("data-fan"));
+      if ($("fanSlider")) $("fanSlider").value = String(pct);
+      if ($("inFan")) $("inFan").value = String(pct);
       B.postMessage({ type: "wb_set_fan", pct: pct });
     };
   });
+  if ($("fanSlider")) {
+    $("fanSlider").oninput = function () {
+      if ($("inFan")) $("inFan").value = $("fanSlider").value;
+    };
+    $("fanSlider").onchange = function () {
+      var v = Math.max(0, Math.min(100, parseInt($("fanSlider").value, 10) || 0));
+      if ($("inFan")) $("inFan").value = String(v);
+      B.postMessage({ type: "wb_set_fan", pct: v });
+    };
+  }
+  if ($("inFan")) {
+    $("inFan").oninput = function () {
+      var v = parseInt($("inFan").value, 10);
+      if (!isNaN(v) && $("fanSlider")) {
+        $("fanSlider").value = String(Math.max(0, Math.min(100, v)));
+      }
+    };
+    $("inFan").onkeydown = function (e) { if (e.key === "Enter" && $("btnSetFan")) $("btnSetFan").click(); };
+  }
+  if ($("btnSetFan")) {
+    $("btnSetFan").onclick = function () {
+      var raw = $("inFan") ? $("inFan").value : ($("fanSlider") ? $("fanSlider").value : "");
+      var v = parseInt(raw, 10);
+      if (isNaN(v)) return;
+      v = Math.max(0, Math.min(100, v));
+      if ($("inFan")) $("inFan").value = String(v);
+      if ($("fanSlider")) $("fanSlider").value = String(v);
+      B.postMessage({ type: "wb_set_fan", pct: v });
+    };
+  }
 
   $("btnLight").onclick = function () {
     B.postMessage({ type: "wb_set_light", on: !lightOn });
@@ -11622,6 +11684,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     "Medição ativa de ruído dos motores para reduzir barulho durante a impressão.": "Active motor noise calibration to reduce sound during printing.",
     "Monitora falhas de extrusão via câmera durante a impressão.": "Monitors extrusion failures via camera during printing.",
     "Otimiza o controle de temperatura do bocal e da mesa para evitar flutuações.": "Optimizes nozzle and bed temperature control to prevent fluctuations.",
+    "Monitora o estado da correia e alerta ao detectar folga, deslizamento ou anomalias.": "Monitors belt condition and alerts on slack, slipping, or anomalies.",
+    "Home todos os eixos": "Home all axes",
+    "Home todos os eixos (X, Y e Z)": "Home all axes (X, Y & Z)",
+    "Home X e Y": "Home X & Y",
+    "Home Z": "Home Z",
+    "Mover Y+": "Move Y+",
+    "Mover Y-": "Move Y-",
+    "Mover X-": "Move X-",
+    "Mover X+": "Move X+",
+    "Subir Z": "Move Z+",
+    "Descer Z": "Move Z-",
+    "Recuar filamento da extrusora": "Retract filament from extruder",
+    "Carregar / Extrudar canal selecionado": "Load / Extrude selected channel",
+    "Editar cor e material do filamento selecionado": "Edit selected filament color & material",
+    "Ajustar velocidade da ventoinha (%)": "Adjust fan speed (%)",
     "Parar impressão": "Stop print",
     "Quando o filamento acabar, troca automaticamente para outro slot do mesmo tipo e cor para continuar a impressão.": "When filament runs out, automatically switches to another slot with the same material and color to keep printing.",
     "Reinicie o OrcaSlicer para ativar a nova versão.": "Restart OrcaSlicer to activate the new version.",
@@ -11767,6 +11844,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     out = out.replace(/^Canal\\s+(\\d+)\\s+em uso$/, "Channel $1 in use");
     out = out.replace(/^Canais?\\s+([\\d,\\s]+)\\s+na tarefa$/, "Channel(s) $1 in job");
     out = out.replace(/^Canal\\s+(\\d+)$/, "Channel $1");
+    out = out.replace(/^Tempo estimado\\s+(\\d+)\\s*min$/, "Estimated time $1 min");
     out = out.replace(/^Tempo estimado\\s+(\\d+)\\s+minutos$/, "Estimated time $1 minutes");
     out = out.replace(/^Placa alterada\\s+\\((.+?)\\)\\s+→\\s+Auto Leveling ativo para a próxima impressão\\.$/, "Build plate changed ($1) → Auto Leveling enabled for next print.");
     out = out.replace(/^(\\d+)\\s+local\\s+·\\s+(\\d+)\\s+nuvem$/, "$1 local · $2 cloud");

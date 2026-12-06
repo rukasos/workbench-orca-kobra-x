@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.5.4"
+# version = "1.5.5"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -113,8 +113,44 @@ DELETE_CLOUD_FILES_PATH = "/work/index/delFiles"
 USER_STORE_PATH = "/work/index/getUserStore"
 
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
-STATE_PATH = os.path.join(PLUGIN_DIR, "state.json")
 TLS_DIR = os.path.join(PLUGIN_DIR, "tls")
+_resolved_storage_dir = None
+
+
+def _get_data_dir():
+    """Lazily resolve OrcaSlicer's persistent plugin storage dir once available.
+    Never performs out-of-sandbox writes at module import time.
+    """
+    global _resolved_storage_dir
+    if _resolved_storage_dir:
+        return _resolved_storage_dir
+    try:
+        storage_fn = getattr(getattr(getattr(orca, "host", None), "plugin", None), "storage", None)
+        if callable(storage_fn):
+            d = storage_fn()
+            if d and isinstance(d, str):
+                os.makedirs(d, exist_ok=True)
+                for fname in ("state.json", "wb_prefs.json", "wb_thumbs.json"):
+                    dst = os.path.join(d, fname)
+                    src = os.path.join(PLUGIN_DIR, fname)
+                    if not os.path.exists(dst) and os.path.isfile(src):
+                        try:
+                            import shutil
+                            shutil.copy2(src, dst)
+                        except Exception:
+                            pass
+                _resolved_storage_dir = d
+                return d
+    except Exception:
+        pass
+    return PLUGIN_DIR
+
+
+def _state_path():
+    return os.path.join(_get_data_dir(), "state.json")
+
+
+STATE_PATH = os.path.join(PLUGIN_DIR, "state.json")
 CA_PATH = os.path.join(TLS_DIR, "ca.pem")
 BROKER_PUB_PATH = os.path.join(TLS_DIR, "broker_pub.pem")
 
@@ -159,7 +195,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.5.4"
+PLUGIN_VERSION = "1.5.5"
 
 # Updates are managed natively by OrcaSlicer Plugin Hub (Orca Cloud).
 def updater_status() -> dict:
@@ -2092,13 +2128,13 @@ class PluginState:
     @staticmethod
     def _state_file_mtime() -> int:
         try:
-            return os.stat(STATE_PATH).st_mtime_ns
+            return os.stat(_state_path()).st_mtime_ns
         except OSError:
             return 0
 
     def _load(self):
         try:
-            with open(STATE_PATH, "r", encoding="utf-8") as fh:
+            with open(_state_path(), "r", encoding="utf-8") as fh:
                 data = json.load(fh)
         except Exception:
             self._state_mtime = self._state_file_mtime()
@@ -2141,11 +2177,12 @@ class PluginState:
                 "watch_dir": self.watch_dir,
                 "bridge_api_key": self.bridge_api_key,
             }
-        tmp = STATE_PATH + ".tmp"
+        spath = _state_path()
+        tmp = spath + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(data, fh, indent=2)
-            os.replace(tmp, STATE_PATH)
+            os.replace(tmp, spath)
             self._state_mtime = self._state_file_mtime()
         except Exception:
             try:
@@ -2271,6 +2308,8 @@ def login_with_rs256(rs256_token: str):
         STATE.project_error = ""
     with _projects_lock:
         _projects_ts = 0.0
+    global _wb_prefs_dirty_for_config
+    _wb_prefs_dirty_for_config = True
     STATE.save()
     return True, "Signed in as %s" % (STATE.email or "your Anycubic account")
 
@@ -2297,7 +2336,7 @@ def get_printers():
     return data if isinstance(data, list) else []
 
 
-def get_projects(limit=20):
+def get_projects(limit=40):
     """Return the account's newest print tasks (cloud project records)."""
     with STATE.lock:
         token = STATE.workbench_token
@@ -2394,10 +2433,14 @@ def select_printer(printer: dict):
             _wb_mqtt_light = None
             _wb_mqtt_mcb = None
             _wb_last_started_name = ""
+            _wb_slot_overrides.clear()
             _clear_wb_stages()
     with _projects_lock:
         if changed:
             _projects_ts = 0.0
+    if changed:
+        global _wb_prefs_dirty_for_config
+        _wb_prefs_dirty_for_config = True
     STATE.save()
 
 
@@ -2432,7 +2475,7 @@ def refresh_printer(force: bool = False):
             try:
                 wanted = printer.get("id")
                 for item in get_printers():
-                    if item.get("id") == wanted:
+                    if item.get("id") is not None and wanted is not None and str(item.get("id")) == str(wanted):
                         select_printer(item)
                         return
             except Exception:
@@ -4354,8 +4397,10 @@ def _ensure_anycubic_gcode_metadata(gcode_bytes):
 
 
 def _suggest_slot_mapping(gcode_filaments, printer_slots):
-    """Auto-match each G-code filament to the closest non-empty printer slot (0..3)."""
-    valid_slots = [s for s in (printer_slots or []) if isinstance(s, dict) and not s.get("empty") and isinstance(s.get("rgb"), list)]
+    """Auto-match each G-code filament to the closest non-empty printer slot (supports 4 or 8 ACE channels)."""
+    slot_list = list(printer_slots or [])
+    max_idx = max(0, len(slot_list) - 1) if slot_list else 3
+    valid_slots = [s for s in slot_list if isinstance(s, dict) and not s.get("empty") and isinstance(s.get("rgb"), list)]
     mapping = []
     used_slots = set()
     for f in (gcode_filaments or []):
@@ -4376,13 +4421,13 @@ def _suggest_slot_mapping(gcode_filaments, printer_slots):
                 best_score = score
                 best_slot = s_idx
         if best_slot is None:
-            best_slot = max(0, min(3, p_idx))
+            best_slot = max(0, min(max_idx, p_idx))
         used_slots.add(best_slot)
         mapping.append(best_slot)
     return mapping
 
 
-def _start_print_body(file_id, printer_id, options=None):
+def _start_print_body(file_id, printer_id, options=None, has_ams=True):
     prefs = _get_wb_print_prefs()
     opts = options if isinstance(options, dict) else {}
     auto_leveling = opts["auto_leveling"] if "auto_leveling" in opts else prefs.get("auto_leveling")
@@ -4392,7 +4437,7 @@ def _start_print_body(file_id, printer_id, options=None):
 
     ams_info = None
     raw_map = opts.get("ams_box_mapping")
-    if isinstance(raw_map, list) and raw_map:
+    if has_ams and isinstance(raw_map, list) and raw_map:
         clean_map = []
         for item in raw_map:
             if not isinstance(item, dict):
@@ -4403,7 +4448,7 @@ def _start_print_body(file_id, printer_id, options=None):
             a_rgba = [int(a_rgb[0]), int(a_rgb[1]), int(a_rgb[2]), int(a_rgb[3]) if len(a_rgb) > 3 else 255]
             clean_map.append({
                 "paint_index": int(item.get("paint_index", 0)),
-                "ams_index": max(0, min(3, int(item.get("ams_index", 0)))),
+                "ams_index": max(0, min(7, int(item.get("ams_index", 0)))),
                 "paint_color": p_rgba,
                 "ams_color": a_rgba,
                 "material_type": str(item.get("material_type") or "PLA"),
@@ -4505,7 +4550,8 @@ def start_print(file_id, printer_id=None, options=None):
         )
 
     name = printer.get("name") or "the printer"
-    body = _start_print_body(file_id, printer.get("id"), options=options)
+    printer_has_ams = bool(printer.get("multi_color_box") or printer.get("color"))
+    body = _start_print_body(file_id, printer.get("id"), options=options, has_ams=printer_has_ams)
     last_message = ""
     for attempt in range(START_PRINT_RETRIES):
         try:
@@ -5320,9 +5366,15 @@ def _clear_print_started_ts(printer_id=None):
 _wb_printer_refresh_ts = 0.0
 _active_page_ref = None
 _start_print_win_ref = None
+def _wb_prefs_path():
+    return os.path.join(_get_data_dir(), "wb_prefs.json")
+
+
 WB_PREFS_PATH = os.path.join(PLUGIN_DIR, "wb_prefs.json")
 _wb_prefs_lock = threading.Lock()
 _wb_print_prefs = None
+_wb_prefs_loaded_from_disk = False
+_wb_prefs_dirty_for_config = False
 
 PLATE_LABELS = {
     "Textured PEI Plate": "PEI Texturizada",
@@ -5356,16 +5408,18 @@ def _default_wb_print_prefs():
 
 
 def _get_wb_print_prefs():
-    global _wb_print_prefs
+    global _wb_print_prefs, _wb_prefs_loaded_from_disk
     with _wb_prefs_lock:
         if _wb_print_prefs is None:
             prefs = _default_wb_print_prefs()
             try:
-                if os.path.exists(WB_PREFS_PATH):
-                    with open(WB_PREFS_PATH, "r", encoding="utf-8") as f:
+                ppath = _wb_prefs_path()
+                if os.path.exists(ppath):
+                    with open(ppath, "r", encoding="utf-8") as f:
                         loaded = json.load(f)
                     if isinstance(loaded, dict):
                         prefs.update({k: loaded[k] for k in prefs if k in loaded})
+                        _wb_prefs_loaded_from_disk = True
             except Exception:
                 pass
             _wb_print_prefs = prefs
@@ -5376,9 +5430,13 @@ def _get_wb_print_prefs():
 
 
 def _save_wb_print_prefs_locked():
+    global _wb_prefs_dirty_for_config, _wb_prefs_loaded_from_disk
+    _wb_prefs_dirty_for_config = True
+    _wb_prefs_loaded_from_disk = True
     try:
-        os.makedirs(os.path.dirname(WB_PREFS_PATH), exist_ok=True)
-        with open(WB_PREFS_PATH, "w", encoding="utf-8") as f:
+        ppath = _wb_prefs_path()
+        os.makedirs(os.path.dirname(ppath), exist_ok=True)
+        with open(ppath, "w", encoding="utf-8") as f:
             json.dump(_wb_print_prefs, f, indent=2, ensure_ascii=False)
     except Exception:
         pass
@@ -5581,7 +5639,7 @@ def _parse_json_str(raw):
 
 def _valid_slot_idx(val):
     iv = _as_int(val)
-    return iv if (iv is not None and 0 <= iv < 4) else None
+    return iv if (iv is not None and 0 <= iv < 8) else None
 
 
 def _extract_printing_slots(project, slice_param=None):
@@ -5633,20 +5691,20 @@ def _extract_filaments(printer, slice_param, mqtt_mcb=None, print_payload=None,
     # Check 1-based channel_no from live stage, print_payload, status_payload, or mqtt_mcb
     if loaded_slot is None and isinstance(_wb_stage_current, dict):
         ch = _as_int((_wb_stage_current.get("params") or {}).get("channel_no"))
-        if ch is not None and 1 <= ch <= 4:
+        if ch is not None and 1 <= ch <= 8:
             loaded_slot = ch - 1
     if loaded_slot is None:
         for payload in (mqtt_mcb, print_payload, status_payload):
             if payload is None:
                 continue
             ch = _as_int(_find([payload], ["channel_no"]))
-            if ch is not None and 1 <= ch <= 4:
+            if ch is not None and 1 <= ch <= 8:
                 loaded_slot = ch - 1
                 break
 
     printing_slots = _extract_printing_slots(project, slice_param) if printing else []
     if printing and not printing_slots and isinstance(_wb_last_started_slots, dict):
-        if _wb_last_started_slots.get("printer_id") == printer.get("id"):
+        if str(_wb_last_started_slots.get("printer_id")) == str(printer.get("id")):
             printing_slots = list(_wb_last_started_slots.get("slots") or [])
 
     # Check if live MQTT multiColorBox/report carries fresher box/slot entries WITH slots
@@ -5659,10 +5717,18 @@ def _extract_filaments(printer, slice_param, mqtt_mcb=None, print_payload=None,
 
     boxes = mqtt_boxes or printer.get("multi_color_box")
     if isinstance(boxes, list) and boxes:
-        box = boxes[0] if isinstance(boxes[0], dict) else {}
-        if loaded_slot is None:
-            loaded_slot = _valid_slot_idx(box.get("loaded_slot"))
-        raw_slots = box.get("slots") or []
+        raw_slots = []
+        for b_idx, b_item in enumerate(boxes[:2]):
+            if not isinstance(b_item, dict):
+                continue
+            if loaded_slot is None:
+                ls = _valid_slot_idx(b_item.get("loaded_slot"))
+                if ls is not None:
+                    loaded_slot = ls if ls >= b_idx * 4 else (b_idx * 4 + ls)
+            b_slots = b_item.get("slots") or []
+            for k_sub in range(4):
+                raw_slots.append(b_slots[k_sub] if k_sub < len(b_slots) and isinstance(b_slots[k_sub], dict) else {})
+        total_slots = max(4, min(8, len(raw_slots)))
         # If cloud omitted ams_box_mapping & loaded_slot, match single/unique extruder_colour RGB to closest loaded spool
         if printing and not printing_slots and isinstance(slice_param, dict):
             ext_cols = slice_param.get("extruder_colour")
@@ -5672,7 +5738,7 @@ def _extract_filaments(printer, slice_param, mqtt_mcb=None, print_payload=None,
                     if not (isinstance(ec, list) and len(ec) >= 3):
                         continue
                     best_i, best_d = None, 999999.0
-                    for s_idx in range(4):
+                    for s_idx in range(total_slots):
                         s_obj = raw_slots[s_idx] if s_idx < len(raw_slots) and isinstance(raw_slots[s_idx], dict) else {}
                         s_rgb = s_obj.get("color")
                         s_st = _as_int(s_obj.get("status"))
@@ -5689,7 +5755,7 @@ def _extract_filaments(printer, slice_param, mqtt_mcb=None, print_payload=None,
             loaded_slot = printing_slots[0]
         slots = []
         now_ts = _now()
-        for idx in range(4):
+        for idx in range(total_slots):
             s = raw_slots[idx] if idx < len(raw_slots) and isinstance(raw_slots[idx], dict) else {}
             rgb = s.get("color")
             if not (isinstance(rgb, list) and len(rgb) >= 3):
@@ -5722,7 +5788,28 @@ def _extract_filaments(printer, slice_param, mqtt_mcb=None, print_payload=None,
                 "active": (loaded_slot == idx) and not empty,
                 "in_job": (idx in printing_slots) and not empty,
             })
-        return {"loaded_slot": loaded_slot, "printing_slots": printing_slots, "slots": slots}
+        ace_boxes = []
+        for b_idx, b_item in enumerate(boxes[:2]):
+            if not isinstance(b_item, dict):
+                continue
+            ds = b_item.get("drying_status") if isinstance(b_item.get("drying_status"), dict) else None
+            b_temp = _metric_float(b_item.get("temp"))
+            has_dryer = (ds is not None) or (b_temp is not None and _as_int(b_item.get("id")) != -1)
+            if has_dryer:
+                d_st = _as_int((ds or {}).get("status")) or 0
+                ace_boxes.append({
+                    "index": b_idx,
+                    "id": _as_int(b_item.get("id")) if _as_int(b_item.get("id")) is not None else b_idx,
+                    "temp": round(b_temp, 1) if b_temp is not None else None,
+                    "has_dryer": True,
+                    "drying": {
+                        "active": d_st == 1,
+                        "target_temp": _as_int((ds or {}).get("target_temp")) or 45,
+                        "duration": _as_int((ds or {}).get("duration")) or 240,
+                        "remain_time": _as_int((ds or {}).get("remain_time")),
+                    },
+                })
+        return {"loaded_slot": loaded_slot, "printing_slots": printing_slots, "slots": slots, "ace_boxes": ace_boxes}
 
     # Fallback from printer.color array
     colors = printer.get("color")
@@ -5742,7 +5829,28 @@ def _extract_filaments(printer, slice_param, mqtt_mcb=None, print_payload=None,
                 "active": (loaded_slot == idx) and not empty,
                 "in_job": (idx in printing_slots) and not empty,
             })
-        return {"loaded_slot": loaded_slot, "printing_slots": printing_slots, "slots": slots}
+        ace_boxes = []
+        for b_idx, b_item in enumerate(boxes[:2]):
+            if not isinstance(b_item, dict):
+                continue
+            ds = b_item.get("drying_status") if isinstance(b_item.get("drying_status"), dict) else None
+            b_temp = _metric_float(b_item.get("temp"))
+            has_dryer = (ds is not None) or (b_temp is not None and _as_int(b_item.get("id")) != -1)
+            if has_dryer:
+                d_st = _as_int((ds or {}).get("status")) or 0
+                ace_boxes.append({
+                    "index": b_idx,
+                    "id": _as_int(b_item.get("id")) if _as_int(b_item.get("id")) is not None else b_idx,
+                    "temp": round(b_temp, 1) if b_temp is not None else None,
+                    "has_dryer": True,
+                    "drying": {
+                        "active": d_st == 1,
+                        "target_temp": _as_int((ds or {}).get("target_temp")) or 45,
+                        "duration": _as_int((ds or {}).get("duration")) or 240,
+                        "remain_time": _as_int((ds or {}).get("remain_time")),
+                    },
+                })
+        return {"loaded_slot": loaded_slot, "printing_slots": printing_slots, "slots": slots, "ace_boxes": ace_boxes}
     return {"loaded_slot": None, "printing_slots": [], "slots": []}
 
 
@@ -5988,18 +6096,18 @@ def wb_set_light(on):
     return True, "Luz da câmera %s." % ("ligada" if on else "desligada")
 
 
-def _get_box_id():
+def _get_box_id(box_index=0):
     with STATE.lock:
         printer = dict(STATE.printer or {})
     boxes = printer.get("multi_color_box")
-    if isinstance(boxes, list) and boxes and isinstance(boxes[0], dict):
-        bid = _as_int(boxes[0].get("id"))
+    if isinstance(boxes, list) and 0 <= box_index < len(boxes) and isinstance(boxes[box_index], dict):
+        bid = _as_int(boxes[box_index].get("id"))
         if bid is not None:
             return bid
-    return 0
+    return int(box_index)
 
 
-def _send_box_order(order_id, box_payload):
+def _send_box_order(order_id, box_payload, box_index=0):
     with STATE.lock:
         printer = dict(STATE.printer or {})
         token = STATE.workbench_token
@@ -6013,9 +6121,9 @@ def _send_box_order(order_id, box_payload):
     if ds is not None and ds != 1:
         return False, "A impressora está offline na Anycubic Cloud."
 
-    box_id = _get_box_id()
-    # Try reported box_id first (e.g. -1 on Kobra X built-in or 0 on ACE), fallback to 0 if rejected
-    candidates = [box_id] if box_id == 0 else [box_id, 0]
+    box_id = _get_box_id(box_index)
+    # Try reported box_id first (e.g. -1 on Kobra X built-in, 0 on ACE 1, 1 on ACE 2), fallback to box_index
+    candidates = [box_id] if box_id == box_index else [box_id, int(box_index)]
     last_err = "Comando rejeitado."
     for bid in candidates:
         item = dict(box_payload)
@@ -6039,14 +6147,17 @@ def _send_box_order(order_id, box_payload):
 
 
 def wb_set_slot(slot_index, rgb, material="PLA"):
-    slot_index = max(0, min(3, int(slot_index)))
+    slot_index = max(0, min(7, int(slot_index)))
+    box_index = slot_index // 4
+    local_idx = slot_index % 4
     if not (isinstance(rgb, list) and len(rgb) >= 3):
         return False, "Cor RGB inválida."
     rgb_clean = [max(0, min(255, int(rgb[0]))), max(0, min(255, int(rgb[1]))), max(0, min(255, int(rgb[2])))]
     material = str(material or "PLA").strip() or "PLA"
     ok, msg = _send_box_order(
         1211,
-        {"slots": [{"color": rgb_clean, "index": slot_index, "type": material}]},
+        {"slots": [{"color": rgb_clean, "index": local_idx, "type": material}]},
+        box_index=box_index,
     )
     if not ok:
         return False, msg
@@ -6059,13 +6170,13 @@ def wb_set_slot(slot_index, rgb, material="PLA"):
         }
         if isinstance(STATE.printer, dict):
             boxes = STATE.printer.get("multi_color_box")
-            if isinstance(boxes, list) and boxes and isinstance(boxes[0], dict):
-                slots = boxes[0].get("slots")
-                if isinstance(slots, list) and slot_index < len(slots) and isinstance(slots[slot_index], dict):
-                    slots[slot_index]["color"] = rgb_clean
-                    slots[slot_index]["type"] = material
-                    if slots[slot_index].get("status") == 4:
-                        slots[slot_index]["status"] = 5
+            if isinstance(boxes, list) and box_index < len(boxes) and isinstance(boxes[box_index], dict):
+                slots = boxes[box_index].get("slots")
+                if isinstance(slots, list) and local_idx < len(slots) and isinstance(slots[local_idx], dict):
+                    slots[local_idx]["color"] = rgb_clean
+                    slots[local_idx]["type"] = material
+                    if slots[local_idx].get("status") == 4:
+                        slots[local_idx]["status"] = 5
     return True, "Canal %d atualizado (%s)." % (slot_index + 1, material)
 
 
@@ -6073,6 +6184,8 @@ def wb_extruder(action, slot_index=0):
     if _print_in_progress():
         return False, "Controle de extrusor bloqueado durante impressão ativa."
     action = str(action or "").lower()
+    box_index = max(0, min(1, int(slot_index or 0) // 4))
+    local_idx = max(0, min(3, int(slot_index or 0) % 4))
     if action == "feed":
         # Try Kobra X native extruder control (order 1261: operate_type=1, move_type=1 extrude) first
         ok1261, _ = _send_wb_order(
@@ -6084,8 +6197,8 @@ def wb_extruder(action, slot_index=0):
         if ok1261:
             return True, "Extrudindo filamento no bico..."
         ftype = 1
-        idx = max(0, min(3, int(slot_index)))
-        label = "Carregando filamento (Canal %d)..." % (idx + 1)
+        idx = local_idx
+        label = "Carregando filamento (Canal %d)..." % (box_index * 4 + local_idx + 1)
     elif action == "retract":
         # Try Kobra X native extruder control (order 1261: operate_type=1, move_type=0 retract) first
         ok1261, _ = _send_wb_order(
@@ -6103,7 +6216,7 @@ def wb_extruder(action, slot_index=0):
         ftype = 3
         idx = -1
         label = "Finalizando operação de filamento..."
-    ok, msg = _send_box_order(1208, {"feed_status": {"slot_index": idx, "type": ftype}})
+    ok, msg = _send_box_order(1208, {"feed_status": {"slot_index": idx, "type": ftype}}, box_index=box_index)
     return (True, label) if ok else (False, msg)
 
 
@@ -6111,6 +6224,10 @@ def wb_extruder(action, slot_index=0):
 # Workbench Extensions: Printer Local / USB (U-Disk) / Cloud File Manager
 # ============================================================================
 _wb_files_lock = threading.Lock()
+def _wb_thumbs_file():
+    return os.path.join(_get_data_dir(), "wb_thumbs.json")
+
+
 _wb_thumbs_path = os.path.join(PLUGIN_DIR, "wb_thumbs.json")
 _wb_thumb_index = {}       # normalized file key -> thumbnail url or data URI
 _wb_thumb_index_ts = 0.0
@@ -6155,8 +6272,9 @@ def _wb_load_thumb_disk_locked():
         return
     _wb_thumb_disk_loaded = True
     try:
-        if os.path.exists(_wb_thumbs_path):
-            with open(_wb_thumbs_path, "r", encoding="utf-8") as fh:
+        tpath = _wb_thumbs_file()
+        if os.path.exists(tpath):
+            with open(tpath, "r", encoding="utf-8") as fh:
                 raw = json.load(fh)
             if isinstance(raw, dict):
                 for k, v in raw.items():
@@ -6179,9 +6297,10 @@ def _wb_remember_thumb(name, thumb, persist=False):
             _wb_thumb_index[k] = t
         if persist:
             try:
+                tpath = _wb_thumbs_file()
                 disk = {}
-                if os.path.exists(_wb_thumbs_path):
-                    with open(_wb_thumbs_path, "r", encoding="utf-8") as fh:
+                if os.path.exists(tpath):
+                    with open(tpath, "r", encoding="utf-8") as fh:
                         loaded = json.load(fh)
                         if isinstance(loaded, dict):
                             disk = loaded
@@ -6190,10 +6309,10 @@ def _wb_remember_thumb(name, thumb, persist=False):
                 if len(disk) > 60:
                     for old_k in list(disk.keys())[:-60]:
                         disk.pop(old_k, None)
-                tmp = _wb_thumbs_path + ".tmp"
+                tmp = tpath + ".tmp"
                 with open(tmp, "w", encoding="utf-8") as fh:
                     json.dump(disk, fh, ensure_ascii=False)
-                os.replace(tmp, _wb_thumbs_path)
+                os.replace(tmp, tpath)
             except Exception:
                 pass
 
@@ -9163,7 +9282,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <button id="btnOpenDiag" type="button" class="btn-sm ghost">MQTT</button>
       </div>
       <div class="row-between">
-        <span class="muted" id="pluginVersionLabel">Workbench v1.5.4</span>
+        <span class="muted" id="pluginVersionLabel">Workbench v1.5.5</span>
         <span class="muted" style="font-size:11px;">Orca Cloud</span>
       </div>
     </div>
@@ -9277,6 +9396,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             </div>
 
             <div id="spoolsGrid" class="spools-grid"></div>
+            <div id="aceDryInfo" class="muted" style="display:none; font-size:11px; padding:0 0 6px;"></div>
 
             <div class="extruder-bar">
               <span class="muted" style="font-size:11px;">Clique no filamento para selecionar</span>
@@ -10118,7 +10238,28 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     } else if (jobNums.length) {
       $("activeSlotLabel").textContent = (jobNums.length === 1 ? "Canal " : "Canais ") + jobNums.join(", ") + " na tarefa";
     } else {
-      $("activeSlotLabel").textContent = "4 canais";
+      $("activeSlotLabel").textContent = slots.length + " canais";
+    }
+    var dryEl = $("aceDryInfo");
+    if (dryEl) {
+      var boxes = Array.isArray(fil.ace_boxes) ? fil.ace_boxes : [];
+      if (!boxes.length) {
+        dryEl.style.display = "none";
+        dryEl.textContent = "";
+      } else {
+        dryEl.textContent = boxes.map(function (b) {
+          var txt = "Secadora ACE Pro " + (b.index + 1) + ": ";
+          if (b.drying && b.drying.active) {
+            txt += "secando " + (b.drying.target_temp || "--") + "°C";
+            if (b.drying.remain_time != null) txt += " · restam " + b.drying.remain_time + " min";
+          } else {
+            txt += "desligada";
+          }
+          if (b.temp != null) txt += " · interior " + b.temp + "°C";
+          return txt;
+        }).join("  |  ");
+        dryEl.style.display = "block";
+      }
     }
   }
 
@@ -11303,7 +11444,144 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     "Forçar atualização da Anycubic Cloud": "Force refresh from Anycubic Cloud",
     "Trocar impressora": "Switch printer",
     "Ver/Imprimir/Excluir arquivos da impressora, pendrive USB e Nuvem": "Browse, print, or delete files on printer, USB drive, and Cloud",
-    "Clique para alternar entre Não salvar na nuvem (temporário, economiza cota 2 GB) e Salvar na nuvem": "Click to toggle between Don't save to cloud (temporary, saves 2 GB quota) and Save to cloud"
+    "Clique para alternar entre Não salvar na nuvem (temporário, economiza cota 2 GB) e Salvar na nuvem": "Click to toggle between Don't save to cloud (temporary, saves 2 GB quota) and Save to cloud",
+    "Câmera desligada. Clique em": "Camera is off. Click",
+    "para abrir o vídeo ao vivo.": "to open the live view.",
+    "Ao selecionar uma placa diferente da última calibrada, o": "When selecting a different build plate from the last calibrated one,",
+    "será ativado automaticamente na próxima impressão.": "will be enabled automatically on the next print.",
+    "Alerta e pausa a impressão ao detectar fim ou ruptura de filamento, evitando impressão vazia.": "Alerts and pauses printing when filament runs out or breaks, preventing air printing.",
+    "Alerta e pausa a impressão ao detectar obstrução anormal do bocal, evitando impressão vazia.": "Alerts and pauses printing when an abnormal nozzle clog is detected, preventing air printing.",
+    "Alimentação automática": "Auto-feed backup",
+    "Aplicar calibração no próximo envio": "Apply calibration on next print",
+    "Aço endurecido": "Hardened steel",
+    "Latão": "Brass",
+    "Cores rápidas": "Quick colors",
+    "Detecção de Espaguete": "Spaghetti Detection",
+    "Detecção de Objetos Estranhos": "Foreign Object Detection",
+    "Detecção de correia": "Belt detection",
+    "Disponível quando parada": "Available when idle",
+    "LeviQ 3.0 mede e compensa desvios da placa de impressão. Ativado automaticamente ao trocar a placa.": "LeviQ 3.0 measures and compensates build plate deviations. Automatically enabled when changing the plate.",
+    "Mede e compensa vibrações mecânicas (Input Shaper) para maior precisão e velocidade.": "Measures and compensates mechanical vibrations (Input Shaper) for higher accuracy and speed.",
+    "Medição ativa de ruído dos motores para reduzir barulho durante a impressão.": "Active motor noise calibration to reduce sound during printing.",
+    "Monitora falhas de extrusão via câmera durante a impressão.": "Monitors extrusion failures via camera during printing.",
+    "Otimiza o controle de temperatura do bocal e da mesa para evitar flutuações.": "Optimizes nozzle and bed temperature control to prevent fluctuations.",
+    "Parar impressão": "Stop print",
+    "Quando o filamento acabar, troca automaticamente para outro slot do mesmo tipo e cor para continuar a impressão.": "When filament runs out, automatically switches to another slot with the same material and color to keep printing.",
+    "Reinicie o OrcaSlicer para ativar a nova versão.": "Restart OrcaSlicer to activate the new version.",
+    "Verifica a mesa antes de iniciar a impressão.": "Checks the build plate before starting the print.",
+    "Alternar idioma (Português / English)": "Switch language (Português / English)",
+    "Atualizar status, filamentos e trabalho da nuvem agora": "Refresh cloud status, filaments, and print job now",
+    "Cabeçote da extrusora": "Extruder toolhead",
+    "Copiar API Key da ponte local 127.0.0.1:5766": "Copy API Key for local bridge 127.0.0.1:5766",
+    "Define se os G-codes enviados ficam salvos na nuvem Anycubic (2 GB) ou se são apagados após uso": "Choose whether uploaded G-codes are kept in Anycubic Cloud (2 GB quota) or deleted after printing",
+    "Movimento manual (Destravar motores)": "Manual motion (Unlock steppers)",
+    "Opções aplicadas ao iniciar impressão de um arquivo salvo": "Options applied when starting a saved file print",
+    "Ver e imprimir arquivos salvos na impressora, USB ou Nuvem": "Browse and print saved files on printer, USB drive, or Cloud",
+    "Verificar atualizações do plugin no GitHub": "Check for plugin updates on GitHub",
+    "Abrindo câmera da impressora...": "Opening printer camera...",
+    "Abrindo câmera...": "Opening camera...",
+    "Conectando à câmera...": "Connecting to camera...",
+    "Entrando no canal Agora...": "Joining Agora channel...",
+    "Estabelecendo transmissão...": "Establishing stream...",
+    "Conexão Agora encerrada.": "Agora connection closed.",
+    "Conexão perdida. Clique em Reconectar.": "Connection lost. Click Reconnect.",
+    "Câmera indisponível.": "Camera unavailable.",
+    "Falha de sinalização.": "Signaling failed.",
+    "Sinalização encerrada.": "Signaling closed.",
+    "Não foi possível abrir o vídeo.": "Could not open video stream.",
+    "Não foi possível iniciar a câmera.": "Could not start camera.",
+    "Não foi possível copiar a chave.": "Could not copy key.",
+    "Feche a câmera no app do celular e tente novamente.": "Close the camera in the mobile app and try again.",
+    "Sem vídeo Agora. Feche a câmera no app do celular e tente novamente.": "No Agora video. Close the camera in the mobile app and try again.",
+    "Sem vídeo. Verifique se a câmera não está aberta no celular.": "No video. Make sure the camera is not open in the mobile app.",
+    "Faça login para controlar.": "Sign in to control.",
+    "Faça login para usar a câmera.": "Sign in to use the camera.",
+    "A ponte local ainda está iniciando.": "Local bridge is still starting.",
+    "Aquecendo": "Heating",
+    "Aquecendo bocal": "Heating nozzle",
+    "Aquecendo mesa": "Heating bed",
+    "Pré-aquecendo": "Preheating",
+    "Compensando vibração": "Compensating vibration",
+    "Varredura de ressonância": "Resonance sweep",
+    "Limpando resíduos": "Cleaning debris",
+    "Iniciando impressão": "Starting print",
+    "Impressão pausada.": "Print paused.",
+    "Envio concluído": "Upload complete",
+    "Reservando espaço na nuvem": "Reserving cloud storage",
+    "Recarga automática": "Auto refill",
+    "Impressora offline": "Printer offline",
+    "Impressora offline na Anycubic Cloud.": "Printer offline on Anycubic Cloud.",
+    "Impressora offline na nuvem.": "Printer offline on cloud.",
+    "Impressora já está imprimindo": "Printer is already printing",
+    "Iniciar impressão deste arquivo": "Start printing this file",
+    "Erro": "Error",
+    "Ociosa": "Idle",
+    "Concluída": "Completed",
+    "Falhou / Parada": "Failed / Stopped",
+    "Pausando...": "Pausing...",
+    "Retomando...": "Resuming...",
+    "Parando...": "Stopping...",
+    "Baixando arquivo": "Downloading file",
+    "Fatiando": "Slicing",
+    "Nivelando mesa": "Leveling bed",
+    "Calibrando fluxo": "Calibrating flow",
+    "Secando filamento": "Drying filament",
+    "Detectando objetos": "Detecting objects",
+    "Resfriando mesa": "Cooling bed",
+    "Resfriando bocal": "Cooling nozzle",
+    "Alimentando filamento": "Feeding filament",
+    "Retraindo filamento": "Retracting filament",
+    "Calibrando offset Z": "Calibrating Z-offset",
+    "Expondo camada": "Exposing layer",
+    "Movendo filamento": "Moving filament",
+    "Movendo eixos": "Moving axes",
+    "Compensando eixo Z": "Z-axis compensation",
+    "Calibrando": "Calibrating",
+    "Preparando impressão": "Preparing print",
+    "Finalizando operação de filamento...": "Finishing filament operation...",
+    "Inativo": "Inactive",
+    "Sem sinal": "Stale",
+    "Conta Anycubic": "Anycubic Account",
+    "Low-Temp / Fria": "Low-Temp / Cool Plate",
+    "PEI Lisa / Transfer": "Smooth / Transfer PEI",
+    "Nenhum dado MQTT recebido ainda.": "No MQTT data received yet.",
+    "Carregando impressoras...": "Loading printers...",
+    "Atualizando dados da Anycubic Cloud...": "Refreshing Anycubic Cloud data...",
+    "Dados atualizados da Anycubic Cloud.": "Data refreshed from Anycubic Cloud.",
+    "Nenhuma impressora selecionada.": "No printer selected.",
+    "Impressão cancelada antes do início.": "Print canceled before start.",
+    "Impressão pendente cancelada.": "Pending print canceled.",
+    "Enviando comando para iniciar impressão...": "Sending start print command...",
+    "Solicitação enviada para a impressora.": "Request sent to printer.",
+    "Configurações salvas.": "Settings saved.",
+    "Nenhuma calibração selecionada.": "No calibration selected.",
+    "Calibração programada para a próxima impressão (impressora ocupada).": "Calibration scheduled for next print (printer busy).",
+    "Assistência de impressão enviada para a Kobra X.": "Print assistance sent to printer.",
+    "Detecção de IA aplicada na Kobra X.": "AI detection applied to printer.",
+    "Movimentação bloqueada durante impressão ativa.": "Axis motion is locked during active print.",
+    "Destravamento bloqueado durante impressão ativa.": "Stepper unlock is locked during active print.",
+    "Controle de extrusor bloqueado durante impressão ativa.": "Extruder control is locked during active print.",
+    "Modo de velocidade só pode ser alterado durante uma impressão.": "Speed mode can only be changed during an active print.",
+    "A impressora está offline na Anycubic Cloud.": "The printer is offline on Anycubic Cloud.",
+    "Faça login na Anycubic Cloud primeiro.": "Sign in to Anycubic Cloud first.",
+    "Nenhuma impressão ativa encontrada nesta impressora.": "No active print found on this printer.",
+    "Nenhuma impressão ativa encontrada.": "No active print found.",
+    "A impressão já está pausada.": "Print is already paused.",
+    "A impressão não está pausada.": "Print is not paused.",
+    "Pausar e retomar só funcionam quando a impressão já começou.": "Pause and resume only work after printing has started.",
+    "A impressora não conseguiu listar os arquivos internos.": "The printer could not list internal files.",
+    "Sem resposta da impressora via MQTT. Verifique se ela está online e tente Atualizar.": "No MQTT response from printer. Check that it is online and click Refresh.",
+    "Nenhum pendrive USB respondeu (verifique se há um USB conectado na impressora).": "No USB drive responded (make sure a USB drive is plugged into the printer).",
+    "Branco": "White",
+    "Preto": "Black",
+    "Verde": "Green",
+    "Laranja": "Orange",
+    "Vermelho": "Red",
+    "Azul": "Blue",
+    "Amarelo": "Yellow",
+    "Dourado": "Gold",
+    "Cinza": "Gray",
+    "Rosa": "Pink"
   };
 
   function translateTextToEn(pt) {
@@ -11312,88 +11590,132 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     if (I18N_EN[trimmed]) return pt.replace(trimmed, I18N_EN[trimmed]);
     var out = trimmed;
     out = out.replace(/^Alvo\\s+/, "Target ");
-    out = out.replace(/Aço End\\./g, "Hardened Steel");
-    out = out.replace(/Aço Inox/g, "Stainless Steel");
-    out = out.replace(/Latão/g, "Brass");
+    out = out.replace(/Aço\\s+end\\.?/gi, "Hardened Steel");
+    out = out.replace(/Aço\\s+Inox/gi, "Stainless Steel");
+    out = out.replace(/Latão/gi, "Brass");
     out = out.replace(/\\(antigo\\)/g, "(stale)");
+    out = out.replace(/^(\\d+) canais$/, "$1 channels");
+    out = out.replace(/^Secadora ACE Pro (\\d+): desligada/, "ACE Pro $1 dryer: off");
+    out = out.replace(/^Secadora ACE Pro (\\d+): secando (\\S+)/, "ACE Pro $1 dryer: drying $2");
+    out = out.replace(/ · restam (\\d+) min/, " · $1 min left");
+    out = out.replace(/ · interior (\\S+)/, " · inside $1");
+    out = out.replace(/\\s+\\|\\s+Secadora ACE Pro (\\d+): desligada/, "  |  ACE Pro $1 dryer: off");
     out = out.replace(/^Editar Canal\\s+(\\d+)$/, "Edit Channel $1");
     out = out.replace(/^Editar Filamento — Canal\\s+(\\d+)$/, "Edit Filament — Channel $1");
+    out = out.replace(/^Canal\\s+(\\d+)\\s+\\(ativo no bico\\)$/, "Channel $1 (active in nozzle)");
+    out = out.replace(/^Canal\\s+(\\d+):\\s+vazio\\s+\\(clique para selecionar\\)$/, "Channel $1: empty (click to select)");
+    out = out.replace(/^Canal\\s+(\\d+):\\s+(.+?)\\s+\\(em uso no bico\\)$/, "Channel $1: $2 (in use at nozzle)");
+    out = out.replace(/^Canal\\s+(\\d+):\\s+(.+?)\\s+\\(na tarefa atual\\)$/, "Channel $1: $2 (in current job)");
+    out = out.replace(/^Canal\\s+(\\d+):\\s+/, "Channel $1: ");
     out = out.replace(/^Canal\\s+(\\d+)\\s+em uso$/, "Channel $1 in use");
     out = out.replace(/^Canais?\\s+([\\d,\\s]+)\\s+na tarefa$/, "Channel(s) $1 in job");
     out = out.replace(/^Canal\\s+(\\d+)$/, "Channel $1");
+    out = out.replace(/^Tempo estimado\\s+(\\d+)\\s+minutos$/, "Estimated time $1 minutes");
+    out = out.replace(/^Placa alterada\\s+\\((.+?)\\)\\s+→\\s+Auto Leveling ativo para a próxima impressão\\.$/, "Build plate changed ($1) → Auto Leveling enabled for next print.");
     out = out.replace(/^(\\d+)\\s+local\\s+·\\s+(\\d+)\\s+nuvem$/, "$1 local · $2 cloud");
     out = out.replace(/^(\\d+)\\s+arquivo\\(s\\)/, "$1 file(s)");
-    out = out.replace(/^há\\s+(\\d+)s$/, "$1s ago");
-    out = out.replace(/^há\\s+(\\d+)m$/, "$1m ago");
+    out = out.replace(/^há\\s+(\\d+)\\s*s$/, "$1s ago");
+    out = out.replace(/^há\\s+(\\d+)\\s*m(?:in)?$/, "$1m ago");
+    out = out.replace(/^há\\s+(\\d+)\\s*h$/, "$1h ago");
     out = out.replace(/^Purgando canal\\s+(\\d+)$/, "Purging channel $1");
     out = out.replace(/^Alimentando canal\\s+(\\d+)$/, "Feeding channel $1");
     out = out.replace(/^Retraindo canal\\s+(\\d+)$/, "Retracting channel $1");
+    out = out.replace(/^Impressão iniciada em\\s+(.+)$/, "Print started on $1");
+    out = out.replace(/^Arquivo excluído:\\s+(.+)$/, "File deleted: $1");
+    out = out.replace(/^Luz da câmera\\s+ligada\\.$/, "Camera light ON.");
+    out = out.replace(/^Luz da câmera\\s+desligada\\.$/, "Camera light OFF.");
+    out = out.replace(/^Parando impressão\\.\\.\\.$/, "Stopping print...");
+    out = out.replace(/^Pausando impressão\\.\\.\\.$/, "Pausing print...");
+    out = out.replace(/^Retomando impressão\\.\\.\\.$/, "Resuming print...");
+    out = out.replace(/^Iniciar impressão de\\s+/, "Start printing ");
+    out = out.replace(/^Excluir permanentemente\\s+/, "Permanently delete ");
     out = out.replace(/^Atualizado para v/, "Updated to v");
     if (out !== trimmed) return pt.replace(trimmed, out);
     return pt;
   }
 
+  var _applyingLang = false;
   function applyDashboardLang(lang) {
-    var isEn = (lang === "en");
-    var btn = $("btnLang");
-    if (btn) btn.textContent = isEn ? "English" : "PT-BR";
-    var searchIn = $("filesSearchInput");
-    if (searchIn) searchIn.placeholder = isEn ? "Filter files by name..." : "Filtrar arquivos por nome...";
-    if ($("signinTitle")) $("signinTitle").textContent = isEn ? "Sign in to Anycubic Cloud" : "Conectar conta Anycubic Cloud";
-    if ($("btnAutoDetectLogin")) $("btnAutoDetectLogin").textContent = isEn ? "Auto-detect (Anycubic Slicer Next)" : "Detectar automaticamente (Anycubic Slicer Next)";
-    if ($("signinSteps")) {
-      $("signinSteps").innerHTML = isEn
-        ? '1. Open <b>Anycubic Slicer Next</b> and sign in to your Anycubic account.<br>2. Click <b>Auto-detect</b> above, or paste your RS256 token below (starts with <code>eyJ...</code>):'
-        : '1. Abra o <b>Anycubic Slicer Next</b> e faça login na sua conta Anycubic.<br>2. Clique em <b>Detectar automaticamente</b> acima, ou cole abaixo o seu token RS256 (começa com <code>eyJ...</code>):';
-    }
-    if ($("quickTokenInput")) $("quickTokenInput").placeholder = isEn ? "Paste RS256 token (eyJ...) or log line here..." : "Cole o token RS256 (eyJ...) ou linha do log aqui...";
-    if ($("btnQuickLogin")) $("btnQuickLogin").textContent = isEn ? "Sign in" : "Entrar";
-    if ($("signinManualSummary")) $("signinManualSummary").textContent = isEn ? "How to find the token manually (Windows / macOS / Linux)?" : "Como encontrar o token manualmente (Windows / macOS / Linux)?";
-    if ($("signinManualBody")) {
-      var macCmd = "grep -rhoE &#39;eyJhbGciOiJSUzI1NiIs[A-Za-z0-9_-]+\\\\.[A-Za-z0-9_-]+\\\\.[A-Za-z0-9_-]+&#39; ~/Library/Application\\\\ Support/AnycubicSlicerNext/log/ | tail -n 1 | pbcopy";
-      $("signinManualBody").innerHTML = isEn
-        ? '<b>Windows:</b> search for <code>eyJhbGciOiJSUzI1NiIs</code> inside <code>%APPDATA%\\\\AnycubicSlicerNext\\\\log\\\\</code> (<code>.log</code> or <code>.log.0</code> files).<br><b>macOS (v2.0.0.7+):</b> open Terminal after signing in to Anycubic Slicer Next and run:<br><code style="display:block; margin:4px 0; padding:5px 7px; background:var(--surface-2); border-radius:5px; user-select:all; word-break:break-all;">' + macCmd + '</code>Then paste (Cmd+V) above and click <b>Sign in</b>.'
-        : '<b>Windows:</b> procure por <code>eyJhbGciOiJSUzI1NiIs</code> nos logs em <code>%APPDATA%\\\\AnycubicSlicerNext\\\\log\\\\</code> (arquivos <code>.log</code> ou <code>.log.0</code>).<br><b>macOS (v2.0.0.7+):</b> abra o Terminal após logar no Anycubic Slicer Next e execute:<br><code style="display:block; margin:4px 0; padding:5px 7px; background:var(--surface-2); border-radius:5px; user-select:all; word-break:break-all;">' + macCmd + '</code>Depois é só colar (Cmd+V) no campo acima e clicar em <b>Entrar</b>.';
-    }
-    var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null, false);
-    var node;
-    while ((node = walker.nextNode())) {
-      var parent = node.parentElement;
-      if (!parent) continue;
-      var tag = parent.tagName;
-      if (tag === "SCRIPT" || tag === "STYLE" || tag === "PRE" || parent.id === "btnLang" || parent.id === "loginState" || parent.id === "devCn" || parent.id === "printerModel" || (parent.closest && parent.closest("#signinBlock"))) continue;
-      var cur = node.nodeValue || "";
-      if (!cur.trim()) continue;
-      if (isEn) {
-        if (node._i18nLastEn !== cur) {
-          node._i18nPt = cur;
-        }
-        var en = translateTextToEn(node._i18nPt || cur);
-        if (en !== cur) {
-          node.nodeValue = en;
-          node._i18nLastEn = en;
-        }
-      } else if (node._i18nPt && node._i18nLastEn === cur) {
-        node.nodeValue = node._i18nPt;
-        node._i18nLastEn = null;
+    if (_applyingLang) return;
+    _applyingLang = true;
+    try {
+      var isEn = (lang === "en");
+      var btn = $("btnLang");
+      if (btn) btn.textContent = isEn ? "English" : "PT-BR";
+      var searchIn = $("filesSearchInput");
+      if (searchIn) searchIn.placeholder = isEn ? "Filter files by name..." : "Filtrar arquivos por nome...";
+      if ($("signinTitle")) $("signinTitle").textContent = isEn ? "Sign in to Anycubic Cloud" : "Conectar conta Anycubic Cloud";
+      if ($("btnAutoDetectLogin")) $("btnAutoDetectLogin").textContent = isEn ? "Auto-detect (Anycubic Slicer Next)" : "Detectar automaticamente (Anycubic Slicer Next)";
+      if ($("signinSteps")) {
+        $("signinSteps").innerHTML = isEn
+          ? '1. Open <b>Anycubic Slicer Next</b> and sign in to your Anycubic account.<br>2. Click <b>Auto-detect</b> above, or paste your RS256 token below (starts with <code>eyJ...</code>):'
+          : '1. Abra o <b>Anycubic Slicer Next</b> e faça login na sua conta Anycubic.<br>2. Clique em <b>Detectar automaticamente</b> acima, ou cole abaixo o seu token RS256 (começa com <code>eyJ...</code>):';
       }
-    }
-    document.querySelectorAll("[title]").forEach(function (el) {
-      if (el.id === "file") return;
-      var t = el.getAttribute("title") || "";
-      if (!t.trim()) return;
-      if (isEn) {
-        if (el._i18nTitleLastEn !== t) el._i18nTitlePt = t;
-        var tEn = translateTextToEn(el._i18nTitlePt || t);
-        if (tEn !== t) {
-          el.setAttribute("title", tEn);
-          el._i18nTitleLastEn = tEn;
-        }
-      } else if (el._i18nTitlePt && el._i18nTitleLastEn === t) {
-        el.setAttribute("title", el._i18nTitlePt);
-        el._i18nTitleLastEn = null;
+      if ($("quickTokenInput")) $("quickTokenInput").placeholder = isEn ? "Paste RS256 token (eyJ...) or log line here..." : "Cole o token RS256 (eyJ...) ou linha do log aqui...";
+      if ($("btnQuickLogin")) $("btnQuickLogin").textContent = isEn ? "Sign in" : "Entrar";
+      if ($("signinManualSummary")) $("signinManualSummary").textContent = isEn ? "How to find the token manually (Windows / macOS / Linux)?" : "Como encontrar o token manualmente (Windows / macOS / Linux)?";
+      if ($("signinManualBody")) {
+        var macCmd = "grep -rhoE &#39;eyJhbGciOiJSUzI1NiIs[A-Za-z0-9_-]+\\\\.[A-Za-z0-9_-]+\\\\.[A-Za-z0-9_-]+&#39; ~/Library/Application\\\\ Support/AnycubicSlicerNext/log/ | tail -n 1 | pbcopy";
+        $("signinManualBody").innerHTML = isEn
+          ? '<b>Windows:</b> search for <code>eyJhbGciOiJSUzI1NiIs</code> inside <code>%APPDATA%\\\\AnycubicSlicerNext\\\\log\\\\</code> (<code>.log</code> or <code>.log.0</code> files).<br><b>macOS (v2.0.0.7+):</b> open Terminal after signing in to Anycubic Slicer Next and run:<br><code style="display:block; margin:4px 0; padding:5px 7px; background:var(--surface-2); border-radius:5px; user-select:all; word-break:break-all;">' + macCmd + '</code>Then paste (Cmd+V) above and click <b>Sign in</b>.'
+          : '<b>Windows:</b> procure por <code>eyJhbGciOiJSUzI1NiIs</code> nos logs em <code>%APPDATA%\\\\AnycubicSlicerNext\\\\log\\\\</code> (arquivos <code>.log</code> ou <code>.log.0</code>).<br><b>macOS (v2.0.0.7+):</b> abra o Terminal após logar no Anycubic Slicer Next e execute:<br><code style="display:block; margin:4px 0; padding:5px 7px; background:var(--surface-2); border-radius:5px; user-select:all; word-break:break-all;">' + macCmd + '</code>Depois é só colar (Cmd+V) no campo acima e clicar em <b>Entrar</b>.';
       }
+      var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null, false);
+      var node;
+      while ((node = walker.nextNode())) {
+        var parent = node.parentElement;
+        if (!parent) continue;
+        var tag = parent.tagName;
+        var cur = node.nodeValue || "";
+        if (!cur.trim()) continue;
+        if (tag === "SCRIPT" || tag === "STYLE" || tag === "PRE" || parent.id === "btnLang" || parent.id === "devCn" || parent.id === "printerModel" || (parent.id === "loginState" && cur.indexOf("@") >= 0) || (parent.closest && parent.closest("#signinBlock"))) continue;
+        if (isEn) {
+          if (node._i18nLastEn !== cur) {
+            node._i18nPt = cur;
+          }
+          var en = translateTextToEn(node._i18nPt || cur);
+          if (en !== cur) {
+            node.nodeValue = en;
+            node._i18nLastEn = en;
+          }
+        } else if (node._i18nPt && node._i18nLastEn === cur) {
+          node.nodeValue = node._i18nPt;
+          node._i18nLastEn = null;
+        }
+      }
+      document.querySelectorAll("[title]").forEach(function (el) {
+        if (el.id === "file") return;
+        var t = el.getAttribute("title") || "";
+        if (!t.trim()) return;
+        if (isEn) {
+          if (el._i18nTitleLastEn !== t) el._i18nTitlePt = t;
+          var tEn = translateTextToEn(el._i18nTitlePt || t);
+          if (tEn !== t) {
+            el.setAttribute("title", tEn);
+            el._i18nTitleLastEn = tEn;
+          }
+        } else if (el._i18nTitlePt && el._i18nTitleLastEn === t) {
+          el.setAttribute("title", el._i18nTitlePt);
+          el._i18nTitleLastEn = null;
+        }
+      });
+    } finally {
+      _applyingLang = false;
+    }
+  }
+
+  // Live DOM observer so modals, notices, theme toggles, and spool clicks translate immediately
+  if (typeof MutationObserver !== "undefined") {
+    var _langRaf = false;
+    var _langObs = new MutationObserver(function () {
+      if (_applyingLang || currentLang !== "en" || _langRaf) return;
+      _langRaf = true;
+      requestAnimationFrame(function () {
+        _langRaf = false;
+        applyDashboardLang(currentLang);
+      });
     });
+    _langObs.observe(document.body, { childList: true, characterData: true, subtree: true });
   }
 
   if ($("btnLang")) {
@@ -11966,7 +12288,9 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
 
     var strip = document.getElementById("printerStrip");
     strip.innerHTML = "";
-    for (var sIdx = 0; sIdx < 4; sIdx++) {
+    var hasAms = (pr.has_ams !== false) && (slots.length > 0 || PAYLOAD.has_ams !== false);
+    var slotCount = hasAms ? Math.max(4, slots.length) : 0;
+    for (var sIdx = 0; sIdx < slotCount; sIdx++) {
       var sl = slots[sIdx] || { index: sIdx, number: sIdx + 1, empty: true, material: "Vazio", rgb: null };
       var el = document.createElement("span");
       el.className = "mini-slot" + (sl.empty ? " empty" : "");
@@ -11982,6 +12306,13 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
     selects = [];
     var grid = document.getElementById("mapGrid");
     grid.innerHTML = "";
+    if (!hasAms) {
+      var extNote = document.createElement("div");
+      extNote.style.cssText = "grid-column: 1 / -1; padding: 8px 10px; border-radius: 6px; background: var(--surface); border: 1px solid var(--border); color: var(--fg-muted); font-size: 12px;";
+      extNote.textContent = "Carretel externo (sem ACE Pro conectado nesta impressora)";
+      grid.appendChild(extNote);
+      return;
+    }
     fils.forEach(function (f, i) {
       var card = document.createElement("div");
       card.className = "map-card";
@@ -11997,7 +12328,7 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
       bot.className = "map-bottom";
 
       var sel = document.createElement("select");
-      for (var k = 0; k < 4; k++) {
+      for (var k = 0; k < slotCount; k++) {
         var sl = slots[k] || { index: k, number: k + 1, empty: true, material: "Vazio", rgb: null };
         var opt = document.createElement("option");
         opt.value = String(k);
@@ -12008,7 +12339,7 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
         }
         sel.appendChild(opt);
       }
-      var defSlot = (i < suggested.length) ? suggested[i] : Math.min(3, f.paint_index || 0);
+      var defSlot = (i < suggested.length) ? suggested[i] : Math.min(slotCount - 1, f.paint_index || 0);
       sel.value = String(defSlot);
 
       function syncSlotColor() {
@@ -12067,7 +12398,8 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
       "Cancelar": "Cancel",
       "Iniciar impressão": "Start Print",
       "Tempo:": "Time:",
-      "Filamento:": "Filament:"
+      "Filamento:": "Filament:",
+      "Carretel externo (sem ACE Pro conectado nesta impressora)": "External spool (no ACE Pro connected on this printer)"
     };
     function applyStartPrintEn() {
       var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null, false);
@@ -12346,25 +12678,29 @@ def _show_start_print_dialog(pending, page=None):
         p_slots = (_extract_filaments(pr, {}) or {}).get("slots") or []
         p_online = pr.get("device_status") == 1
         p_busy = _print_in_progress(pr, projects=all_projects) if p_online else False
+        p_has_ams = bool(pr.get("multi_color_box") or pr.get("color") or p_slots)
         printers_payload.append({
             "id": pr.get("id"),
-            "name": pr.get("name") or "Anycubic Kobra X",
+            "name": pr.get("name") or pr.get("model") or "Anycubic Printer",
             "model": pr.get("model") or "",
             "online": p_online,
             "busy": p_busy,
+            "has_ams": p_has_ams,
             "slots": p_slots,
-            "suggested": _suggest_slot_mapping(gcode_fils, p_slots),
+            "suggested": _suggest_slot_mapping(gcode_fils, p_slots) if p_has_ams else [],
         })
     if not printers_payload and printer.get("id"):
         p_online = printer.get("device_status") == 1
+        p_has_ams = bool(printer.get("multi_color_box") or printer.get("color") or printer_slots)
         printers_payload.append({
             "id": printer.get("id"),
-            "name": printer.get("name") or "Anycubic Kobra X",
+            "name": printer.get("name") or printer.get("model") or "Anycubic Printer",
             "model": printer.get("model") or "",
             "online": p_online,
             "busy": _print_in_progress(printer, projects=all_projects) if p_online else False,
+            "has_ams": p_has_ams,
             "slots": printer_slots,
-            "suggested": suggested,
+            "suggested": suggested if p_has_ams else [],
         })
 
     default_pid = pending.get("printer_id") or printer.get("id")
@@ -12434,15 +12770,20 @@ def _show_start_print_dialog(pending, page=None):
             _notify_page()
             return
 
-        # Persist confirm_before_print & save_to_cloud preferences
-        if "confirm_before_print" in res or "save_to_cloud" in res:
-            _get_wb_print_prefs()
-            with _wb_prefs_lock:
-                if "confirm_before_print" in res:
-                    _wb_print_prefs["confirm_before_print"] = bool(res["confirm_before_print"])
-                if "save_to_cloud" in res:
-                    _wb_print_prefs["save_to_cloud"] = bool(res["save_to_cloud"])
-                _save_wb_print_prefs_locked()
+        # Persist all pre-print & modal preferences immediately on submit
+        _get_wb_print_prefs()
+        with _wb_prefs_lock:
+            for k in (
+                "auto_leveling",
+                "vibration_compensation",
+                "camera_timelapse",
+                "flow_calibration",
+                "confirm_before_print",
+                "save_to_cloud",
+            ):
+                if k in res:
+                    _wb_print_prefs[k] = bool(res[k])
+            _save_wb_print_prefs_locked()
 
         STATE.clear_pending_print()
         STATE.set_notice("Enviando comando para iniciar impressão...")
@@ -12545,6 +12886,8 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
     # ---- page messages -----------------------------------------------------
 
     def on_message(self, data):
+        global _active_page_ref
+        _active_page_ref = self
         if isinstance(data, str):
             try:
                 data = json.loads(data)
@@ -12592,16 +12935,23 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
 
         if kind == "wb_autodetect_login":
             def _auto_detect_worker():
+                is_en = str(_get_wb_print_prefs().get("language") or "pt") == "en"
                 tok = _find_anycubic_log_token()
                 if not tok:
                     STATE.set_notice(
+                        "Token not found in Anycubic Slicer Next logs. Open Anycubic Slicer Next, sign in, and try again (or paste the token in the box)."
+                        if is_en else
                         "Token não encontrado nos logs do Anycubic Slicer Next. Abra o Anycubic Slicer Next, faça login e tente novamente (ou cole o token no campo).",
                         error=True,
                         persistent=True,
                     )
                     self._post_status()
                     return
-                STATE.set_notice("Token detectado! Conectando à Anycubic Cloud...")
+                STATE.set_notice(
+                    "Token detected! Signing in to Anycubic Cloud..."
+                    if is_en else
+                    "Token detectado! Conectando à Anycubic Cloud..."
+                )
                 self._post_status()
                 login_async(tok)
             threading.Thread(target=_auto_detect_worker, name="anycubic-autodetect-login", daemon=True).start()
@@ -12610,7 +12960,8 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
         if kind == "wb_login_token":
             tok = str(data.get("token") or "").strip()
             if tok:
-                STATE.set_notice("Conectando à Anycubic Cloud...")
+                is_en = str(_get_wb_print_prefs().get("language") or "pt") == "en"
+                STATE.set_notice("Signing in to Anycubic Cloud..." if is_en else "Conectando à Anycubic Cloud...")
                 self._post_status()
                 login_async(tok)
             return
@@ -12710,7 +13061,7 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
                         except Exception:
                             pass
                         for item in get_printers():
-                            if item.get("id") == wanted:
+                            if item.get("id") is not None and wanted is not None and str(item.get("id")) == str(wanted):
                                 select_printer(item)
                                 break
                         projects = get_projects()
@@ -13084,20 +13435,60 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
             pass
         self._post_status()
 
+    def _read_page_config(self) -> dict:
+        try:
+            raw = self.get_config()
+            if isinstance(raw, dict):
+                return dict(raw)
+            parsed = json.loads(raw or "{}")
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+
+    def _write_page_config(self, config: dict) -> bool:
+        try:
+            self.save_config(json.dumps(config))
+            return True
+        except TypeError:
+            try:
+                self.save_config(config)
+                return True
+            except Exception:
+                return False
+        except Exception:
+            return False
+
     def _sync_config_token(self):
-        """Keep the Config tab in step with the cached session, and exchange a token if signed out."""
-        # Another process (or a fresh sign-in) may have rewritten state.json.
+        """Keep the Config tab and persistent OrcaSlicer cap_config in sync with
+        STATE and wb_prefs so Orca Cloud updates never lose login or preferences.
+        """
+        global _wb_prefs_dirty_for_config, _wb_prefs_loaded_from_disk
+        prev_storage = _resolved_storage_dir
+        cur_storage = _get_data_dir()
         reloaded = False
         try:
-            reloaded = STATE.reload_if_changed()
+            if prev_storage is None and cur_storage != PLUGIN_DIR:
+                STATE._load()
+                reloaded = True
+            elif STATE.reload_if_changed():
+                reloaded = True
             if reloaded:
                 self._config_synced = False
         except Exception:
             pass
-        try:
-            config = json.loads(self.get_config() or "{}")
-        except Exception:
-            config = {}
+
+        config = self._read_page_config()
+
+        # Restore wb_prefs from OrcaSlicer's persistent cap_config after a plugin update
+        _get_wb_print_prefs()
+        saved_prefs = config.get("wb_prefs")
+        if not _wb_prefs_loaded_from_disk and isinstance(saved_prefs, dict) and saved_prefs:
+            with _wb_prefs_lock:
+                for k in _wb_print_prefs:
+                    if k in saved_prefs:
+                        _wb_print_prefs[k] = saved_prefs[k]
+                _save_wb_print_prefs_locked()
+                _wb_prefs_dirty_for_config = False
 
         watch_dir = config.get("watch_dir")
         if isinstance(watch_dir, str):
@@ -13109,23 +13500,43 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
                 STATE.save()
                 request_watch_refresh(force=True)
 
+        # If state.json was wiped by an Orca Cloud update, restore active session & printer from cap_config
+        if not STATE.is_logged_in():
+            saved_wb_tok = str(config.get("workbench_token") or "").strip()
+            saved_exp = _as_int(config.get("token_exp")) or 0
+            if saved_wb_tok and (saved_exp == 0 or _now() < saved_exp - 60):
+                with STATE.lock:
+                    STATE.workbench_token = saved_wb_tok
+                    STATE.token_exp = saved_exp
+                    STATE.email = str(config.get("email") or STATE.email or "")
+                    STATE.rs256_token = str(config.get("rs256_token") or STATE.rs256_token or "")
+                    if not STATE.printer and isinstance(config.get("printer"), dict) and config["printer"].get("id"):
+                        STATE.printer = dict(config["printer"])
+                STATE.save()
+                reloaded = True
+
         if STATE.is_logged_in():
-            if not self._config_synced:
+            with STATE.lock:
+                if not STATE.printer and isinstance(config.get("printer"), dict) and config["printer"].get("id"):
+                    STATE.printer = dict(config["printer"])
+                    reloaded = True
+            if not self._config_synced or _wb_prefs_dirty_for_config:
                 self._config_synced = True
+                _wb_prefs_dirty_for_config = False
                 self._update_config_after_login()
             if reloaded:
                 auto_setup_async()
             return
 
+        if _wb_prefs_dirty_for_config:
+            _wb_prefs_dirty_for_config = False
+            config["wb_prefs"] = dict(_wb_print_prefs or {})
+            self._write_page_config(config)
+
         self._config_synced = False
-        # The cloud rejected our session (or token expired and we have no RS256 to re-login).
-        # Update the Config tab so it stops saying "Signed in as ...".
         if config.get("logged_in"):
             config["logged_in"] = False
-            try:
-                self.save_config(json.dumps(config))
-            except Exception:
-                pass
+            self._write_page_config(config)
 
         token = (config.get("rs256_token") or "").strip()
         if not token:
@@ -13135,27 +13546,13 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
         with STATE.lock:
             if STATE.failed_token_sha == token_sha:
                 return
-            # Remember the attempt so the 2-second poll does not hammer the API.
             STATE.failed_token_sha = token_sha
         STATE.save()
         login_async(token)
 
     def _sync_bridge_key(self):
-        """Keep the bridge API key stable across plugin updates.
-
-        The key lives in state.json inside the plugin folder, which is replaced
-        on reinstall, so it is mirrored into OrcaSlicer's per-plugin config
-        (kept for the whole subscription) and taken from there when the state
-        file is gone. The generated value is written back to both places so the
-        dashboard, the bridge and the printer profile always agree.
-        """
-        try:
-            raw = self.get_config()
-            config = dict(raw) if isinstance(raw, dict) else json.loads(raw or "{}")
-            if not isinstance(config, dict):
-                config = {}
-        except Exception:
-            config = {}
+        """Keep the bridge API key stable across plugin updates."""
+        config = self._read_page_config()
         stored = str(config.get("bridge_api_key") or "").strip()
         with STATE.lock:
             current = STATE.bridge_api_key
@@ -13167,10 +13564,7 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
             STATE.save()
         if key != stored:
             config["bridge_api_key"] = key
-            try:
-                self.save_config(json.dumps(config))
-            except Exception:
-                pass
+            self._write_page_config(config)
         with BRIDGE.lock:
             server = BRIDGE.server
         if server is not None and getattr(server, "api_key", "") != key:
@@ -13178,19 +13572,33 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
 
     def _update_config_after_login(self):
         with STATE.lock:
-            email = STATE.email
-        try:
-            config = json.loads(self.get_config() or "{}")
-        except Exception:
-            config = {}
-        if config.get("email") == email and config.get("logged_in") is True:
-            return
-        config["email"] = email
-        config["logged_in"] = True
-        try:
-            self.save_config(json.dumps(config))
-        except Exception:
-            pass
+            email = STATE.email or ""
+            rs256 = STATE.rs256_token or ""
+            wb_tok = STATE.workbench_token or ""
+            tok_exp = STATE.token_exp or 0
+            printer = dict(STATE.printer) if isinstance(STATE.printer, dict) and STATE.printer.get("id") else None
+        prefs_snap = dict(_wb_print_prefs) if isinstance(_wb_print_prefs, dict) else {}
+        config = self._read_page_config()
+        changed = False
+        desired = {
+            "email": email,
+            "logged_in": True,
+        }
+        if rs256:
+            desired["rs256_token"] = rs256
+        if wb_tok:
+            desired["workbench_token"] = wb_tok
+            desired["token_exp"] = tok_exp
+        if printer is not None:
+            desired["printer"] = printer
+        if prefs_snap:
+            desired["wb_prefs"] = prefs_snap
+        for k, v in desired.items():
+            if config.get(k) != v:
+                config[k] = v
+                changed = True
+        if changed:
+            self._write_page_config(config)
 
     # ---- lifecycle ---------------------------------------------------------
 

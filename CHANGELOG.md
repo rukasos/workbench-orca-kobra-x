@@ -1,8 +1,15 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.5.4** em `2026-12-05`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.5.5** em `2026-12-05`).
 
 ---
+
+## [1.5.5] - 2026-12-05
+- Login, impressora e preferencias (ex.: Nivelamento da mesa) agora persistem entre atualizacoes do Orca Cloud (plugin_data + espelho no config nativo do OrcaSlicer).
+- Traducao English completa: observador de DOM ao vivo (modais, avisos, cliques), tooltips, etapas de impressao, mensagens do backend e +90 padroes.
+- Multi-impressoras e multi-modelos: ate 8 canais (2x ACE Pro), edicao de cor/material dos canais 5-8 na 2a unidade, impressoras sem ACE (carretel externo) nao recebem use_ams, estado isolado por impressora, 40 tarefas recentes.
+- Secadora ACE Pro: exibicao somente leitura (status, alvo, tempo restante, temperatura interna) quando a impressora reporta drying_status; some em impressoras sem ACE (ex.: Kobra X). Controle de secagem fica fora desta versao por falta de protocolo verificado.
+- Correcoes: erro de aspas JS que travava Verificando conta, auditoria de bugs (get_config retornando dict, comparacao de id, _active_page_ref).
 
 ## [1.5.4] — 2026-12-05
 - **Tradução completa para English no painel, tooltips e janela Start Print:**

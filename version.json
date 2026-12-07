@@ -1,6 +1,6 @@
 {
     "version":  "1.5.5",
-    "sha256":  "2120ba2f2ef2f15ebb3e97dd53923efc122c6ddcbb4bb6444ca9f23fa06919bf",
-    "updated_at":  "2026-12-07T21:03:50Z",
-    "notes":  "Add Canva cover banner and showcase slides"
+    "sha256":  "667d2e9663cead044de56cfd745feca8a3c1b80418f5241aba509e06668a84fb",
+    "updated_at":  "2026-12-07T21:07:21Z",
+    "notes":  "Fix EN translations for Target temperature and dynamic print stages"
 }

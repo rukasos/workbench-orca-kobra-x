@@ -11731,6 +11731,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     "Faça login para controlar.": "Sign in to control.",
     "Faça login para usar a câmera.": "Sign in to use the camera.",
     "A ponte local ainda está iniciando.": "Local bridge is still starting.",
+    "Alvo": "Target",
+    "Em andamento": "In progress",
     "Aquecendo": "Heating",
     "Aquecendo bocal": "Heating nozzle",
     "Aquecendo mesa": "Heating bed",
@@ -11855,6 +11857,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     out = out.replace(/^Purgando canal\\s+(\\d+)$/, "Purging channel $1");
     out = out.replace(/^Alimentando canal\\s+(\\d+)$/, "Feeding channel $1");
     out = out.replace(/^Retraindo canal\\s+(\\d+)$/, "Retracting channel $1");
+    out = out.replace(/^Alimentando ACE\\s+(\\d+)\\s*·\\s*Canal\\s+(\\d+)$/, "Feeding ACE $1 · Channel $2");
+    out = out.replace(/^Retraindo ACE\\s+(\\d+)\\s*·\\s*Canal\\s+(\\d+)$/, "Retracting ACE $1 · Channel $2");
+    out = out.replace(/^Aquecendo bocal\\s*\\((.+)\\)$/, "Heating nozzle ($1)");
+    out = out.replace(/^Resfriando bocal\\s*\\((.+)\\)$/, "Cooling nozzle ($1)");
+    out = out.replace(/^Aquecendo mesa\\s*\\((.+)\\)$/, "Heating bed ($1)");
+    out = out.replace(/^Resfriando mesa\\s*\\((.+)\\)$/, "Cooling bed ($1)");
+    out = out.replace(/^Secando filamento\\s*\\((.+)\\)$/, "Drying filament ($1)");
     out = out.replace(/^Impressão iniciada em\\s+(.+)$/, "Print started on $1");
     out = out.replace(/^Arquivo excluído:\\s+(.+)$/, "File deleted: $1");
     out = out.replace(/^Luz da câmera\\s+ligada\\.$/, "Camera light ON.");

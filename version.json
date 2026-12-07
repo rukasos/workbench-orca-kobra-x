@@ -1,6 +1,6 @@
 {
     "version":  "1.5.5",
     "sha256":  "2120ba2f2ef2f15ebb3e97dd53923efc122c6ddcbb4bb6444ca9f23fa06919bf",
-    "updated_at":  "2026-12-06T03:50:24Z",
-    "notes":  "Fan 0-100 slider, 100pct English translations, persistent login and preferences, multi-printer 8-channel ACE Pro support"
+    "updated_at":  "2026-12-07T21:03:50Z",
+    "notes":  "Add Canva cover banner and showcase slides"
 }

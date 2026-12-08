@@ -1,6 +1,6 @@
 {
-    "version":  "1.5.5",
-    "sha256":  "667d2e9663cead044de56cfd745feca8a3c1b80418f5241aba509e06668a84fb",
-    "updated_at":  "2026-12-07T21:07:21Z",
-    "notes":  "Fix EN translations for Target temperature and dynamic print stages"
+    "version":  "1.5.6",
+    "sha256":  "f940311dc467cbdcd1813590c5c4b90e087622ff371714f07806e140021d7a41",
+    "updated_at":  "2026-12-08T15:33:32Z",
+    "notes":  "Correções de tradução"
 }

@@ -1,6 +1,6 @@
 {
-    "version":  "1.5.6",
-    "sha256":  "f940311dc467cbdcd1813590c5c4b90e087622ff371714f07806e140021d7a41",
-    "updated_at":  "2026-12-08T15:33:32Z",
-    "notes":  "Correções de tradução"
+    "version":  "1.5.7",
+    "sha256":  "0a8a88276f9fd990d53226842bb7a91db1a43ffe47598a41eee0419a0a5700a8",
+    "updated_at":  "2026-12-08T21:55:25Z",
+    "notes":  "Correção nos nomes das placas e sincronização da barra lateral"
 }

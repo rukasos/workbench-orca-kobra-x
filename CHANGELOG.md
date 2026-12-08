@@ -4,6 +4,11 @@ Histórico completo da criação e evolução do plugin **Anycubic Cloud Workben
 
 ---
 
+## [1.5.7] — 2026-12-08
+- **Correção nas placas de impressão (barra lateral e modal):**
+  - Padronizados os nomes das 3 placas no modal *Configurações da mesa aquecida* para **`PEI Texturizada`**, **`Low-Temp / Fria`** e **`PEI Lisa / Transfer`** (com tradução automática para inglês quando o idioma está em `English`).
+  - Corrigido o comportamento em que o `bed_type`/`nozzle_label` do preview da tarefa na nuvem sobrescrevia a placa/bico configurados pelo usuário na barra lateral.
+
 ## [1.5.6] — 2026-12-08
 - **Correções de tradução (PT-BR ↔ English):**
   - Corrigido o rótulo de temperatura alvo do bocal e da mesa (`Alvo 215°C` / `Alvo 65°C` → `Target 215°C` / `Target 65°C`) quando o idioma está em inglês.

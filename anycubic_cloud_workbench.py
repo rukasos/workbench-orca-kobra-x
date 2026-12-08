@@ -195,7 +195,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.5.6"
+PLUGIN_VERSION = "1.5.7"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -9909,17 +9909,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <button type="button" class="plate-card" data-plate="Textured PEI Plate">
           <span class="check-badge">✓</span>
           <div class="plate-visual textured"></div>
-          <span class="plate-name">Textured PEI Build Plate</span>
+          <span class="plate-name">PEI Texturizada</span>
         </button>
         <button type="button" class="plate-card" data-plate="Cool Plate">
           <span class="check-badge">✓</span>
           <div class="plate-visual cool"></div>
-          <span class="plate-name">Low-Temp Build Plate</span>
+          <span class="plate-name">Low-Temp / Fria</span>
         </button>
         <button type="button" class="plate-card" data-plate="Smooth PEI Plate">
           <span class="check-badge">✓</span>
           <div class="plate-visual smooth"></div>
-          <span class="plate-name">Smooth Plate / Transfer Plate</span>
+          <span class="plate-name">PEI Lisa / Transfer</span>
         </button>
       </div>
       <div class="muted" style="font-size:11.5px;">Ao selecionar uma placa diferente da última calibrada, o <b>Auto Leveling</b> será ativado automaticamente na próxima impressão.</div>
@@ -10819,8 +10819,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     set("devUsage", usageParts.length ? usageParts.join(" · ") : "-");
 
     var prev = d.job_preview || {};
-    if (prev.bed_type) set("devBedType", prev.bed_type);
-    if (prev.nozzle_label) set("devNozzle", prev.nozzle_label);
+    if (prev.bed_type && !(d.print_prefs && d.print_prefs.plate_label)) set("devBedType", prev.bed_type);
+    if (prev.nozzle_label && !(d.print_prefs && d.print_prefs.nozzle_label)) set("devNozzle", prev.nozzle_label);
 
     // 3D Model Thumbnail
     var imgUrl = prev.img || "";

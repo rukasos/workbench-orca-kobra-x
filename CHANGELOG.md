@@ -4,6 +4,11 @@ Histórico completo da criação e evolução do plugin **Anycubic Cloud Workben
 
 ---
 
+## [1.5.6] — 2026-12-08
+- **Correções de tradução (PT-BR ↔ English):**
+  - Corrigido o rótulo de temperatura alvo do bocal e da mesa (`Alvo 215°C` / `Alvo 65°C` → `Target 215°C` / `Target 65°C`) quando o idioma está em inglês.
+  - Traduzidas as etapas dinâmicas ao iniciar a impressão com temperatura ou canal (`Aquecendo bocal (...)`, `Resfriando bocal (...)`, `Aquecendo mesa (...)`, `Resfriando mesa (...)`, `Secando filamento (...)`, `Alimentando/Retraindo ACE X · Canal Y` e `Em andamento`).
+
 ## [1.5.5] — 2026-12-05
 - **Controle preciso de Ventoinha (0% a 100%):** adicionado slider contínuo (`0–100%`) acompanhado de campo numérico e botão **Definir / Set** (mantendo os atalhos `0%`, `50%`, `100%`).
 - **Persistência entre atualizações do Orca Cloud:** login, impressora selecionada e preferências (incluindo *Nivelamento da mesa* no modal *Iniciar impressão*) agora ficam salvos em `plugin_data` e espelhados no `config.json` nativo do OrcaSlicer.

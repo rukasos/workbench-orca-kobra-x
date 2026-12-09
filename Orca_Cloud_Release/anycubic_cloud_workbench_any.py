@@ -5380,6 +5380,7 @@ PLATE_LABELS = {
     "Textured PEI Plate": "PEI Texturizada",
     "Cool Plate": "Low-Temp / Fria",
     "Smooth PEI Plate": "PEI Lisa / Transfer",
+    "High Temp Plate": "Placa Lisa / Alta Temp.",
 }
 
 
@@ -5429,6 +5430,27 @@ def _get_wb_print_prefs():
     return out
 
 
+def _sync_plate_from_printer(printer, payloads):
+    """Sync active build plate from printer cloud hotbed_settings.material (1=Textured, 2=Smooth/HighTemp, 3=Cool)."""
+    hb = None
+    if isinstance(printer, dict):
+        hb = printer.get("hotbed_settings")
+    if not isinstance(hb, dict):
+        hb = one(["hotbed_settings"], payloads)
+    if isinstance(hb, dict) and hb.get("material") in (1, 2, 3, "1", "2", "3"):
+        mat = int(hb.get("material"))
+        rev_map = {1: "Textured PEI Plate", 2: "Smooth PEI Plate", 3: "Cool Plate"}
+        detected = rev_map.get(mat)
+        if detected:
+            prefs = _get_wb_print_prefs()
+            if prefs.get("plate_type") != detected:
+                with _wb_prefs_lock:
+                    _wb_print_prefs["plate_type"] = detected
+                    _wb_print_prefs["last_calibrated_plate"] = detected
+                    _save_wb_print_prefs_locked()
+    return _get_wb_print_prefs()
+
+
 def _save_wb_print_prefs_locked():
     global _wb_prefs_dirty_for_config, _wb_prefs_loaded_from_disk
     _wb_prefs_dirty_for_config = True
@@ -5464,7 +5486,7 @@ def wb_set_print_prefs(payload):
         if plate_type is not None and plate_type in PLATE_LABELS:
             old_plate = _wb_print_prefs.get("plate_type")
             _wb_print_prefs["plate_type"] = plate_type
-            plate_map = {"Textured PEI Plate": 1, "Smooth PEI Plate": 2, "Cool Plate": 3}
+            plate_map = {"Textured PEI Plate": 1, "Smooth PEI Plate": 2, "High Temp Plate": 2, "Cool Plate": 3}
             plate_material_val = plate_map.get(plate_type, 1)
             if plate_type != _wb_print_prefs.get("last_calibrated_plate") and plate_type != old_plate:
                 _wb_print_prefs["auto_leveling"] = True
@@ -7176,7 +7198,7 @@ def build_status():
             "speed_mode": _as_int(one(["print_speed_mode"], payloads)) or _wb_speed_mode,
             "fan_pct": _as_int(one(["fan_speed_pct", "fan_speed"], payloads)) if one(["fan_speed_pct", "fan_speed"], payloads) is not None else _wb_fan_pct,
         },
-        "print_prefs": _get_wb_print_prefs(),
+        "print_prefs": _sync_plate_from_printer(printer, payloads),
         "printer_files": _get_wb_files_snapshot(printer.get("id")),
         "updater": updater_status(),
         "raw": raw,

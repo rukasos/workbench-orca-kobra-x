@@ -4823,8 +4823,13 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         if not expected:
             return True
         provided = str(self.headers.get("X-Api-Key", "") or "").strip()
+        derived = _derive_bridge_api_key()
         try:
-            return hmac.compare_digest(provided, expected)
+            if hmac.compare_digest(provided, expected):
+                return True
+            if derived and hmac.compare_digest(provided, derived):
+                return True
+            return False
         except TypeError:
             return False
 

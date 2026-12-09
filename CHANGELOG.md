@@ -4,6 +4,21 @@ Histórico completo da criação e evolução do plugin **Anycubic Cloud Workben
 
 ---
 
+## [1.5.8] — 2026-12-09
+### Português (PT-BR)
+- **Sincronização automática da placa de impressão com a impressora:**
+  - O plugin agora lê `hotbed_settings.material` diretamente do status da impressora na nuvem (`1 = PEI Texturizada`, `2 = PEI Lisa / Alta Temp.`, `3 = Low-Temp / Fria`) e atualiza automaticamente a placa exibida na barra lateral quando você troca a placa direto na máquina.
+  - Adicionado suporte a `"High Temp Plate"` em `PLATE_LABELS` e no mapeamento de placas.
+- **Conversor MakerWorld → Anycubic (`v1.0.0`):**
+  - Adicionado suporte automático ao **Modo Claro** (`@media (prefers-color-scheme: light)`) do OrcaSlicer.
+
+### English
+- **Automatic build plate sync from printer:**
+  - The plugin now reads `hotbed_settings.material` directly from the printer cloud status (`1 = Textured PEI Plate`, `2 = Smooth / High-Temp PEI Plate`, `3 = Cool Plate`) and automatically updates the sidebar plate label when changed on the machine.
+  - Added `"High Temp Plate"` support to `PLATE_LABELS` and `plate_map`.
+- **MakerWorld → Anycubic Converter (`v1.0.0`):**
+  - Added automatic **Light Mode** (`@media (prefers-color-scheme: light)`) support for OrcaSlicer.
+
 ## [1.5.7] — 2026-12-08
 - **Correção nas placas de impressão (barra lateral e modal):**
   - Padronizados os nomes das 3 placas no modal *Configurações da mesa aquecida* para **`PEI Texturizada`**, **`Low-Temp / Fria`** e **`PEI Lisa / Transfer`** (com tradução automática para inglês quando o idioma está em `English`).

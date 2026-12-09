@@ -16,6 +16,15 @@ Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-
   - `_sync_plate_from_printer()` now reads `hotbed_settings.material` (`1 = Textured PEI Plate`, `2 = Smooth PEI Plate`, `3 = Cool Plate`) directly from the Kobra X status and updates `plate_type` and `last_calibrated_plate` automatically without triggering Auto Leveling.
   - Added **`Start Auto Leveling after switching (uncheck if already calibrated on machine)`** checkbox in the Build Plate modal: checked by default when selecting a different plate, and can be unchecked if already calibrated.
 
+## [1.5.9] — 2026-12-09
+### Português (PT-BR)
+- **Correção da API Key com múltiplas impressoras:**
+  - `_authorized()` agora aceita tanto a `bridge_api_key` salva no `config.json` quanto a chave derivada determinística da máquina (`_derive_bridge_api_key()`), evitando erro de API key inválida ao abrir o OrcaSlicer ou alternar entre perfis de duas impressoras.
+
+### English
+- **Multi-printer API Key fix:**
+  - `_authorized()` now accepts both the `bridge_api_key` saved in `config.json` and the deterministic machine-derived key (`_derive_bridge_api_key()`), preventing invalid API key prompts when switching between multiple printer profiles in OrcaSlicer.
+
 ## [1.5.8] — 2026-12-09
 ### Português (PT-BR)
 - **Sincronização automática da placa de impressão com a impressora:**

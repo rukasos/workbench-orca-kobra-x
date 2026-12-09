@@ -195,7 +195,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.5.8"
+PLUGIN_VERSION = "1.5.9"
 
 # Updates are managed natively by OrcaSlicer Plugin Hub (Orca Cloud).
 def updater_status() -> dict:
@@ -9324,7 +9324,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <button id="btnOpenDiag" type="button" class="btn-sm ghost">MQTT</button>
       </div>
       <div class="row-between">
-        <span class="muted" id="pluginVersionLabel">Workbench v1.5.8</span>
+        <span class="muted" id="pluginVersionLabel">Workbench v1.5.9</span>
         <span class="muted" style="font-size:11px;">Orca Cloud</span>
       </div>
     </div>

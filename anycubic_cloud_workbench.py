@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.5.5"
+# version = "1.5.9"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -195,7 +195,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.5.7"
+PLUGIN_VERSION = "1.5.9"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -5610,9 +5610,13 @@ def wb_set_print_prefs(payload):
             _wb_print_prefs["plate_type"] = plate_type
             plate_map = {"Textured PEI Plate": 1, "Smooth PEI Plate": 2, "Cool Plate": 3}
             plate_material_val = plate_map.get(plate_type, 1)
-            if plate_type != _wb_print_prefs.get("last_calibrated_plate") and plate_type != old_plate:
+            want_auto = bool(payload.get("run_auto_level", False))
+            if want_auto and plate_type != _wb_print_prefs.get("last_calibrated_plate") and plate_type != old_plate:
                 _wb_print_prefs["auto_leveling"] = True
                 auto_triggered = True
+            elif not want_auto:
+                # User confirmed plate is already calibrated on the machine
+                _wb_print_prefs["last_calibrated_plate"] = plate_type
         if payload.get("nozzle_id") is not None:
             nid = str(payload["nozzle_id"])
             _wb_print_prefs["nozzle_id"] = nid
@@ -6913,6 +6917,32 @@ def wb_delete_saved_file(source, filename="", file_id=None, filepath=""):
     return True, "Arquivo excluído: %s" % fname
 
 
+def _sync_plate_from_printer(printer, status_payload):
+    """Sync build plate from printer's reported hotbed_settings.material (1=Textured, 2=Smooth, 3=Cool)."""
+    sources = []
+    if isinstance(status_payload, dict):
+        sources.append(status_payload)
+    if isinstance(printer, dict):
+        param = printer.get("parameter")
+        if isinstance(param, dict):
+            sources.append(param)
+    hb = _find(sources, ["hotbed_settings"]) if sources else None
+    mat = None
+    if isinstance(hb, dict):
+        mat = _as_int(hb.get("material"))
+    if mat is None and sources:
+        mat = _as_int(_find(sources, ["hotbed_material", "bed_material"]))
+    rev_map = {1: "Textured PEI Plate", 2: "Smooth PEI Plate", 3: "Cool Plate"}
+    detected = rev_map.get(mat)
+    if detected:
+        _get_wb_print_prefs()
+        with _wb_prefs_lock:
+            if _wb_print_prefs.get("plate_type") != detected:
+                _wb_print_prefs["plate_type"] = detected
+                _wb_print_prefs["last_calibrated_plate"] = detected
+                _save_wb_print_prefs_locked()
+
+
 def build_status():
     with STATE.lock:
         printer = dict(STATE.printer or {})
@@ -6958,6 +6988,7 @@ def build_status():
     # report when it is fresh, otherwise cloud project evidence that shows work
     # that has started and not finished. A stale cached printer snapshot that
     # still says "busy" must not put a job on the dashboard.
+    _sync_plate_from_printer(printer, status_payload)
     printing = _print_in_progress(printer)
     if printing:
         job_active = True
@@ -9922,7 +9953,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <span class="plate-name">PEI Lisa / Transfer</span>
         </button>
       </div>
-      <div class="muted" style="font-size:11.5px;">Ao selecionar uma placa diferente da última calibrada, o <b>Auto Leveling</b> será ativado automaticamente na próxima impressão.</div>
+      <label class="remember-chk" style="margin-top:4px;">
+        <input id="chkPlateAutoLevel" type="checkbox">
+        <span>Iniciar Auto Leveling após trocar (desmarque se já está calibrada na máquina)</span>
+      </label>
     </div>
     <div class="modal-foot">
       <button id="plateModalCancel" type="button" class="btn-sm">Cancelar</button>
@@ -11215,6 +11249,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   // Modal: Placa de impressão
   $("btnOpenPlate").onclick = function () {
     pendingPlate = lastPrefs.plate_type || "Textured PEI Plate";
+    if ($("chkPlateAutoLevel")) $("chkPlateAutoLevel").checked = false;
     document.querySelectorAll("#plateCards .plate-card").forEach(function (c) {
       c.classList.toggle("selected", c.getAttribute("data-plate") === pendingPlate);
     });
@@ -11223,6 +11258,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   document.querySelectorAll("#plateCards .plate-card").forEach(function (c) {
     c.onclick = function () {
       pendingPlate = c.getAttribute("data-plate");
+      if ($("chkPlateAutoLevel")) {
+        $("chkPlateAutoLevel").checked = (pendingPlate !== (lastPrefs.plate_type || "Textured PEI Plate"));
+      }
       document.querySelectorAll("#plateCards .plate-card").forEach(function (x) {
         x.classList.toggle("selected", x === c);
       });
@@ -11231,7 +11269,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   $("plateModalClose").onclick = function () { closeModal("plateModal"); };
   $("plateModalCancel").onclick = function () { closeModal("plateModal"); };
   $("btnSavePlate").onclick = function () {
-    B.postMessage({ type: "wb_set_print_prefs", _section: "plate", plate_type: pendingPlate });
+    B.postMessage({
+      type: "wb_set_print_prefs",
+      _section: "plate",
+      plate_type: pendingPlate,
+      run_auto_level: !!($("chkPlateAutoLevel") && $("chkPlateAutoLevel").checked)
+    });
     closeModal("plateModal");
   };
 

@@ -1,8 +1,20 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.5.5** em `2026-12-05`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.5.9** em `2026-12-09`).  
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.5.9** (`2026-12-09`).
 
 ---
+
+## [1.5.9] — 2026-12-09
+### Português (PT-BR)
+- **Sincronização real da placa sem calibração forçada:**
+  - `_sync_plate_from_printer()` agora lê `hotbed_settings.material` (`1 = PEI Texturizada`, `2 = PEI Lisa / Transfer`, `3 = Low-Temp / Fria`) direto do status da Kobra X e atualiza `plate_type` e `last_calibrated_plate` automaticamente sem disparar Auto Leveling.
+  - Adicionado checkbox **`Iniciar Auto Leveling após trocar (desmarque se já está calibrada na máquina)`** no modal de placa: vem marcado por padrão ao selecionar uma placa diferente, podendo ser desmarcado caso a placa já esteja calibrada na máquina.
+
+### English
+- **Real build plate sync without forced calibration:**
+  - `_sync_plate_from_printer()` now reads `hotbed_settings.material` (`1 = Textured PEI Plate`, `2 = Smooth PEI Plate`, `3 = Cool Plate`) directly from the Kobra X status and updates `plate_type` and `last_calibrated_plate` automatically without triggering Auto Leveling.
+  - Added **`Start Auto Leveling after switching (uncheck if already calibrated on machine)`** checkbox in the Build Plate modal: checked by default when selecting a different plate, and can be unchecked if already calibrated.
 
 ## [1.5.8] — 2026-12-09
 ### Português (PT-BR)

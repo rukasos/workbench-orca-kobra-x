@@ -195,7 +195,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.5.9"
+PLUGIN_VERSION = "1.5.10"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -2554,7 +2554,8 @@ def select_printer(printer: dict):
                 "is_printing", "machine_mac", "version", "parameter",
                 "last_update_time", "reason", "ready_status",
                 "multi_color_box", "color", "description",
-                "print_totaltime", "print_count", "material_used"):
+                "print_totaltime", "print_count", "material_used",
+                "hotbed_settings", "hardware_settings"):
         if key in printer:
             keep[key] = printer[key]
     with STATE.lock:
@@ -4967,8 +4968,13 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         if not expected:
             return True
         provided = str(self.headers.get("X-Api-Key", "") or "").strip()
+        derived = _derive_bridge_api_key()
         try:
-            return hmac.compare_digest(provided, expected)
+            if hmac.compare_digest(provided, expected):
+                return True
+            if derived and hmac.compare_digest(provided, derived):
+                return True
+            return False
         except TypeError:
             return False
 
@@ -5524,6 +5530,7 @@ PLATE_LABELS = {
     "Textured PEI Plate": "PEI Texturizada",
     "Cool Plate": "Low-Temp / Fria",
     "Smooth PEI Plate": "PEI Lisa / Transfer",
+    "High Temp Plate": "Placa Lisa / Alta Temp.",
 }
 
 
@@ -5551,23 +5558,58 @@ def _default_wb_print_prefs():
     }
 
 
+_PRINTER_HW_KEYS = ("plate_type", "last_calibrated_plate", "nozzle_id", "nozzle_label")
+
+
+def _current_printer_id():
+    with STATE.lock:
+        pr = STATE.printer or {}
+        pid = pr.get("id")
+    return str(pid).strip() if pid is not None else ""
+
+
+def _set_wb_hw_pref_locked(pid, updates):
+    """Store per-printer hardware prefs (plate/nozzle) isolated by printer ID."""
+    if pid:
+        pp_map = _wb_print_prefs.setdefault("per_printer", {})
+        entry = pp_map.setdefault(pid, {})
+        for k, v in updates.items():
+            entry[k] = v
+    else:
+        for k, v in updates.items():
+            _wb_print_prefs[k] = v
+
+
 def _get_wb_print_prefs():
     global _wb_print_prefs, _wb_prefs_loaded_from_disk
+    pid = _current_printer_id()
     with _wb_prefs_lock:
         if _wb_print_prefs is None:
             prefs = _default_wb_print_prefs()
+            prefs["per_printer"] = {}
             try:
                 ppath = _wb_prefs_path()
                 if os.path.exists(ppath):
                     with open(ppath, "r", encoding="utf-8") as f:
                         loaded = json.load(f)
                     if isinstance(loaded, dict):
-                        prefs.update({k: loaded[k] for k in prefs if k in loaded})
+                        prefs.update({k: loaded[k] for k in prefs if k != "per_printer" and k in loaded})
+                        if isinstance(loaded.get("per_printer"), dict):
+                            prefs["per_printer"] = {
+                                str(k): dict(v) for k, v in loaded["per_printer"].items()
+                                if isinstance(v, dict)
+                            }
                         _wb_prefs_loaded_from_disk = True
             except Exception:
                 pass
             _wb_print_prefs = prefs
-        out = dict(_wb_print_prefs)
+        out = {k: v for k, v in _wb_print_prefs.items() if k != "per_printer"}
+        if pid:
+            entry = (_wb_print_prefs.get("per_printer") or {}).get(pid)
+            if isinstance(entry, dict):
+                for k in _PRINTER_HW_KEYS:
+                    if k in entry:
+                        out[k] = entry[k]
     out["plate_label"] = PLATE_LABELS.get(out.get("plate_type"), out.get("plate_type") or "PEI Texturizada")
     out["plate_changed"] = out.get("plate_type") != out.get("last_calibrated_plate")
     return out
@@ -5588,38 +5630,41 @@ def _save_wb_print_prefs_locked():
 
 def _on_print_started_prefs():
     prefs = _get_wb_print_prefs()
+    pid = _current_printer_id()
     if prefs.get("auto_leveling"):
         with _wb_prefs_lock:
-            _wb_print_prefs["last_calibrated_plate"] = _wb_print_prefs.get("plate_type", "Textured PEI Plate")
+            _set_wb_hw_pref_locked(pid, {"last_calibrated_plate": prefs.get("plate_type", "Textured PEI Plate")})
             _save_wb_print_prefs_locked()
 
 
 def wb_set_print_prefs(payload):
-    _get_wb_print_prefs()
+    cur_before = _get_wb_print_prefs()
     if not isinstance(payload, dict):
         return False, "Dados inválidos."
+    pid = _current_printer_id()
     section = str(payload.get("_section") or "")
     auto_triggered = False
     auto_feed_changed = None
     plate_material_val = None
     nozzle_hw_val = None
     with _wb_prefs_lock:
+        hw_updates = {}
         plate_type = payload.get("plate_type")
         if plate_type is not None and plate_type in PLATE_LABELS:
-            old_plate = _wb_print_prefs.get("plate_type")
-            _wb_print_prefs["plate_type"] = plate_type
-            plate_map = {"Textured PEI Plate": 1, "Smooth PEI Plate": 2, "Cool Plate": 3}
+            old_plate = cur_before.get("plate_type")
+            hw_updates["plate_type"] = plate_type
+            plate_map = {"Textured PEI Plate": 1, "Smooth PEI Plate": 2, "High Temp Plate": 2, "Cool Plate": 3}
             plate_material_val = plate_map.get(plate_type, 1)
             want_auto = bool(payload.get("run_auto_level", False))
-            if want_auto and plate_type != _wb_print_prefs.get("last_calibrated_plate") and plate_type != old_plate:
+            if want_auto and plate_type != cur_before.get("last_calibrated_plate") and plate_type != old_plate:
                 _wb_print_prefs["auto_leveling"] = True
                 auto_triggered = True
             elif not want_auto:
                 # User confirmed plate is already calibrated on the machine
-                _wb_print_prefs["last_calibrated_plate"] = plate_type
+                hw_updates["last_calibrated_plate"] = plate_type
         if payload.get("nozzle_id") is not None:
             nid = str(payload["nozzle_id"])
-            _wb_print_prefs["nozzle_id"] = nid
+            hw_updates["nozzle_id"] = nid
             # Parse diameter & material (1=brass, 2=hardened steel)
             parts = nid.split("_")
             try:
@@ -5629,7 +5674,9 @@ def wb_set_print_prefs(payload):
             mat = 2 if ("hardened" in nid or "steel" in nid) else 1
             nozzle_hw_val = {"diameter": diam, "material": mat}
         if payload.get("nozzle_label") is not None:
-            _wb_print_prefs["nozzle_label"] = str(payload["nozzle_label"])
+            hw_updates["nozzle_label"] = str(payload["nozzle_label"])
+        if hw_updates:
+            _set_wb_hw_pref_locked(pid, hw_updates)
         if payload.get("language") is not None:
             lang_val = str(payload["language"]).strip().lower()
             if lang_val in ("pt", "en"):
@@ -5649,7 +5696,11 @@ def wb_set_print_prefs(payload):
                 _wb_print_prefs[bk] = new_val
         _save_wb_print_prefs_locked()
         prefs_snap = dict(_wb_print_prefs)
-        cur_plate = PLATE_LABELS.get(_wb_print_prefs["plate_type"], _wb_print_prefs["plate_type"])
+        if pid:
+            entry = (_wb_print_prefs.get("per_printer") or {}).get(pid)
+            if isinstance(entry, dict):
+                prefs_snap.update({k: entry[k] for k in _PRINTER_HW_KEYS if k in entry})
+        cur_plate = PLATE_LABELS.get(prefs_snap.get("plate_type"), prefs_snap.get("plate_type"))
 
     if section == "language":
         lang_now = prefs_snap.get("language", "pt")
@@ -5741,7 +5792,7 @@ def wb_set_print_prefs(payload):
             )
             if ok_lvl:
                 with _wb_prefs_lock:
-                    _wb_print_prefs["last_calibrated_plate"] = prefs_snap.get("plate_type")
+                    _set_wb_hw_pref_locked(pid, {"last_calibrated_plate": prefs_snap.get("plate_type")})
                     _save_wb_print_prefs_locked()
                 return True, "Placa alterada para %s e Auto Leveling iniciado na Kobra X!" % cur_plate
         if ok_p:
@@ -5758,9 +5809,10 @@ def wb_set_print_prefs(payload):
             use_project=False,
             str_order_id=False,
         )
+        cur_nozzle = prefs_snap.get("nozzle_label") or "0.4mm Aço end."
         if ok_n:
-            return True, "Bico atualizado na Kobra X: %s." % _wb_print_prefs.get("nozzle_label")
-        return True, "Bico salvo localmente: %s (nuvem: %s)." % (_wb_print_prefs.get("nozzle_label"), msg_n)
+            return True, "Bico atualizado na Kobra X: %s." % cur_nozzle
+        return True, "Bico salvo localmente: %s (nuvem: %s)." % (cur_nozzle, msg_n)
 
     # Fallback auto_feed push if changed outside section
     if auto_feed_changed is not None:
@@ -6935,11 +6987,14 @@ def _sync_plate_from_printer(printer, status_payload):
     rev_map = {1: "Textured PEI Plate", 2: "Smooth PEI Plate", 3: "Cool Plate"}
     detected = rev_map.get(mat)
     if detected:
-        _get_wb_print_prefs()
-        with _wb_prefs_lock:
-            if _wb_print_prefs.get("plate_type") != detected:
-                _wb_print_prefs["plate_type"] = detected
-                _wb_print_prefs["last_calibrated_plate"] = detected
+        pid = str((printer or {}).get("id") or _current_printer_id()).strip()
+        cur_prefs = _get_wb_print_prefs()
+        if cur_prefs.get("plate_type") != detected:
+            with _wb_prefs_lock:
+                _set_wb_hw_pref_locked(pid, {
+                    "plate_type": detected,
+                    "last_calibrated_plate": detected,
+                })
                 _save_wb_print_prefs_locked()
 
 

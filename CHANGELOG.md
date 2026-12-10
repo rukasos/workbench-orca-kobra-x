@@ -1,9 +1,20 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.5.9** em `2026-12-09`).  
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.5.9** (`2026-12-09`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.5.10** em `2026-12-09`).  
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.5.10** (`2026-12-09`).
 
 ---
+
+## [1.5.10] — 2026-12-09
+### Português (PT-BR)
+- **Placa de impressão e bico independentes por máquina:**
+  - `plate_type`, `last_calibrated_plate`, `nozzle_id` e `nozzle_label` agora ficam salvos individualmente por impressora (`per_printer[printer_id]` em `wb_prefs.json`). Trocar a placa na **ZERO2** para **PEI Lisa** não altera mais a placa **PEI Texturizada** configurada na **ZERO1**.
+  - Adicionados `hotbed_settings` e `hardware_settings` ao objeto mantido em `select_printer()`.
+
+### English
+- **Per-printer build plate and nozzle persistence:**
+  - `plate_type`, `last_calibrated_plate`, `nozzle_id`, and `nozzle_label` are now stored per printer ID (`per_printer[printer_id]` in `wb_prefs.json`). Changing the build plate on one machine no longer overwrites the other machine's plate or nozzle setting.
+  - Preserved `hotbed_settings` and `hardware_settings` in `select_printer()`.
 
 ## [1.5.9] — 2026-12-09
 ### Português (PT-BR)

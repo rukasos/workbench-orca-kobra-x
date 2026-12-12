@@ -1,9 +1,20 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.3** em `2026-12-11`).  
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.3** (`2026-12-11`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.4** em `2026-12-11`).  
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.4** (`2026-12-11`).
 
 ---
+
+## [1.6.4] — 2026-12-11
+### Português (PT-BR)
+- **Correção do travamento do OrcaSlicer ao abrir/atualizar "Pular peças" em Inglês:**
+  - Desconectado o `MutationObserver` (`_langObs.disconnect()`) durante `applyDashboardLang()` para impedir loop infinito de tradução quando o modal `Skip objects on plate` cria elementos SVG/DOM no modo `English`.
+  - Incluído `skipObjectsModal` em `closeAllModals()`, adicionado fechamento ao clicar fora do modal e otimizada a consulta de peças (`timeout=5s`, sem `get_projects` redundante).
+
+### English
+- **Fixed OrcaSlicer freeze when opening/refreshing "Skip objects" in English mode:**
+  - Disconnected `MutationObserver` (`_langObs.disconnect()`) during `applyDashboardLang()` to prevent a microtask/rAF translation loop when the `Skip objects on plate` modal updates SVG/DOM nodes.
+  - Added `skipObjectsModal` to `closeAllModals()`, added backdrop click-to-close, and optimized object query timeouts.
 
 ## [1.6.3] — 2026-12-11
 ### Português (PT-BR)

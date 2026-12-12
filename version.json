@@ -1,6 +1,6 @@
 {
-    "version":  "1.6.3",
-    "sha256":  "4d9b1edf241dd03bb6da671b1aaf1f9ab8149256e4d35bedfa875fd26e1e36dd",
-    "updated_at":  "2026-12-12T03:35:48Z",
-    "notes":  "v1.6.3 - Skip Objects modal stability \u0026 Cloud print object detection fallback"
+    "version":  "1.6.4",
+    "sha256":  "0d37237509dc26819de190539598fafc702d766c6a536942acc26024f5e53631",
+    "updated_at":  "2026-12-12T03:53:47Z",
+    "notes":  "v1.6.4 - Fix OrcaSlicer freeze when opening/refreshing Skip Objects in English mode"
 }

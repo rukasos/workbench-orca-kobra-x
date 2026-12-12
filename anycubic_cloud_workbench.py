@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.6.3"
+# version = "1.6.4"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -198,7 +198,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.6.3"
+PLUGIN_VERSION = "1.6.4"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -7244,9 +7244,9 @@ def _wb_query_skip_objects_impl():
     if not pid:
         return False, "Selecione uma impressora primeiro."
 
-    if not project or not project.get("gcode_id"):
+    if not project or (not project.get("gcode_id") and not project.get("file_id") and not project.get("gcode_name")):
         try:
-            projects = get_projects(limit=10)
+            projects = get_projects(limit=5)
             active = find_active_project(projects, pid)
             if active:
                 project = active
@@ -7303,7 +7303,7 @@ def _wb_query_skip_objects_impl():
 
     if gcode_id and not cached_objs:
         try:
-            resp = _http_json("GET", "%s?id=%s" % (GCODE_INFO_PATH, gcode_id), None, token=token, timeout=10)
+            resp = _http_json("GET", "%s?id=%s" % (GCODE_INFO_PATH, gcode_id), None, token=token, timeout=5)
             if resp.get("code") == 1 and isinstance(resp.get("data"), dict):
                 names, excl = _extract_plate_objects(resp["data"])
                 pimg = str(resp["data"].get("img") or resp["data"].get("image_id") or "")
@@ -10854,7 +10854,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   function openModal(id) { $(id).classList.add("open"); }
   function closeModal(id) { $(id).classList.remove("open"); }
   function closeAllModals() {
-    ["slotModal", "diagModal", "assistModal", "aiModal", "calibModal", "plateModal", "nozzleModal", "filesModal"].forEach(closeModal);
+    ["slotModal", "diagModal", "assistModal", "aiModal", "calibModal", "plateModal", "nozzleModal", "filesModal", "skipObjectsModal"].forEach(closeModal);
   }
   function openDiagModal() { openModal("diagModal"); }
   function closeDiagModal() { closeModal("diagModal"); }
@@ -12306,6 +12306,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   if ($("btnSkipObjects")) $("btnSkipObjects").onclick = openSkipObjectsModal;
   if ($("skipModalClose")) $("skipModalClose").onclick = function () { closeModal("skipObjectsModal"); };
+  if ($("skipObjectsModal")) $("skipObjectsModal").onclick = function (e) {
+    if (e.target === this) closeModal("skipObjectsModal");
+  };
   if ($("btnSkipRefresh")) $("btnSkipRefresh").onclick = function () {
     var b = $("btnSkipRefresh");
     if (b) {
@@ -12717,9 +12720,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   var _applyingLang = false;
+  var _langObs = null;
   function applyDashboardLang(lang) {
     if (_applyingLang) return;
     _applyingLang = true;
+    if (_langObs) { try { _langObs.disconnect(); } catch (e) {} }
     try {
       var isEn = (lang === "en");
       var btn = $("btnLang");
@@ -12783,13 +12788,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       });
     } finally {
       _applyingLang = false;
+      if (_langObs && document.body) {
+        try { _langObs.observe(document.body, { childList: true, characterData: true, subtree: true }); } catch (e) {}
+      }
     }
   }
 
   // Live DOM observer so modals, notices, theme toggles, and spool clicks translate immediately
   if (typeof MutationObserver !== "undefined") {
     var _langRaf = false;
-    var _langObs = new MutationObserver(function () {
+    _langObs = new MutationObserver(function () {
       if (_applyingLang || currentLang !== "en" || _langRaf) return;
       _langRaf = true;
       requestAnimationFrame(function () {

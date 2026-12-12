@@ -1,9 +1,16 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.0** em `2026-12-11`).  
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.0** (`2026-12-11`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.1** em `2026-12-11`).  
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.1** (`2026-12-11`).
 
 ---
+
+## [1.6.1] — 2026-12-11
+### Português (PT-BR)
+- **Correção crítica (`build_status`):** corrigido `NameError: name 'pid' is not defined` introduzido na v1.6.0 que impedia o envio do status inicial (travando a tela em *"Verificando conta..."*), além de ajustar o rótulo bilíngue do botão no modal de Pular Peças.
+
+### English
+- **Hotfix (`build_status`):** fixed `NameError: name 'pid' is not defined` introduced in v1.6.0 that blocked the initial status payload (leaving the dashboard stuck on *"Checking account..."*), and fixed the bilingual button label in the Skip Objects modal.
 
 ## [1.6.0] — 2026-12-11
 ### Português (PT-BR)

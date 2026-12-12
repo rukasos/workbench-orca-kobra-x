@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.6.0"
+# version = "1.6.1"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -198,7 +198,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.6.0"
+PLUGIN_VERSION = "1.6.1"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -7622,7 +7622,7 @@ def build_status():
             "can_resume": can_control and job_paused,
             "can_stop": can_control,
             "can_skip": bool(job_active and online and not control_busy),
-            "skip": _wb_get_skip_snapshot(pid, project.get("id") if project else None),
+            "skip": _wb_get_skip_snapshot(printer.get("id"), project.get("id") if project else None),
         },
         "watch": {
             "dir": watch["path"],
@@ -11931,7 +11931,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     var btn = $("btnSkipSelected");
     if (!btn) return;
     btn.disabled = count === 0;
-    var lbl = (typeof translateText === "function") ? translateText("Pular selecionadas") : "Pular selecionadas";
+    var lbl = currentLang === "en" ? "Skip selected" : "Pular selecionadas";
     btn.textContent = count > 0 ? (lbl + " (" + count + ")") : lbl;
   }
 

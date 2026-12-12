@@ -1,6 +1,6 @@
 {
-    "version":  "1.6.0",
-    "sha256":  "40faf3d8366c780f002f2a77cdef60f5bcb3357ce7febc027db43579dd03b849",
-    "updated_at":  "2026-12-12T02:26:54Z",
-    "notes":  "v1.6.0 - Skip individual objects on plate (order_id 1238 + MQTT query_obj)"
+    "version":  "1.6.1",
+    "sha256":  "316943af7903a05074d5080e9fc3be263215d29db259663843415784f79d4be5",
+    "updated_at":  "2026-12-12T02:48:21Z",
+    "notes":  "v1.6.1 - Hotfix NameError in build_status (account check hang)"
 }

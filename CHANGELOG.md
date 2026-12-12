@@ -1,9 +1,22 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.1** em `2026-12-11`).  
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.1** (`2026-12-11`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.2** em `2026-12-11`).  
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.2** (`2026-12-11`).
 
 ---
+
+## [1.6.2] — 2026-12-11
+### Português (PT-BR)
+- **Mapa Interativo 2D da Mesa no Modal "Pular peças":**
+  - Layout em duas colunas igual ao oficial: prévia 2D da mesa à esquerda com todas as peças desenhadas a partir de `EXCLUDE_OBJECT_DEFINE` (`POLYGON`/`CENTER`) extraídos no envio do G-code.
+  - Ao passar o mouse sobre qualquer peça na lista (ou direto na mesa), o contorno correspondente acende em **tracejado laranja** em tempo real; clicar na peça na mesa também seleciona/desmarca para pular.
+  - Adicionado botão **`Limpar tudo`** e fallback visual para a miniatura `img` da placa quando o job vier da nuvem/USB sem geometria local.
+
+### English
+- **Interactive 2D Plate Map in "Skip objects" Modal:**
+  - Two-column layout: interactive 2D build plate preview on the left rendering all parts from `EXCLUDE_OBJECT_DEFINE` (`POLYGON`/`CENTER`) captured during G-code upload.
+  - Hovering over a list item (or directly over a part on the plate) highlights its exact contour with an **orange dashed outline**; clicking a part on the plate toggles selection.
+  - Added **`Clear all`** button and cloud thumbnail fallback when a job starts from Cloud/USB without local geometry.
 
 ## [1.6.1] — 2026-12-11
 ### Português (PT-BR)

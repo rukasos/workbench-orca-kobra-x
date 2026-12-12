@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.6.1"
+# version = "1.6.2"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -198,7 +198,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.6.1"
+PLUGIN_VERSION = "1.6.2"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -4081,6 +4081,8 @@ def _upload_gcode_common(source, name, size, on_progress=None):
     if not logged_in or not token:
         raise UploadError("Sign in before uploading.")
 
+    _cache_gcode_object_geometry(source, name)
+
     save_cloud = bool(_get_wb_print_prefs().get("save_to_cloud", False))
     report("lock", 1.0)
     try:
@@ -7006,6 +7008,7 @@ def wb_delete_saved_file(source, filename="", file_id=None, filepath=""):
 
 
 _wb_skip_lock = threading.Lock()
+_wb_skip_geom_cache = {}
 _wb_skip_state = {
     "printer_id": None,
     "taskid": None,
@@ -7013,11 +7016,78 @@ _wb_skip_state = {
     "objects": [],
     "skipped": [],
     "exclude_object": False,
+    "plate_img": "",
+    "geometry": {},
     "loading": False,
     "error": "",
     "ts": 0.0,
     "mqtt_ts": 0.0,
 }
+
+
+def _cache_gcode_object_geometry(source, name):
+    """Parse EXCLUDE_OBJECT_DEFINE polygons/centers from a G-code file or bytes for 2D plate hover."""
+    try:
+        head = b""
+        if isinstance(source, (bytes, bytearray)):
+            head = bytes(source[:524288])
+        elif isinstance(source, str) and os.path.isfile(source):
+            with open(source, "rb") as fh:
+                head = fh.read(524288)
+        if not head:
+            return
+        text = head.decode("utf-8", "ignore")
+        objs = {}
+        bed_w, bed_h = 250.0, 250.0
+        for line in text.splitlines():
+            s = line.strip()
+            if s.startswith("; printable_area") or s.startswith("; bed_shape"):
+                pts = re.findall(r"(-?\d+(?:\.\d+)?)\s*x\s*(-?\d+(?:\.\d+)?)", s)
+                if pts:
+                    xs = [float(p[0]) for p in pts]
+                    ys = [float(p[1]) for p in pts]
+                    if max(xs) > 50 and max(ys) > 50:
+                        bed_w, bed_h = max(xs), max(ys)
+            elif "EXCLUDE_OBJECT_DEFINE" in s:
+                m_name = re.search(r"NAME=([^\s]+)", s)
+                if not m_name:
+                    continue
+                oname = m_name.group(1).strip()
+                center = None
+                m_ctr = re.search(r"CENTER=([-\d\.]+),([-\d\.]+)", s)
+                if m_ctr:
+                    center = [float(m_ctr.group(1)), float(m_ctr.group(2))]
+                poly = []
+                m_poly = re.search(r"POLYGON=(\[\[.*?\]\])", s)
+                if m_poly:
+                    try:
+                        raw_p = json.loads(m_poly.group(1))
+                        if isinstance(raw_p, list):
+                            poly = [[float(pt[0]), float(pt[1])] for pt in raw_p if isinstance(pt, list) and len(pt) >= 2]
+                    except Exception:
+                        poly = []
+                objs[oname] = {"center": center, "polygon": poly}
+        if objs:
+            key = os.path.basename(str(name or "")).lower()
+            stem = re.sub(r"(\.gcode)?(\.3mf)?$", "", key)
+            with _wb_skip_lock:
+                if len(_wb_skip_geom_cache) > 20:
+                    _wb_skip_geom_cache.clear()
+                entry = {"bed": [bed_w, bed_h], "objects": objs}
+                _wb_skip_geom_cache[key] = entry
+                if stem:
+                    _wb_skip_geom_cache[stem] = entry
+    except Exception:
+        pass
+
+
+def _lookup_skip_geometry(filename):
+    if not filename:
+        return {}
+    key = os.path.basename(str(filename)).lower()
+    stem = re.sub(r"(\.gcode)?(\.3mf)?$", "", key)
+    with _wb_skip_lock:
+        return dict(_wb_skip_geom_cache.get(key) or _wb_skip_geom_cache.get(stem) or {})
 
 
 def _wb_handle_mqtt_skip_event(printer_id, payload):
@@ -7054,6 +7124,8 @@ def _wb_get_skip_snapshot(printer_id, task_id=None):
                 "objects": [],
                 "skipped": [],
                 "exclude_object": False,
+                "plate_img": "",
+                "geometry": {},
                 "loading": False,
                 "error": "",
             }
@@ -7061,6 +7133,8 @@ def _wb_get_skip_snapshot(printer_id, task_id=None):
             "objects": list(_wb_skip_state.get("objects") or []),
             "skipped": list(_wb_skip_state.get("skipped") or []),
             "exclude_object": bool(_wb_skip_state.get("exclude_object")),
+            "plate_img": str(_wb_skip_state.get("plate_img") or ""),
+            "geometry": dict(_wb_skip_state.get("geometry") or {}),
             "loading": bool(_wb_skip_state.get("loading")),
             "error": str(_wb_skip_state.get("error") or ""),
         }
@@ -7145,6 +7219,8 @@ def wb_query_skip_objects():
                 "objects": [],
                 "skipped": [],
                 "exclude_object": False,
+                "plate_img": "",
+                "geometry": _lookup_skip_geometry(project.get("gcode_name") or ""),
                 "loading": True,
                 "error": "",
                 "ts": 0.0,
@@ -7153,6 +7229,8 @@ def wb_query_skip_objects():
         else:
             _wb_skip_state["loading"] = True
             _wb_skip_state["error"] = ""
+            if not _wb_skip_state.get("geometry"):
+                _wb_skip_state["geometry"] = _lookup_skip_geometry(project.get("gcode_name") or "")
         cached_objs = list(_wb_skip_state.get("objects") or [])
 
     if gcode_id and not cached_objs:
@@ -7160,9 +7238,12 @@ def wb_query_skip_objects():
             resp = _http_json("GET", "%s?id=%s" % (GCODE_INFO_PATH, gcode_id), None, token=token, timeout=15)
             if resp.get("code") == 1 and isinstance(resp.get("data"), dict):
                 names, excl = _extract_plate_objects(resp["data"])
+                pimg = str(resp["data"].get("img") or resp["data"].get("image_id") or "")
                 with _wb_skip_lock:
                     _wb_skip_state["objects"] = names
                     _wb_skip_state["exclude_object"] = excl
+                    if pimg.startswith("http"):
+                        _wb_skip_state["plate_img"] = pimg
                     _wb_skip_state["ts"] = _now()
             else:
                 with _wb_skip_lock:
@@ -10423,7 +10504,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
 <!-- MODAL: PULAR PEÇAS NA MESA -->
 <div id="skipObjectsModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="skipModalTitle">
-  <div class="modal-card wide" style="max-width:560px;">
+  <div class="modal-card wide" style="max-width:760px;">
     <div class="modal-head">
       <h3 id="skipModalTitle">Pular peças na mesa</h3>
       <button id="skipModalClose" type="button" class="btn-sm ghost" aria-label="Fechar">✕</button>
@@ -10433,16 +10514,26 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <span id="skipSummary" class="muted" style="font-size:12px;">Carregando peças da impressão...</span>
         <button id="btnSkipRefresh" type="button" class="btn-sm">Atualizar</button>
       </div>
-      <div id="skipObjectsList" style="max-height:300px; overflow:auto; display:flex; flex-direction:column; gap:6px; border:1px solid var(--border); border-radius:8px; padding:8px; background:var(--panel-2);"></div>
-      <div id="skipConfirmBar" class="confirm" style="display:none;">
-        <div id="skipConfirmText" style="font-size:12px;"></div>
-        <div class="row" style="margin-top:8px; justify-content:flex-end; gap:8px;">
-          <button id="btnSkipConfirmCancel" type="button" class="btn-sm">Cancelar</button>
-          <button id="btnSkipConfirmGo" type="button" class="btn-sm danger-solid">Confirmar</button>
+      <div style="display:grid; grid-template-columns: 280px 1fr; gap:12px; align-items:stretch;">
+        <div id="skipPlateBox" style="position:relative; border:1px solid var(--border); border-radius:10px; background:#23262b; aspect-ratio:1/1; overflow:hidden; display:flex; align-items:center; justify-content:center;">
+          <img id="skipPlateImg" alt="" style="display:none; width:100%; height:100%; object-fit:contain; opacity:0.88;">
+          <svg id="skipPlateSvg" viewBox="0 0 250 250" style="width:100%; height:100%; display:block;"></svg>
+          <div id="skipPlateHint" style="position:absolute; bottom:6px; left:8px; right:8px; font-size:10px; color:rgba(255,255,255,0.68); text-align:center; pointer-events:none;"></div>
         </div>
-      </div>
-      <div class="row" style="justify-content:flex-end; gap:8px;">
-        <button id="btnSkipSelected" type="button" class="danger" disabled>Pular selecionadas</button>
+        <div style="display:flex; flex-direction:column; gap:8px; min-width:0;">
+          <div id="skipObjectsList" style="height:260px; overflow:auto; display:flex; flex-direction:column; gap:5px; border:1px solid var(--border); border-radius:8px; padding:8px; background:var(--panel-2);"></div>
+          <div id="skipConfirmBar" class="confirm" style="display:none;">
+            <div id="skipConfirmText" style="font-size:12px;"></div>
+            <div class="row" style="margin-top:8px; justify-content:flex-end; gap:8px;">
+              <button id="btnSkipConfirmCancel" type="button" class="btn-sm">Cancelar</button>
+              <button id="btnSkipConfirmGo" type="button" class="btn-sm danger-solid">Confirmar</button>
+            </div>
+          </div>
+          <div class="row" style="justify-content:flex-end; gap:8px; margin-top:auto;">
+            <button id="btnSkipClear" type="button" class="btn-sm">Limpar tudo</button>
+            <button id="btnSkipSelected" type="button" class="danger" disabled>Pular selecionadas</button>
+          </div>
+        </div>
       </div>
     </div>
   </div>
@@ -11915,6 +12006,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   var skipSelectedMap = {};
+  var skipHoveredObj = "";
 
   function _friendlyObjectName(raw) {
     var s = String(raw || "");
@@ -11933,6 +12025,102 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     btn.disabled = count === 0;
     var lbl = currentLang === "en" ? "Skip selected" : "Pular selecionadas";
     btn.textContent = count > 0 ? (lbl + " (" + count + ")") : lbl;
+  }
+
+  function _syncSkipHoverHighlight() {
+    document.querySelectorAll("[data-skip-obj]").forEach(function (el) {
+      var name = el.getAttribute("data-skip-obj");
+      var isHover = (name === skipHoveredObj);
+      var isSel = !!skipSelectedMap[name];
+      var isSkip = el.getAttribute("data-skip-done") === "1";
+      if (el.tagName && el.tagName.toLowerCase() === "label") {
+        el.style.borderColor = isHover ? "#ff7a18" : (isSel ? "#1f7ae0" : "var(--border)");
+        el.style.background = isHover ? "rgba(255, 122, 24, 0.14)" : "var(--panel)";
+      } else {
+        el.setAttribute("stroke", isHover ? "#ff7a18" : (isSel ? "#4da3ff" : (isSkip ? "#555a63" : "#1f7ae0")));
+        el.setAttribute("stroke-width", isHover ? "2.4" : (isSel ? "2.0" : "1.1"));
+        if (isHover) el.setAttribute("stroke-dasharray", "5 3");
+        else el.removeAttribute("stroke-dasharray");
+        el.setAttribute("fill", isSkip ? "rgba(110,115,124,0.35)" : (isHover ? "rgba(255,122,24,0.32)" : (isSel ? "rgba(31,122,224,0.45)" : "rgba(25,118,210,0.35)")));
+      }
+    });
+  }
+
+  function _renderSkipPlateMap(objects, skippedSet, sk) {
+    var svg = $("skipPlateSvg");
+    var img = $("skipPlateImg");
+    var hint = $("skipPlateHint");
+    if (!svg) return;
+    var geom = (sk && sk.geometry) ? sk.geometry : {};
+    var gObjs = geom.objects || {};
+    var bed = Array.isArray(geom.bed) && geom.bed.length >= 2 ? geom.bed : [250, 250];
+    var bw = Number(bed[0]) || 250;
+    var bh = Number(bed[1]) || 250;
+    svg.setAttribute("viewBox", "0 0 " + bw + " " + bh);
+    svg.innerHTML = "";
+
+    var hasAnyGeom = Object.keys(gObjs).length > 0;
+    if (!hasAnyGeom && sk && sk.plate_img && img) {
+      img.src = sk.plate_img;
+      img.style.display = "block";
+      svg.style.display = "none";
+      if (hint) hint.textContent = currentLang === "en" ? "2D hover highlight active for OrcaSlicer uploads" : "Destaque 2D ao passar o mouse ativo para envios via OrcaSlicer";
+      return;
+    }
+    if (img) img.style.display = "none";
+    svg.style.display = "block";
+    if (hint) hint.textContent = hasAnyGeom ? (currentLang === "en" ? "Hover or click a part on the plate" : "Passe o mouse ou clique na peça na mesa") : "";
+
+    var ns = "http://www.w3.org/2000/svg";
+    for (var gx = 25; gx < bw; gx += 25) {
+      var lx = document.createElementNS(ns, "line");
+      lx.setAttribute("x1", gx); lx.setAttribute("y1", 0); lx.setAttribute("x2", gx); lx.setAttribute("y2", bh);
+      lx.setAttribute("stroke", gx % 50 === 0 ? "rgba(255,255,255,0.12)" : "rgba(255,255,255,0.05)");
+      lx.setAttribute("stroke-width", "0.7");
+      svg.appendChild(lx);
+    }
+    for (var gy = 25; gy < bh; gy += 25) {
+      var ly = document.createElementNS(ns, "line");
+      ly.setAttribute("x1", 0); ly.setAttribute("y1", gy); ly.setAttribute("x2", bw); ly.setAttribute("y2", gy);
+      ly.setAttribute("stroke", gy % 50 === 0 ? "rgba(255,255,255,0.12)" : "rgba(255,255,255,0.05)");
+      ly.setAttribute("stroke-width", "0.7");
+      svg.appendChild(ly);
+    }
+
+    objects.forEach(function (objName) {
+      var info = gObjs[objName];
+      if (!info) return;
+      var isSkipped = !!skippedSet[objName];
+      var shape = null;
+      if (Array.isArray(info.polygon) && info.polygon.length >= 3) {
+        shape = document.createElementNS(ns, "polygon");
+        var pts = info.polygon.map(function (pt) {
+          return pt[0].toFixed(1) + "," + (bh - pt[1]).toFixed(1);
+        }).join(" ");
+        shape.setAttribute("points", pts);
+      } else if (Array.isArray(info.center) && info.center.length >= 2) {
+        shape = document.createElementNS(ns, "circle");
+        shape.setAttribute("cx", info.center[0].toFixed(1));
+        shape.setAttribute("cy", (bh - info.center[1]).toFixed(1));
+        shape.setAttribute("r", "8");
+      }
+      if (!shape) return;
+      shape.setAttribute("data-skip-obj", objName);
+      shape.setAttribute("data-skip-done", isSkipped ? "1" : "0");
+      shape.style.cursor = isSkipped ? "default" : "pointer";
+      shape.onmouseenter = function () { skipHoveredObj = objName; _syncSkipHoverHighlight(); };
+      shape.onmouseleave = function () { if (skipHoveredObj === objName) { skipHoveredObj = ""; _syncSkipHoverHighlight(); } };
+      if (!isSkipped) {
+        shape.onclick = function () {
+          if (skipSelectedMap[objName]) delete skipSelectedMap[objName];
+          else skipSelectedMap[objName] = true;
+          if ($("skipConfirmBar")) $("skipConfirmBar").style.display = "none";
+          renderSkipObjects(lastStatus);
+        };
+      }
+      svg.appendChild(shape);
+    });
+    _syncSkipHoverHighlight();
   }
 
   function renderSkipObjects(d) {
@@ -11962,6 +12150,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
+    _renderSkipPlateMap(objects, skippedSet, sk);
+
     var listEl = $("skipObjectsList");
     if (!listEl) return;
     listEl.innerHTML = "";
@@ -11981,7 +12171,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     objects.forEach(function (objName) {
       var isSkipped = !!skippedSet[objName];
       var row = document.createElement("label");
-      row.style.cssText = "display:flex; align-items:center; justify-content:space-between; gap:10px; padding:8px 10px; border-radius:6px; border:1px solid var(--border); background:var(--panel); cursor:" + (isSkipped ? "default" : "pointer") + "; opacity:" + (isSkipped ? "0.6" : "1") + ";";
+      row.setAttribute("data-skip-obj", objName);
+      row.setAttribute("data-skip-done", isSkipped ? "1" : "0");
+      row.style.cssText = "display:flex; align-items:center; justify-content:space-between; gap:10px; padding:7px 9px; border-radius:6px; border:1px solid var(--border); background:var(--panel); cursor:" + (isSkipped ? "default" : "pointer") + "; opacity:" + (isSkipped ? "0.55" : "1") + "; transition:border-color .12s, background .12s;";
+      row.onmouseenter = function () { skipHoveredObj = objName; _syncSkipHoverHighlight(); };
+      row.onmouseleave = function () { if (skipHoveredObj === objName) { skipHoveredObj = ""; _syncSkipHoverHighlight(); } };
 
       var left = document.createElement("div");
       left.style.cssText = "display:flex; align-items:center; gap:8px; min-width:0; flex:1;";
@@ -11995,17 +12189,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         else delete skipSelectedMap[objName];
         $("skipConfirmBar").style.display = "none";
         _updateSkipActionBtn();
+        _syncSkipHoverHighlight();
       };
 
       var txtWrap = document.createElement("div");
       txtWrap.style.cssText = "min-width:0; flex:1;";
       var titleEl = document.createElement("div");
-      titleEl.style.cssText = "font-size:12.5px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;";
+      titleEl.style.cssText = "font-size:12px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;";
       titleEl.textContent = _friendlyObjectName(objName);
       titleEl.title = objName;
       var subEl = document.createElement("div");
       subEl.className = "muted";
-      subEl.style.cssText = "font-size:10.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;";
+      subEl.style.cssText = "font-size:10px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;";
       subEl.textContent = objName;
       txtWrap.appendChild(titleEl);
       txtWrap.appendChild(subEl);
@@ -12023,10 +12218,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       listEl.appendChild(row);
     });
     _updateSkipActionBtn();
+    _syncSkipHoverHighlight();
   }
 
   function openSkipObjectsModal() {
     skipSelectedMap = {};
+    skipHoveredObj = "";
     if ($("skipConfirmBar")) $("skipConfirmBar").style.display = "none";
     openModal("skipObjectsModal");
     B.postMessage({ type: "wb_query_skip_objects" });
@@ -12037,6 +12234,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   if ($("skipModalClose")) $("skipModalClose").onclick = function () { closeModal("skipObjectsModal"); };
   if ($("btnSkipRefresh")) $("btnSkipRefresh").onclick = function () {
     B.postMessage({ type: "wb_query_skip_objects" });
+  };
+  if ($("btnSkipClear")) $("btnSkipClear").onclick = function () {
+    skipSelectedMap = {};
+    if ($("skipConfirmBar")) $("skipConfirmBar").style.display = "none";
+    if (lastStatus) renderSkipObjects(lastStatus);
   };
   if ($("btnSkipSelected")) $("btnSkipSelected").onclick = function () {
     var parts = Object.keys(skipSelectedMap).filter(function (k) { return !!skipSelectedMap[k]; });
@@ -12123,6 +12325,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     "Pular selecionadas": "Skip selected",
     "Atualizar": "Refresh",
     "Confirmar": "Confirm",
+    "Limpar tudo": "Clear all",
     "Carregando peças da impressão...": "Loading print objects...",
     "Visualização via nuvem sem interferir na impressão ativa.": "Cloud live view without interfering with active prints.",
     "Transmissão ao vivo ativa.": "Live stream active.",

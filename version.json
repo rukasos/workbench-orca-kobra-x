@@ -1,6 +1,6 @@
 {
-    "version":  "1.6.1",
-    "sha256":  "316943af7903a05074d5080e9fc3be263215d29db259663843415784f79d4be5",
-    "updated_at":  "2026-12-12T02:48:21Z",
-    "notes":  "v1.6.1 - Hotfix NameError in build_status (account check hang)"
+    "version":  "1.6.2",
+    "sha256":  "42dc25189e2639ea8f8bb59e73e1ee88ad3f8849777a8694a2483c5d37bcc53e",
+    "updated_at":  "2026-12-12T02:57:02Z",
+    "notes":  "v1.6.2 - Interactive 2D plate map with orange hover highlight in Skip Objects modal"
 }

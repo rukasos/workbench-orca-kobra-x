@@ -1,6 +1,6 @@
 {
-    "version":  "1.6.4",
-    "sha256":  "0d37237509dc26819de190539598fafc702d766c6a536942acc26024f5e53631",
-    "updated_at":  "2026-12-12T03:53:47Z",
-    "notes":  "v1.6.4 - Fix OrcaSlicer freeze when opening/refreshing Skip Objects in English mode"
+    "version":  "1.6.5",
+    "sha256":  "0ff4f71699df06fa2887c71ff0d32e371fc8e0d225e527dcb0f7a6ab81153a79",
+    "updated_at":  "2026-12-12T04:02:24Z",
+    "notes":  "v1.6.5 - Fix _wb_skip_lock self-deadlock freezing OrcaSlicer on Skip Objects"
 }

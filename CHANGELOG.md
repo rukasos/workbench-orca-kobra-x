@@ -1,9 +1,20 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.4** em `2026-12-11`).  
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.4** (`2026-12-11`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.5** em `2026-12-12`).  
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.5** (`2026-12-12`).
 
 ---
+
+## [1.6.5] — 2026-12-12
+### Português (PT-BR)
+- **Correção definitiva do travamento (self-deadlock) no modal "Pular peças":**
+  - Corrigido self-deadlock em `_wb_query_skip_objects_impl()` que chamava `_lookup_skip_geometry()` dentro de `with _wb_skip_lock:` (um `threading.Lock()` não-reentrante), congelando o OrcaSlicer inteiro e impedindo a consulta `/work/gcode/info` sempre que havia uma impressão ativa.
+  - `_lookup_skip_geometry()` movido para fora do bloco de lock e `_wb_skip_lock` alterado para `threading.RLock()`.
+
+### English
+- **Definitive fix for OrcaSlicer freeze (self-deadlock) in "Skip objects" modal:**
+  - Fixed a self-deadlock in `_wb_query_skip_objects_impl()` caused by calling `_lookup_skip_geometry()` while holding non-reentrant `_wb_skip_lock` (`threading.Lock()`), which blocked `/work/gcode/info` and froze the OrcaSlicer UI thread whenever a print was active.
+  - Moved `_lookup_skip_geometry()` outside the lock block and switched `_wb_skip_lock` to `threading.RLock()`.
 
 ## [1.6.4] — 2026-12-11
 ### Português (PT-BR)

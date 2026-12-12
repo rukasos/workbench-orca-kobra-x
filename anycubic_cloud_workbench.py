@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.6.4"
+# version = "1.6.5"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -198,7 +198,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.6.4"
+PLUGIN_VERSION = "1.6.5"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -7010,7 +7010,7 @@ def wb_delete_saved_file(source, filename="", file_id=None, filepath=""):
     return True, "Arquivo excluído: %s" % fname
 
 
-_wb_skip_lock = threading.Lock()
+_wb_skip_lock = threading.RLock()
 _wb_skip_geom_cache = {}
 _wb_skip_state = {
     "printer_id": None,
@@ -7271,6 +7271,7 @@ def _wb_query_skip_objects_impl():
                         gcode_id = cf.get("id")
                         break
 
+    geom = _lookup_skip_geometry(project.get("gcode_name") or "")
     with _wb_skip_lock:
         same_job = (
             _wb_skip_state.get("printer_id") == pid
@@ -7286,7 +7287,7 @@ def _wb_query_skip_objects_impl():
                 "skipped": [],
                 "exclude_object": False,
                 "plate_img": "",
-                "geometry": _lookup_skip_geometry(project.get("gcode_name") or ""),
+                "geometry": geom,
                 "loading": True,
                 "error": "",
                 "ts": 0.0,
@@ -7297,8 +7298,8 @@ def _wb_query_skip_objects_impl():
             _wb_skip_state["error"] = ""
             if gcode_id and not _wb_skip_state.get("gcode_id"):
                 _wb_skip_state["gcode_id"] = gcode_id
-            if not _wb_skip_state.get("geometry"):
-                _wb_skip_state["geometry"] = _lookup_skip_geometry(project.get("gcode_name") or "")
+            if not _wb_skip_state.get("geometry") and geom:
+                _wb_skip_state["geometry"] = geom
         cached_objs = list(_wb_skip_state.get("objects") or [])
 
     if gcode_id and not cached_objs:

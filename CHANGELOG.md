@@ -1,9 +1,20 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.5** em `2026-12-12`).  
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.5** (`2026-12-12`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.6** em `2026-12-12`).  
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.6** (`2026-12-12`).
 
 ---
+
+## [1.6.6] — 2026-12-12
+### Português (PT-BR)
+- **API Key da ponte 100% automática entre múltiplos PCs e atualizações:**
+  - A `bridge_api_key` agora é derivada automaticamente da conta Anycubic logada (`user_id` privado + `email`) e persistida em `bridge.key` fora da pasta da versão, mantendo a mesma chave em todos os notebooks/PCs logados na mesma conta e sobrevivendo a todas as atualizações do plugin.
+  - Retrocompatível: o servidor local continua aceitando também a chave anterior da máquina/configuração sem quebrar perfis já configurados.
+
+### English
+- **Automatic cross-device & update-proof Bridge API Key:**
+  - `bridge_api_key` is now automatically derived from the signed-in Anycubic account (private `user_id` + `email`) and persisted to a version-independent `bridge.key`, so every PC signed into the same account shares the same key seamlessly across OrcaCloud profile syncs and plugin updates.
+  - Backward-compatible: the local bridge still accepts previously configured machine/config keys without breaking existing setups.
 
 ## [1.6.5] — 2026-12-12
 ### Português (PT-BR)

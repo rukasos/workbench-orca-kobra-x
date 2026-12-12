@@ -1,6 +1,6 @@
 {
-    "version":  "1.6.5",
-    "sha256":  "0ff4f71699df06fa2887c71ff0d32e371fc8e0d225e527dcb0f7a6ab81153a79",
-    "updated_at":  "2026-12-12T04:02:24Z",
-    "notes":  "v1.6.5 - Fix _wb_skip_lock self-deadlock freezing OrcaSlicer on Skip Objects"
+    "version":  "1.6.6",
+    "sha256":  "17e4f7ff148aa4ac8f0c035cce5709815e099236566fa04238314f327f8234b9",
+    "updated_at":  "2026-12-12T04:26:23Z",
+    "notes":  "v1.6.6 - Automatic cross-device \u0026 update-proof Bridge API Key"
 }

@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.6.5"
+# version = "1.6.6"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -198,7 +198,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.6.5"
+PLUGIN_VERSION = "1.6.6"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -4850,18 +4850,81 @@ def _apply_bridge_api_key(key):
                 pass
 
 
+def _persistent_bridge_key_path():
+    """Return a version-independent path for bridge.key so updates never rotate the API key."""
+    base = os.path.dirname(_get_data_dir())
+    parent = os.path.join(base, "anycubic_cloud_workbench")
+    return os.path.join(parent, "bridge.key")
+
+
+def _load_persistent_bridge_key():
+    try:
+        p = _persistent_bridge_key_path()
+        if os.path.isfile(p):
+            with open(p, "r", encoding="utf-8") as fh:
+                val = fh.read().strip()
+                if len(val) >= 16:
+                    return val
+    except Exception:
+        pass
+    return ""
+
+
+def _save_persistent_bridge_key(key):
+    if not key or len(str(key).strip()) < 16:
+        return
+    try:
+        p = _persistent_bridge_key_path()
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(str(key).strip() + "\n")
+    except Exception:
+        pass
+
+
+def _derive_account_bridge_key():
+    """Derive a cross-device stable API key from the signed-in Anycubic account (user_id + email).
+
+    Returns empty string if the user is not signed in with a known email/user_id yet.
+    """
+    with STATE.lock:
+        email = str(STATE.email or "").strip().lower()
+        printer = dict(STATE.printer or {})
+        project = dict(STATE.project or {}) if STATE.project else {}
+    uid = str(printer.get("user_id") or project.get("user_id") or "").strip()
+    if not email or not uid:
+        return ""
+    seed = "|".join([_BRIDGE_KEY_SALT, "acct", uid, email])
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()
+
+
 def bridge_api_key():
     """Return the API key for the local bridge.
 
-    Order of preference: an existing key from this install (or recovered from
-    OrcaSlicer's plugin config), otherwise the key derived from this machine.
-    The key is never regenerated, so it survives updates and reinstalls.
+    Order of preference: cross-device account key (same across all PCs signed
+    into the same Anycubic account), persistent bridge.key outside the version
+    folder, existing key in STATE, otherwise derived from this machine.
     """
+    acct_key = _derive_account_bridge_key()
+    if acct_key:
+        with STATE.lock:
+            if STATE.bridge_api_key != acct_key:
+                STATE.bridge_api_key = acct_key
+        _apply_bridge_api_key(acct_key)
+        _save_persistent_bridge_key(acct_key)
+        return acct_key
+    persisted = _load_persistent_bridge_key()
+    if persisted:
+        with STATE.lock:
+            if STATE.bridge_api_key != persisted:
+                STATE.bridge_api_key = persisted
+        return persisted
     with STATE.lock:
         key = STATE.bridge_api_key
-    if key:
-        return key
-    return _derive_bridge_api_key()
+    if not key:
+        key = _derive_bridge_api_key()
+    _save_persistent_bridge_key(key)
+    return key
 
 
 def _parse_multipart_form(content_type, body):
@@ -5009,12 +5072,16 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         if not expected:
             return True
         provided = str(self.headers.get("X-Api-Key", "") or "").strip()
-        derived = _derive_bridge_api_key()
+        candidates = [
+            expected,
+            _derive_account_bridge_key(),
+            _load_persistent_bridge_key(),
+            _derive_bridge_api_key(),
+        ]
         try:
-            if hmac.compare_digest(provided, expected):
-                return True
-            if derived and hmac.compare_digest(provided, derived):
-                return True
+            for cand in candidates:
+                if cand and hmac.compare_digest(provided, cand):
+                    return True
             return False
         except TypeError:
             return False

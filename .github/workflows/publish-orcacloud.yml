@@ -56,7 +56,7 @@ jobs:
           status=$(curl -sS -w "%{http_code}" -o "$response_json" \
             -H "Authorization: Bearer $oidc_token" \
             "${form_args[@]}" \
-            -F "metadata=$metadata" \
+            --form-string "metadata=$metadata" \
             "$PUBLISH_URL")
 
           if [ "$status" != "201" ]; then

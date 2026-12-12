@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.6.2"
+# version = "1.6.3"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -198,7 +198,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.6.2"
+PLUGIN_VERSION = "1.6.3"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -3455,6 +3455,9 @@ class MqttService:
                 elif ("skip/report" in topic
                       or (isinstance(payload, dict) and str(payload.get("type") or "").strip().lower() == "skip")):
                     _wb_handle_mqtt_skip_event(self._printer_id, payload)
+                elif ("buried/report" in topic
+                      or (isinstance(payload, dict) and str(payload.get("action") or "") == "PrintStart")):
+                    _wb_handle_mqtt_print_start_objects(self._printer_id, payload)
         except Exception:
             pass
 
@@ -7090,6 +7093,44 @@ def _lookup_skip_geometry(filename):
         return dict(_wb_skip_geom_cache.get(key) or _wb_skip_geom_cache.get(stem) or {})
 
 
+def _wb_handle_mqtt_print_start_objects(printer_id, payload):
+    """Capture source_info.models from buried/report PrintStart as fallback object list."""
+    if not isinstance(payload, dict):
+        return
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return
+    src_info = data.get("source_info")
+    if isinstance(src_info, str):
+        try:
+            src_info = json.loads(src_info)
+        except Exception:
+            src_info = None
+    if not isinstance(src_info, dict):
+        return
+    models = src_info.get("models")
+    if not isinstance(models, list) or not models:
+        return
+    names = []
+    seen = set()
+    for m in models:
+        if isinstance(m, dict):
+            n = str(m.get("name") or "").strip()
+            if n and n not in seen:
+                seen.add(n)
+                names.append(n)
+    if not names:
+        return
+    tid = str(data.get("taskid") or "")
+    with _wb_skip_lock:
+        if _wb_skip_state.get("printer_id") in (None, printer_id) and not _wb_skip_state.get("objects"):
+            _wb_skip_state["printer_id"] = printer_id
+            if tid:
+                _wb_skip_state["taskid"] = tid
+            _wb_skip_state["objects"] = names
+            _wb_skip_state["exclude_object"] = True
+
+
 def _wb_handle_mqtt_skip_event(printer_id, payload):
     """Store live objects_skip_parts reported by the printer on skip/report."""
     if not isinstance(payload, dict):
@@ -7173,8 +7214,24 @@ def _extract_plate_objects(gcode_info_data):
     return names, exclude_flag
 
 
+_skip_query_in_flight = False
+
+
 def wb_query_skip_objects():
     """Fetch skippable object list from /work/gcode/info and query live skipped parts via MQTT."""
+    global _skip_query_in_flight
+    with _wb_skip_lock:
+        if _skip_query_in_flight:
+            return True, "Consulta já em andamento."
+        _skip_query_in_flight = True
+    try:
+        return _wb_query_skip_objects_impl()
+    finally:
+        with _wb_skip_lock:
+            _skip_query_in_flight = False
+
+
+def _wb_query_skip_objects_impl():
     with STATE.lock:
         token = STATE.workbench_token
         logged_in = STATE.is_logged_in()
@@ -7189,7 +7246,7 @@ def wb_query_skip_objects():
 
     if not project or not project.get("gcode_id"):
         try:
-            projects = get_projects()
+            projects = get_projects(limit=10)
             active = find_active_project(projects, pid)
             if active:
                 project = active
@@ -7203,13 +7260,22 @@ def wb_query_skip_objects():
         return False, "Nenhuma impressão ativa encontrada."
 
     task_id = str(project.get("id") or project.get("taskid") or "")
-    gcode_id = project.get("gcode_id")
+    gcode_id = project.get("gcode_id") or project.get("file_id") or None
+    if not gcode_id:
+        gname = str(project.get("gcode_name") or "").strip().lower()
+        if gname:
+            with _wb_files_lock:
+                for cf in (_wb_files_state.get("cloud") or []):
+                    cname = str(cf.get("name") or "").strip().lower()
+                    if cname == gname or cname.startswith(gname):
+                        gcode_id = cf.get("id")
+                        break
 
     with _wb_skip_lock:
         same_job = (
             _wb_skip_state.get("printer_id") == pid
             and _wb_skip_state.get("taskid") == task_id
-            and _wb_skip_state.get("gcode_id") == gcode_id
+            and (not gcode_id or _wb_skip_state.get("gcode_id") == gcode_id)
         )
         if not same_job:
             _wb_skip_state.update({
@@ -7229,19 +7295,22 @@ def wb_query_skip_objects():
         else:
             _wb_skip_state["loading"] = True
             _wb_skip_state["error"] = ""
+            if gcode_id and not _wb_skip_state.get("gcode_id"):
+                _wb_skip_state["gcode_id"] = gcode_id
             if not _wb_skip_state.get("geometry"):
                 _wb_skip_state["geometry"] = _lookup_skip_geometry(project.get("gcode_name") or "")
         cached_objs = list(_wb_skip_state.get("objects") or [])
 
     if gcode_id and not cached_objs:
         try:
-            resp = _http_json("GET", "%s?id=%s" % (GCODE_INFO_PATH, gcode_id), None, token=token, timeout=15)
+            resp = _http_json("GET", "%s?id=%s" % (GCODE_INFO_PATH, gcode_id), None, token=token, timeout=10)
             if resp.get("code") == 1 and isinstance(resp.get("data"), dict):
                 names, excl = _extract_plate_objects(resp["data"])
                 pimg = str(resp["data"].get("img") or resp["data"].get("image_id") or "")
                 with _wb_skip_lock:
-                    _wb_skip_state["objects"] = names
-                    _wb_skip_state["exclude_object"] = excl
+                    if names:
+                        _wb_skip_state["objects"] = names
+                    _wb_skip_state["exclude_object"] = excl or bool(names)
                     if pimg.startswith("http"):
                         _wb_skip_state["plate_img"] = pimg
                     _wb_skip_state["ts"] = _now()
@@ -7253,15 +7322,10 @@ def wb_query_skip_objects():
                 _wb_skip_state["error"] = "Erro ao consultar peças: %s" % exc
 
     if mqtt_svc is not None:
-        t_before = _now()
-        ok_q, _ = mqtt_svc.publish_skip_query()
-        if ok_q:
-            deadline = _now() + 1.4
-            while _now() < deadline:
-                with _wb_skip_lock:
-                    if float(_wb_skip_state.get("mqtt_ts") or 0.0) >= t_before:
-                        break
-                time.sleep(0.1)
+        try:
+            mqtt_svc.publish_skip_query()
+        except Exception:
+            pass
 
     with _wb_skip_lock:
         _wb_skip_state["loading"] = False
@@ -12007,6 +12071,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   var skipSelectedMap = {};
   var skipHoveredObj = "";
+  var lastSkipRenderKey = "";
 
   function _friendlyObjectName(raw) {
     var s = String(raw || "");
@@ -12123,13 +12188,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     _syncSkipHoverHighlight();
   }
 
-  function renderSkipObjects(d) {
+  function renderSkipObjects(d, forceRedraw) {
     var modal = $("skipObjectsModal");
     if (!modal || !modal.classList.contains("open")) return;
     var job = (d && d.job) ? d.job : {};
     var sk = job.skip || {};
     var objects = Array.isArray(sk.objects) ? sk.objects : [];
     var skipped = Array.isArray(sk.skipped) ? sk.skipped : [];
+    var geomKeys = (sk.geometry && sk.geometry.objects) ? Object.keys(sk.geometry.objects).length : 0;
+    var rKey = JSON.stringify([objects, skipped, !!sk.loading, sk.error || "", sk.plate_img || "", geomKeys, currentLang]);
+    if (!forceRedraw && rKey === lastSkipRenderKey) {
+      _updateSkipActionBtn();
+      _syncSkipHoverHighlight();
+      return;
+    }
+    lastSkipRenderKey = rKey;
     var skippedSet = {};
     skipped.forEach(function (n) { skippedSet[n] = true; delete skipSelectedMap[n]; });
 
@@ -12224,21 +12297,28 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   function openSkipObjectsModal() {
     skipSelectedMap = {};
     skipHoveredObj = "";
+    lastSkipRenderKey = "";
     if ($("skipConfirmBar")) $("skipConfirmBar").style.display = "none";
     openModal("skipObjectsModal");
     B.postMessage({ type: "wb_query_skip_objects" });
-    if (lastStatus) renderSkipObjects(lastStatus);
+    if (lastStatus) renderSkipObjects(lastStatus, true);
   }
 
   if ($("btnSkipObjects")) $("btnSkipObjects").onclick = openSkipObjectsModal;
   if ($("skipModalClose")) $("skipModalClose").onclick = function () { closeModal("skipObjectsModal"); };
   if ($("btnSkipRefresh")) $("btnSkipRefresh").onclick = function () {
+    var b = $("btnSkipRefresh");
+    if (b) {
+      if (b.disabled) return;
+      b.disabled = true;
+      setTimeout(function () { b.disabled = false; }, 1200);
+    }
     B.postMessage({ type: "wb_query_skip_objects" });
   };
   if ($("btnSkipClear")) $("btnSkipClear").onclick = function () {
     skipSelectedMap = {};
     if ($("skipConfirmBar")) $("skipConfirmBar").style.display = "none";
-    if (lastStatus) renderSkipObjects(lastStatus);
+    if (lastStatus) renderSkipObjects(lastStatus, true);
   };
   if ($("btnSkipSelected")) $("btnSkipSelected").onclick = function () {
     var parts = Object.keys(skipSelectedMap).filter(function (k) { return !!skipSelectedMap[k]; });

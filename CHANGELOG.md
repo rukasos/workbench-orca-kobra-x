@@ -1,9 +1,22 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.2** em `2026-12-11`).  
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.2** (`2026-12-11`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.3** em `2026-12-11`).  
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.3** (`2026-12-11`).
 
 ---
+
+## [1.6.3] — 2026-12-11
+### Português (PT-BR)
+- **Estabilidade do modal "Pular peças" e suporte a impressões da Nuvem:**
+  - Adicionado cache de renderização (`lastSkipRenderKey`) no modal para evitar reconstrução do DOM/SVG a cada segundo e eliminar travamentos do OrcaSlicer ao clicar em Atualizar.
+  - Adicionada trava contra consultas simultâneas (`_skip_query_in_flight`), debounce no botão Atualizar e consulta MQTT não-bloqueante.
+  - Adicionado fallback de detecção de peças para arquivos iniciados direto da Nuvem (`file_id`, busca em `cloud` files e `source_info.models` via MQTT `PrintStart`).
+
+### English
+- **Skip Objects modal stability & Cloud print support:**
+  - Added render memoization (`lastSkipRenderKey`) so the modal only redraws the SVG/DOM when data actually changes, fixing OrcaSlicer UI freezes on Refresh.
+  - Added concurrency guard (`_skip_query_in_flight`), Refresh button debounce, and non-blocking MQTT skip query.
+  - Added object detection fallback for prints started directly from Anycubic Cloud (`file_id`, cloud file lookup, and `source_info.models` from MQTT `PrintStart`).
 
 ## [1.6.2] — 2026-12-11
 ### Português (PT-BR)

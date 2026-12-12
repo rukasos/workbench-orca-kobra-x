@@ -1,9 +1,22 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.5.10** em `2026-12-09`).  
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.5.10** (`2026-12-09`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.0** em `2026-12-11`).  
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.0** (`2026-12-11`).
 
 ---
+
+## [1.6.0] — 2026-12-11
+### Português (PT-BR)
+- **Pular Peças Individuais na Mesa (Skip / Exclude Objects):**
+  - Novo botão **`Pular peças`** no card **Tarefa de impressão** (habilitado durante impressões ativas).
+  - Ao abrir o modal, o plugin consulta automaticamente as peças da placa via `/work/gcode/info` (`plate_info.part.object_name`) e sincroniza em tempo real as peças já puladas via MQTT (`skip/query_obj` -> `skip/report`).
+  - Permite selecionar uma ou várias peças individuais e enviar o comando oficial Anycubic Cloud (`sendOrder` `order_id: 1238`, `objects_skip_parts`) com confirmação, exibindo badge **`Pulada`** nas peças já excluídas.
+
+### English
+- **Skip Individual Objects on Plate (Exclude Objects):**
+  - Added **`Skip objects`** button in the **Print Task** card (enabled during active prints).
+  - Automatically fetches plate object names via `/work/gcode/info` (`plate_info.part.object_name`) and queries live skipped parts via MQTT (`skip/query_obj` -> `skip/report`).
+  - Lets you select one or multiple individual objects and send the official Anycubic Cloud skip command (`sendOrder` `order_id: 1238`, `objects_skip_parts`) with confirmation, marking already-skipped parts with a **`Skipped`** badge.
 
 ## [1.5.10] — 2026-12-09
 ### Português (PT-BR)

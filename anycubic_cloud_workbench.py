@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.5.9"
+# version = "1.6.0"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -94,6 +94,7 @@ MQTT_HOST = "mqtt-universe.anycubic.com"
 MQTT_PORT = 8883
 MQTT_SUB_TEMPLATE = "anycubic/anycubicCloud/v1/+/public/{machine_type}/{unionid}/#"
 MQTT_VIDEO_TEMPLATE = "anycubic/anycubicCloud/v1/web/printer/{machine_type}/{unionid}/video"
+MQTT_SKIP_TEMPLATE = "anycubic/anycubicCloud/v1/web/printer/{machine_type}/{unionid}/skip"
 # paho-mqtt passes source_address=("", 0) to socket.create_connection even when
 # no bind address is configured, so the host's audit hook sees socket.bind.
 # A first connect can be blocked while the permission prompt is open; retry
@@ -107,6 +108,8 @@ UPLOAD_LOCK_PATH = "/v2/cloud_storage/lockStorageSpace"
 UPLOAD_UNLOCK_PATH = "/v2/cloud_storage/unlockStorageSpace"
 UPLOAD_CLAIM_PATH = "/v2/profile/newUploadFile"
 SEND_ORDER_PATH = "/work/operation/sendOrder"
+GCODE_INFO_PATH = "/work/gcode/info"
+SKIP_OBJECTS_ORDER_ID = 1238
 PROJECTS_PATH = "/work/project/getProjects"
 USER_FILES_PATH = "/work/index/files"
 DELETE_CLOUD_FILES_PATH = "/work/index/delFiles"
@@ -195,7 +198,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.5.10"
+PLUGIN_VERSION = "1.6.0"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -3073,6 +3076,36 @@ class MqttService:
             return False, "Could not publish %s (rc=%s)." % (action, rc)
         return True, msgid
 
+    def publish_skip_query(self):
+        """Query currently skipped objects on the active print via MQTT skip/query_obj."""
+        with STATE.lock:
+            printer = dict(STATE.printer or {})
+            connected = STATE.mqtt_connected
+        client = self.client
+        if not self.running or not connected or client is None:
+            return False, "MQTT is not connected."
+        key = printer.get("key") or ""
+        if not key:
+            return False, "Select a printer first."
+        topic = MQTT_SKIP_TEMPLATE.format(
+            machine_type=printer.get("machine_type", 20021), unionid=key)
+        msgid = str(uuid.uuid4())
+        payload = {
+            "type": "skip",
+            "action": "query_obj",
+            "timestamp": int(_now() * 1000),
+            "msgid": msgid,
+            "data": None,
+        }
+        try:
+            info = client.publish(topic, json.dumps(payload), qos=1)
+        except Exception as exc:
+            return False, "Could not publish skip query: %s" % exc
+        rc = getattr(info, "rc", 0)
+        if rc != 0:
+            return False, "Could not publish skip query (rc=%s)." % rc
+        return True, msgid
+
     # ---- lifecycle ---------------------------------------------------------
 
     def start(self):
@@ -3419,6 +3452,9 @@ class MqttService:
                 elif ("file/report" in topic or "/file" in topic
                       or (isinstance(payload, dict) and str(payload.get("type") or "").strip().lower() == "file")):
                     _wb_handle_mqtt_file_event(self._printer_id, payload)
+                elif ("skip/report" in topic
+                      or (isinstance(payload, dict) and str(payload.get("type") or "").strip().lower() == "skip")):
+                    _wb_handle_mqtt_skip_event(self._printer_id, payload)
         except Exception:
             pass
 
@@ -6969,6 +7005,246 @@ def wb_delete_saved_file(source, filename="", file_id=None, filepath=""):
     return True, "Arquivo excluído: %s" % fname
 
 
+_wb_skip_lock = threading.Lock()
+_wb_skip_state = {
+    "printer_id": None,
+    "taskid": None,
+    "gcode_id": None,
+    "objects": [],
+    "skipped": [],
+    "exclude_object": False,
+    "loading": False,
+    "error": "",
+    "ts": 0.0,
+    "mqtt_ts": 0.0,
+}
+
+
+def _wb_handle_mqtt_skip_event(printer_id, payload):
+    """Store live objects_skip_parts reported by the printer on skip/report."""
+    if not isinstance(payload, dict):
+        return
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return
+    parts = data.get("objects_skip_parts")
+    if not isinstance(parts, list):
+        return
+    clean = []
+    seen = set()
+    for item in parts:
+        s = str(item or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            clean.append(s)
+    with _wb_skip_lock:
+        if _wb_skip_state.get("printer_id") in (None, printer_id):
+            _wb_skip_state["printer_id"] = printer_id
+            _wb_skip_state["skipped"] = clean
+            _wb_skip_state["mqtt_ts"] = _now()
+
+
+def _wb_get_skip_snapshot(printer_id, task_id=None):
+    """Return a JSON-safe snapshot of the current print's skippable objects."""
+    with _wb_skip_lock:
+        if _wb_skip_state.get("printer_id") != printer_id or (
+            task_id is not None and _wb_skip_state.get("taskid") not in (None, str(task_id))
+        ):
+            return {
+                "objects": [],
+                "skipped": [],
+                "exclude_object": False,
+                "loading": False,
+                "error": "",
+            }
+        return {
+            "objects": list(_wb_skip_state.get("objects") or []),
+            "skipped": list(_wb_skip_state.get("skipped") or []),
+            "exclude_object": bool(_wb_skip_state.get("exclude_object")),
+            "loading": bool(_wb_skip_state.get("loading")),
+            "error": str(_wb_skip_state.get("error") or ""),
+        }
+
+
+def _extract_plate_objects(gcode_info_data):
+    """Extract (object_names, exclude_object_flag) from /work/gcode/info response data."""
+    if not isinstance(gcode_info_data, dict):
+        return [], False
+    plate_info = gcode_info_data.get("plate_info")
+    if isinstance(plate_info, str):
+        try:
+            plate_info = json.loads(plate_info)
+        except Exception:
+            plate_info = []
+    if not isinstance(plate_info, list):
+        plate_info = [plate_info] if isinstance(plate_info, dict) else []
+    names = []
+    seen = set()
+    exclude_flag = False
+    for entry in plate_info:
+        if not isinstance(entry, dict):
+            continue
+        part = entry.get("part")
+        if not isinstance(part, dict):
+            continue
+        if _as_int(part.get("exclude_object")) == 1 or part.get("exclude_object") is True:
+            exclude_flag = True
+        obj_list = part.get("object_name") or []
+        if isinstance(obj_list, list):
+            for n in obj_list:
+                s = str(n or "").strip()
+                if s and s not in seen:
+                    seen.add(s)
+                    names.append(s)
+    return names, exclude_flag
+
+
+def wb_query_skip_objects():
+    """Fetch skippable object list from /work/gcode/info and query live skipped parts via MQTT."""
+    with STATE.lock:
+        token = STATE.workbench_token
+        logged_in = STATE.is_logged_in()
+        printer = dict(STATE.printer or {})
+        project = dict(STATE.project or {}) if STATE.project else None
+        mqtt_svc = STATE.mqtt_service if STATE.mqtt_connected else None
+    if not logged_in or not token:
+        return False, "Faça login na Anycubic Cloud primeiro."
+    pid = printer.get("id")
+    if not pid:
+        return False, "Selecione uma impressora primeiro."
+
+    if not project or not project.get("gcode_id"):
+        try:
+            projects = get_projects()
+            active = find_active_project(projects, pid)
+            if active:
+                project = active
+                with STATE.lock:
+                    STATE.project = dict(active)
+                    STATE.project_ts = _now()
+        except Exception:
+            pass
+
+    if not project:
+        return False, "Nenhuma impressão ativa encontrada."
+
+    task_id = str(project.get("id") or project.get("taskid") or "")
+    gcode_id = project.get("gcode_id")
+
+    with _wb_skip_lock:
+        same_job = (
+            _wb_skip_state.get("printer_id") == pid
+            and _wb_skip_state.get("taskid") == task_id
+            and _wb_skip_state.get("gcode_id") == gcode_id
+        )
+        if not same_job:
+            _wb_skip_state.update({
+                "printer_id": pid,
+                "taskid": task_id,
+                "gcode_id": gcode_id,
+                "objects": [],
+                "skipped": [],
+                "exclude_object": False,
+                "loading": True,
+                "error": "",
+                "ts": 0.0,
+                "mqtt_ts": 0.0,
+            })
+        else:
+            _wb_skip_state["loading"] = True
+            _wb_skip_state["error"] = ""
+        cached_objs = list(_wb_skip_state.get("objects") or [])
+
+    if gcode_id and not cached_objs:
+        try:
+            resp = _http_json("GET", "%s?id=%s" % (GCODE_INFO_PATH, gcode_id), None, token=token, timeout=15)
+            if resp.get("code") == 1 and isinstance(resp.get("data"), dict):
+                names, excl = _extract_plate_objects(resp["data"])
+                with _wb_skip_lock:
+                    _wb_skip_state["objects"] = names
+                    _wb_skip_state["exclude_object"] = excl
+                    _wb_skip_state["ts"] = _now()
+            else:
+                with _wb_skip_lock:
+                    _wb_skip_state["error"] = resp.get("msg") or "Falha ao ler peças do G-code."
+        except Exception as exc:
+            with _wb_skip_lock:
+                _wb_skip_state["error"] = "Erro ao consultar peças: %s" % exc
+
+    if mqtt_svc is not None:
+        t_before = _now()
+        ok_q, _ = mqtt_svc.publish_skip_query()
+        if ok_q:
+            deadline = _now() + 1.4
+            while _now() < deadline:
+                with _wb_skip_lock:
+                    if float(_wb_skip_state.get("mqtt_ts") or 0.0) >= t_before:
+                        break
+                time.sleep(0.1)
+
+    with _wb_skip_lock:
+        _wb_skip_state["loading"] = False
+    return True, "Lista de peças atualizada."
+
+
+def wb_skip_objects(parts):
+    """Send Anycubic Cloud order_id=1238 to skip one or more objects on the active plate."""
+    clean_parts = []
+    seen = set()
+    if isinstance(parts, str):
+        parts = [parts]
+    if isinstance(parts, list):
+        for p in parts:
+            s = str(p or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                clean_parts.append(s)
+    if not clean_parts:
+        return False, "Selecione pelo menos uma peça para pular."
+
+    with STATE.lock:
+        token = STATE.workbench_token
+        logged_in = STATE.is_logged_in()
+        printer = dict(STATE.printer or {})
+        mqtt_svc = STATE.mqtt_service if STATE.mqtt_connected else None
+    if not logged_in or not token:
+        return False, "Faça login na Anycubic Cloud primeiro."
+    pid = printer.get("id")
+    if not pid:
+        return False, "Selecione uma impressora primeiro."
+    device_status = _as_int(printer.get("device_status"))
+    if device_status is not None and device_status != 1:
+        return False, "A impressora está offline na nuvem."
+
+    body = {
+        "order_id": SKIP_OBJECTS_ORDER_ID,
+        "printer_id": int(pid),
+        "data": {"objects_skip_parts": clean_parts},
+    }
+    try:
+        resp = _http_json("POST", SEND_ORDER_PATH, body, token=token, timeout=20)
+    except Exception as exc:
+        return False, "Falha ao enviar comando para pular peças: %s" % exc
+    if resp.get("code") != 1:
+        return False, "Anycubic Cloud recusou o comando: %s" % (resp.get("msg") or resp)
+
+    with _wb_skip_lock:
+        cur = list(_wb_skip_state.get("skipped") or [])
+        for s in clean_parts:
+            if s not in cur:
+                cur.append(s)
+        _wb_skip_state["skipped"] = cur
+
+    if mqtt_svc is not None:
+        try:
+            time.sleep(0.35)
+            mqtt_svc.publish_skip_query()
+        except Exception:
+            pass
+
+    return True, "Peça(s) pulada(s): %d" % len(clean_parts)
+
+
 def _sync_plate_from_printer(printer, status_payload):
     """Sync build plate from printer's reported hotbed_settings.material (1=Textured, 2=Smooth, 3=Cool)."""
     sources = []
@@ -7345,6 +7621,8 @@ def build_status():
             "can_pause": can_control and (job_status not in (2, 3, 4, 7)) and not job_paused,
             "can_resume": can_control and job_paused,
             "can_stop": can_control,
+            "can_skip": bool(job_active and online and not control_busy),
+            "skip": _wb_get_skip_snapshot(pid, project.get("id") if project else None),
         },
         "watch": {
             "dir": watch["path"],
@@ -9776,6 +10054,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <div class="job-controls">
             <button id="btnPause" type="button">Pausar</button>
             <button id="btnResume" type="button" class="primary">Retomar</button>
+            <button id="btnSkipObjects" type="button">Pular peças</button>
             <button id="btnStopPrint" type="button" class="danger">Parar</button>
           </div>
 
@@ -10137,6 +10416,33 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <label><input id="fChkRes" type="checkbox"><span>Ressonância</span></label>
         <label><input id="fChkTimelapse" type="checkbox"><span>Timelapse</span></label>
         <label><input id="fChkFlow" type="checkbox"><span>Fluxo</span></label>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: PULAR PEÇAS NA MESA -->
+<div id="skipObjectsModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="skipModalTitle">
+  <div class="modal-card wide" style="max-width:560px;">
+    <div class="modal-head">
+      <h3 id="skipModalTitle">Pular peças na mesa</h3>
+      <button id="skipModalClose" type="button" class="btn-sm ghost" aria-label="Fechar">✕</button>
+    </div>
+    <div class="modal-body" style="display:flex; flex-direction:column; gap:10px;">
+      <div class="row" style="justify-content:space-between; align-items:center; gap:8px;">
+        <span id="skipSummary" class="muted" style="font-size:12px;">Carregando peças da impressão...</span>
+        <button id="btnSkipRefresh" type="button" class="btn-sm">Atualizar</button>
+      </div>
+      <div id="skipObjectsList" style="max-height:300px; overflow:auto; display:flex; flex-direction:column; gap:6px; border:1px solid var(--border); border-radius:8px; padding:8px; background:var(--panel-2);"></div>
+      <div id="skipConfirmBar" class="confirm" style="display:none;">
+        <div id="skipConfirmText" style="font-size:12px;"></div>
+        <div class="row" style="margin-top:8px; justify-content:flex-end; gap:8px;">
+          <button id="btnSkipConfirmCancel" type="button" class="btn-sm">Cancelar</button>
+          <button id="btnSkipConfirmGo" type="button" class="btn-sm danger-solid">Confirmar</button>
+        </div>
+      </div>
+      <div class="row" style="justify-content:flex-end; gap:8px;">
+        <button id="btnSkipSelected" type="button" class="danger" disabled>Pular selecionadas</button>
       </div>
     </div>
   </div>
@@ -10534,6 +10840,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     var busy = !!job.busy;
     $("btnPause").disabled = !(job.can_pause && !busy);
     $("btnResume").disabled = !(job.can_resume && !busy);
+    if ($("btnSkipObjects")) $("btnSkipObjects").disabled = !(job.can_skip && !busy);
     $("btnStopPrint").disabled = !(job.can_stop && !busy);
 
     var hint;
@@ -10976,6 +11283,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     if (typeof renderPrinterFiles === "function") {
       renderPrinterFiles(d);
+      renderSkipObjects(d);
     }
     if (d.print_prefs && d.print_prefs.language && !window._wbLangManualLock) {
       currentLang = (d.print_prefs.language === "en") ? "en" : "pt";
@@ -11606,6 +11914,149 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     };
   }
 
+  var skipSelectedMap = {};
+
+  function _friendlyObjectName(raw) {
+    var s = String(raw || "");
+    var m = s.match(/^(.*?)_id_(\\d+)_copy_(\\d+)$/);
+    if (m) {
+      var base = m[1].replace(/_/g, " ");
+      return base + " (#" + (parseInt(m[3], 10) + 1) + " · ID " + m[2] + ")";
+    }
+    return s;
+  }
+
+  function _updateSkipActionBtn() {
+    var count = Object.keys(skipSelectedMap).filter(function (k) { return !!skipSelectedMap[k]; }).length;
+    var btn = $("btnSkipSelected");
+    if (!btn) return;
+    btn.disabled = count === 0;
+    var lbl = (typeof translateText === "function") ? translateText("Pular selecionadas") : "Pular selecionadas";
+    btn.textContent = count > 0 ? (lbl + " (" + count + ")") : lbl;
+  }
+
+  function renderSkipObjects(d) {
+    var modal = $("skipObjectsModal");
+    if (!modal || !modal.classList.contains("open")) return;
+    var job = (d && d.job) ? d.job : {};
+    var sk = job.skip || {};
+    var objects = Array.isArray(sk.objects) ? sk.objects : [];
+    var skipped = Array.isArray(sk.skipped) ? sk.skipped : [];
+    var skippedSet = {};
+    skipped.forEach(function (n) { skippedSet[n] = true; delete skipSelectedMap[n]; });
+
+    var summary = $("skipSummary");
+    if (summary) {
+      if (sk.loading) {
+        summary.textContent = currentLang === "en" ? "Loading objects from plate..." : "Carregando peças da placa...";
+      } else if (sk.error) {
+        summary.textContent = sk.error;
+      } else if (objects.length > 0) {
+        summary.textContent = currentLang === "en"
+          ? (objects.length + " object(s) on plate · " + skipped.length + " skipped")
+          : (objects.length + " peça(s) na mesa · " + skipped.length + " pulada(s)");
+      } else {
+        summary.textContent = currentLang === "en"
+          ? "No object metadata found (enable Exclude objects in OrcaSlicer)."
+          : "Nenhuma peça identificada (ative Excluir objetos no OrcaSlicer).";
+      }
+    }
+
+    var listEl = $("skipObjectsList");
+    if (!listEl) return;
+    listEl.innerHTML = "";
+    if (!objects.length) {
+      var empty = document.createElement("div");
+      empty.className = "muted";
+      empty.style.padding = "12px";
+      empty.style.textAlign = "center";
+      empty.textContent = sk.loading
+        ? (currentLang === "en" ? "Querying Anycubic Cloud & printer..." : "Consultando Anycubic Cloud e impressora...")
+        : (currentLang === "en" ? "No skippable objects available for this job." : "Nenhuma peça disponível para pular neste trabalho.");
+      listEl.appendChild(empty);
+      _updateSkipActionBtn();
+      return;
+    }
+
+    objects.forEach(function (objName) {
+      var isSkipped = !!skippedSet[objName];
+      var row = document.createElement("label");
+      row.style.cssText = "display:flex; align-items:center; justify-content:space-between; gap:10px; padding:8px 10px; border-radius:6px; border:1px solid var(--border); background:var(--panel); cursor:" + (isSkipped ? "default" : "pointer") + "; opacity:" + (isSkipped ? "0.6" : "1") + ";";
+
+      var left = document.createElement("div");
+      left.style.cssText = "display:flex; align-items:center; gap:8px; min-width:0; flex:1;";
+
+      var chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.disabled = isSkipped;
+      chk.checked = isSkipped || !!skipSelectedMap[objName];
+      chk.onchange = function () {
+        if (chk.checked) skipSelectedMap[objName] = true;
+        else delete skipSelectedMap[objName];
+        $("skipConfirmBar").style.display = "none";
+        _updateSkipActionBtn();
+      };
+
+      var txtWrap = document.createElement("div");
+      txtWrap.style.cssText = "min-width:0; flex:1;";
+      var titleEl = document.createElement("div");
+      titleEl.style.cssText = "font-size:12.5px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;";
+      titleEl.textContent = _friendlyObjectName(objName);
+      titleEl.title = objName;
+      var subEl = document.createElement("div");
+      subEl.className = "muted";
+      subEl.style.cssText = "font-size:10.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;";
+      subEl.textContent = objName;
+      txtWrap.appendChild(titleEl);
+      txtWrap.appendChild(subEl);
+
+      left.appendChild(chk);
+      left.appendChild(txtWrap);
+      row.appendChild(left);
+
+      if (isSkipped) {
+        var badge = document.createElement("span");
+        badge.className = "badge warn";
+        badge.textContent = currentLang === "en" ? "Skipped" : "Pulada";
+        row.appendChild(badge);
+      }
+      listEl.appendChild(row);
+    });
+    _updateSkipActionBtn();
+  }
+
+  function openSkipObjectsModal() {
+    skipSelectedMap = {};
+    if ($("skipConfirmBar")) $("skipConfirmBar").style.display = "none";
+    openModal("skipObjectsModal");
+    B.postMessage({ type: "wb_query_skip_objects" });
+    if (lastStatus) renderSkipObjects(lastStatus);
+  }
+
+  if ($("btnSkipObjects")) $("btnSkipObjects").onclick = openSkipObjectsModal;
+  if ($("skipModalClose")) $("skipModalClose").onclick = function () { closeModal("skipObjectsModal"); };
+  if ($("btnSkipRefresh")) $("btnSkipRefresh").onclick = function () {
+    B.postMessage({ type: "wb_query_skip_objects" });
+  };
+  if ($("btnSkipSelected")) $("btnSkipSelected").onclick = function () {
+    var parts = Object.keys(skipSelectedMap).filter(function (k) { return !!skipSelectedMap[k]; });
+    if (!parts.length) return;
+    $("skipConfirmText").textContent = currentLang === "en"
+      ? ("Skip " + parts.length + " selected object(s)? This cannot be undone during this print.")
+      : ("Pular " + parts.length + " peça(s) selecionada(s)? Isso não pode ser desfeito nesta impressão.");
+    $("skipConfirmBar").style.display = "block";
+  };
+  if ($("btnSkipConfirmCancel")) $("btnSkipConfirmCancel").onclick = function () {
+    $("skipConfirmBar").style.display = "none";
+  };
+  if ($("btnSkipConfirmGo")) $("btnSkipConfirmGo").onclick = function () {
+    var parts = Object.keys(skipSelectedMap).filter(function (k) { return !!skipSelectedMap[k]; });
+    $("skipConfirmBar").style.display = "none";
+    if (!parts.length) return;
+    skipSelectedMap = {};
+    B.postMessage({ type: "wb_skip_objects", parts: parts });
+  };
+
   $("btnOpenDiag").onclick = openDiagModal;
   $("diagModalClose").onclick = closeDiagModal;
 
@@ -11667,6 +12118,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     "Parar": "Stop",
     "Pausar": "Pause",
     "Retomar": "Resume",
+    "Pular peças": "Skip objects",
+    "Pular peças na mesa": "Skip objects on plate",
+    "Pular selecionadas": "Skip selected",
+    "Atualizar": "Refresh",
+    "Confirmar": "Confirm",
+    "Carregando peças da impressão...": "Loading print objects...",
     "Visualização via nuvem sem interferir na impressão ativa.": "Cloud live view without interfering with active prints.",
     "Transmissão ao vivo ativa.": "Live stream active.",
     "Gestão de materiais": "Material Management",
@@ -13387,7 +13844,7 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
             self._post_status()
             return
 
-        if kind in ("wb_move_axis", "wb_unlock_motors", "wb_set_temp", "wb_set_fan", "wb_set_speed", "wb_set_light", "wb_extruder", "wb_set_slot", "wb_refresh_all", "wb_set_print_prefs", "wb_list_files", "wb_print_saved_file", "wb_delete_saved_file"):
+        if kind in ("wb_move_axis", "wb_unlock_motors", "wb_set_temp", "wb_set_fan", "wb_set_speed", "wb_set_light", "wb_extruder", "wb_set_slot", "wb_refresh_all", "wb_set_print_prefs", "wb_list_files", "wb_print_saved_file", "wb_delete_saved_file", "wb_query_skip_objects", "wb_skip_objects"):
             self._wb_command_async(kind, data)
             return
 
@@ -13463,12 +13920,16 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
                         file_id=data.get("file_id"),
                         filepath=data.get("filepath", ""),
                     )
+                elif kind == "wb_query_skip_objects":
+                    ok, msg = wb_query_skip_objects()
+                elif kind == "wb_skip_objects":
+                    ok, msg = wb_skip_objects(data.get("parts") or [])
                 else:
                     ok, msg = False, "Comando desconhecido."
             except Exception as exc:
                 ok, msg = False, "Erro no comando: %s" % exc
             # Do not flash banner/toast on every routine jog/temp/fan/light/list click unless it fails
-            if (not ok) or kind not in ("wb_move_axis", "wb_set_fan", "wb_set_light", "wb_list_files"):
+            if (not ok) or kind not in ("wb_move_axis", "wb_set_fan", "wb_set_light", "wb_list_files", "wb_query_skip_objects"):
                 STATE.set_notice(msg, error=not ok)
             # Push immediate optimistic update to the UI before any delayed cloud refresh
             try:

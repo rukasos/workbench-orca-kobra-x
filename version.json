@@ -1,6 +1,6 @@
 {
-    "version":  "1.6.6",
-    "sha256":  "17e4f7ff148aa4ac8f0c035cce5709815e099236566fa04238314f327f8234b9",
-    "updated_at":  "2026-12-12T04:26:23Z",
-    "notes":  "v1.6.6 - Automatic cross-device \u0026 update-proof Bridge API Key"
+    "version":  "1.6.7",
+    "sha256":  "701f7ec4523eca35ae33ff45a4f0c99af31a6307518161ef5bd75a54e1bb92df",
+    "updated_at":  "2026-12-13T22:39:49Z",
+    "notes":  "v1.6.7: Full 9-language support (PT-BR, EN, ES, DE, FR, IT, ZH, RU, JA), persistent Light/Dark theme, Kobra S1/S1 Max chamber light fix, and improved button borders/contrast."
 }

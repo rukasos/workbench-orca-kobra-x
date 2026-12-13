@@ -1,9 +1,22 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.6** em `2026-12-12`).  
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.6** (`2026-12-12`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.7** em `2026-12-13`).  
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.7** (`2026-12-13`).
 
 ---
+
+## [1.6.7] — 2026-12-13
+### Português (PT-BR)
+- **Suporte completo a 9 idiomas:** Português (PT-BR), English, Español, Deutsch, Français, Italiano, 中文 (Chinês), Русский (Russo) e 日本語 (Japonês), incluindo textos fixos, modais (Calibração, Detecção IA, Assistência, Arquivos, Mesa/Bico), tooltips, placeholders, textos dinâmicos e notificações (toasts) do backend.
+- **Tema Claro/Escuro persistente:** o tema escolhido agora é salvo em `wb_prefs.json` e restaurado automaticamente ao reabrir o OrcaSlicer.
+- **Luz da câmera na Kobra S1 / S1 Max:** corrigido o envio do comando `order 1233` priorizando `type: 1` (luz da câmara) em modelos Kobra S1 / S1 Max.
+- **Contraste e bordas dos botões:** botões secundários (`ghost`) e de ação destrutiva (`danger`) agora possuem fundo e borda visíveis em ambos os temas (Claro e Escuro), sem depender de hover.
+
+### English
+- **Full 9-language support:** Português (PT-BR), English, Español, Deutsch, Français, Italiano, 中文 (Chinese), Русский (Russian), and 日本語 (Japanese), covering all UI text, modals (Calibration, AI Detection, Print Assist, Files, Bed/Nozzle), tooltips, placeholders, dynamic strings, and backend toast notifications.
+- **Persistent Light/Dark theme:** selected theme is now saved to `wb_prefs.json` and automatically restored when relaunching OrcaSlicer.
+- **Kobra S1 / S1 Max chamber light fix:** prioritized `order 1233` with `type: 1` (chamber light) on Kobra S1 / S1 Max printers.
+- **Button contrast & borders:** sidebar/secondary (`ghost`) and danger buttons now have clear borders and background contrast in both Dark and Light themes without requiring hover.
 
 ## [1.6.6] — 2026-12-12
 ### Português (PT-BR)

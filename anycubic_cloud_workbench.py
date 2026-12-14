@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.6.7"
+# version = "1.6.8"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -198,7 +198,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.6.7"
+PLUGIN_VERSION = "1.6.8"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -13698,10 +13698,12 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
         var v = n.nodeValue || "";
         var tr = v.trim();
         if (!tr) continue;
+        var chWord = ({es:"Canal",de:"Kanal",fr:"Canal",it:"Canale",zh:"通道",ru:"Канал",ja:"チャンネル"})[spLang] || "Channel";
+        var emptyWord = ({es:"Vacío",de:"Leer",fr:"Vide",it:"Vuoto",zh:"空",ru:"Пусто",ja:"空"})[spLang] || "Empty";
         if (spMap[tr]) {
           n.nodeValue = v.replace(tr, spMap[tr]);
         } else if (/^Canal\\s+\\d+\\s+—\\s+/.test(tr)) {
-          n.nodeValue = v.replace(tr, tr.replace(/^Canal\\s+/, "Channel ").replace(/—\\s+Vazio$/, "— Empty"));
+          n.nodeValue = v.replace(tr, tr.replace(/^Canal\\s+/, chWord + " ").replace(/—\\s+Vazio$/, "— " + emptyWord));
         } else if (tr.indexOf(" (Imprimindo)") >= 0) {
           n.nodeValue = v.replace(" (Imprimindo)", " (Printing)");
         } else if (tr.indexOf("está offline na Anycubic Cloud") >= 0) {
@@ -13720,7 +13722,9 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
         if (titleMap[t]) {
           el.setAttribute("title", titleMap[t]);
         } else if (/^Canal\\s+\\d+:/.test(t)) {
-          el.setAttribute("title", t.replace(/^Canal\\s+/, "Channel ").replace(/:\\s+Vazio$/, ": Empty"));
+          var chW = ({es:"Canal",de:"Kanal",fr:"Canal",it:"Canale",zh:"通道",ru:"Канал",ja:"チャンネル"})[spLang] || "Channel";
+          var empW = ({es:"Vacío",de:"Leer",fr:"Vide",it:"Vuoto",zh:"空",ru:"Пусто",ja:"空"})[spLang] || "Empty";
+          el.setAttribute("title", t.replace(/^Canal\\s+/, chW + " ").replace(/:\\s+Vazio$/, ": " + empW));
         }
       });
     }
@@ -14127,7 +14131,19 @@ def _show_start_print_dialog(pending, page=None):
         threading.Thread(target=worker, name="anycubic-start-print", daemon=True).start()
 
     try:
-        win_title = "Start Print — Anycubic Cloud" if str(prefs.get("language") or "pt") == "en" else "Iniciar impressão — Anycubic Cloud"
+        _lang = str(prefs.get("language") or "pt")
+        _win_titles = {
+            "pt": "Iniciar impressão — Anycubic Cloud",
+            "en": "Start Print — Anycubic Cloud",
+            "es": "Iniciar impresión — Anycubic Cloud",
+            "de": "Druck starten — Anycubic Cloud",
+            "fr": "Démarrer l'impression — Anycubic Cloud",
+            "it": "Avvia stampa — Anycubic Cloud",
+            "zh": "开始打印 — Anycubic Cloud",
+            "ru": "Начать печать — Anycubic Cloud",
+            "ja": "印刷開始 — Anycubic Cloud",
+        }
+        win_title = _win_titles.get(_lang, "Start Print — Anycubic Cloud")
         kwargs = {
             "html": dialog_html,
             "title": win_title,

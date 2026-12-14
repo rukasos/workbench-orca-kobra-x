@@ -1,6 +1,6 @@
 {
-    "version":  "1.6.7",
-    "sha256":  "701f7ec4523eca35ae33ff45a4f0c99af31a6307518161ef5bd75a54e1bb92df",
-    "updated_at":  "2026-12-13T22:39:49Z",
-    "notes":  "v1.6.7: Full 9-language support (PT-BR, EN, ES, DE, FR, IT, ZH, RU, JA), persistent Light/Dark theme, Kobra S1/S1 Max chamber light fix, and improved button borders/contrast."
+    "version":  "1.6.8",
+    "sha256":  "a7426bc7646265336f52346a69c87d85b5e34329a4f3be98eeb49a26ed8d4a12",
+    "updated_at":  "2026-12-14T00:05:22Z",
+    "notes":  "v1.6.8: Complete 9-language translation for Start Print dialog title and channel dropdowns."
 }

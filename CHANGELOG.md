@@ -1,9 +1,20 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.7** em `2026-12-13`).  
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.7** (`2026-12-13`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.8** em `2026-12-13`).  
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.8** (`2026-12-13`).
 
 ---
+
+## [1.6.8] — 2026-12-13
+### Português (PT-BR)
+- **Tradução completa da janela "Iniciar impressão" nos 9 idiomas:**
+  - Título da janela (`Iniciar impressão — Anycubic Cloud`) agora traduz automaticamente para o idioma ativo.
+  - Dropdown dos canais (`Channel X — PLA`) e tooltip agora traduzem `Channel` / `Empty` para todos os 9 idiomas.
+
+### English
+- **Complete 9-language translation for the "Start Print" dialog:**
+  - Dialog window title (`Start Print — Anycubic Cloud`) now translates automatically to the active language.
+  - Channel dropdown options (`Channel X — PLA`) and tooltips now translate `Channel` / `Empty` across all 9 languages.
 
 ## [1.6.7] — 2026-12-13
 ### Português (PT-BR)

@@ -1,6 +1,6 @@
 {
-    "version":  "1.6.8",
-    "sha256":  "a7426bc7646265336f52346a69c87d85b5e34329a4f3be98eeb49a26ed8d4a12",
-    "updated_at":  "2026-12-14T00:05:22Z",
-    "notes":  "v1.6.8: Complete 9-language translation for Start Print dialog title and channel dropdowns."
+    "version":  "1.6.9",
+    "sha256":  "b358a29d80d041afad3fecb72ca6c4790962cf79a59d1bbfdfca1915aab7e5e9",
+    "updated_at":  "2026-12-14T03:22:37Z",
+    "notes":  "v1.6.9: Automatic Kobra X project_info flush header injection so OrcaSlicer Flushing Volumes work natively and eliminate multicolor bleeding."
 }

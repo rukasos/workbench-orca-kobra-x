@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.6.8"
+# version = "1.6.9"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -198,7 +198,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.6.8"
+PLUGIN_VERSION = "1.6.9"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -4523,12 +4523,44 @@ def _parse_gcode_metadata(gcode_bytes):
 
 def _ensure_anycubic_gcode_metadata(gcode_bytes):
     """Append Anycubic Slicer Next compatible footer blocks (total filament used,
-    ams_info/paint_info and statistics) when missing so Anycubic Cloud records
-    filament consumption (g/m), total layers and model dimensions in print history."""
+    ams_info/paint_info and statistics) and inject Kobra X header flush metadata
+    (project_info + flush_multiplier_calculate_by_acnext) when missing."""
     if not gcode_bytes:
         return gcode_bytes
     try:
-        tail_sample = gcode_bytes[-65536:].decode("utf-8", errors="ignore")
+        head_sample = gcode_bytes[:16384].decode("utf-8", errors="ignore")
+        tail_sample = gcode_bytes[-131072:].decode("utf-8", errors="ignore")
+
+        # 1. Inject Anycubic Slicer Next project_info flush header for Kobra X firmware
+        if not re.search(r";\s*project_info\s*=", head_sample, re.IGNORECASE):
+            m_mult = re.search(r";\s*flush_multiplier\s*=\s*([0-9.]+)", tail_sample)
+            m_mat = re.search(r";\s*flush_volumes_matrix\s*=\s*([0-9.,\s]+)", tail_sample)
+            m_vec = re.search(r";\s*flush_volumes_vector\s*=\s*([0-9.,\s]+)", tail_sample)
+            if m_mat:
+                try:
+                    flush_mult = float(m_mult.group(1)) if m_mult else 1.0
+                    flush_mat = [float(x.strip()) for x in m_mat.group(1).split(",") if x.strip()]
+                    flush_vec = [float(x.strip()) for x in m_vec.group(1).split(",") if x.strip()] if m_vec else [140.0, 140.0, 140.0, 140.0, 140.0, 140.0]
+                    if flush_mat:
+                        proj_info = {
+                            "flush_multiplier": flush_mult,
+                            "flush_volumes_chan_multipliers": [1.0, 1.0, 1.0, 1.0],
+                            "flush_volumes_matrix": flush_mat,
+                            "flush_volumes_vector": flush_vec,
+                        }
+                        hdr_inject = (
+                            "; project_info = " + json.dumps(proj_info, separators=(",", ":")) + "\n"
+                            "; flush_multiplier_calculate_by_acnext: 1\n"
+                        ).encode("utf-8")
+                        marker = b"; HEADER_BLOCK_END"
+                        idx = gcode_bytes.find(marker, 0, 16384)
+                        if idx >= 0:
+                            gcode_bytes = gcode_bytes[:idx] + hdr_inject + gcode_bytes[idx:]
+                        else:
+                            gcode_bytes = hdr_inject + gcode_bytes
+                except Exception:
+                    pass
+
         has_stats = bool(re.search(r";\s*statistics\s*=\s*begin", tail_sample, re.IGNORECASE))
         has_ams = bool(re.search(r";\s*ams_info\s*=\s*begin", tail_sample, re.IGNORECASE))
         has_total_used_g = bool(re.search(r";\s*total filament used \[g\]\s*=", tail_sample, re.IGNORECASE))

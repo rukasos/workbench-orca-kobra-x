@@ -1,9 +1,18 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.8** em `2026-12-13`).  
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.8** (`2026-12-13`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.9** em `2026-12-13`).  
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.9** (`2026-12-13`).
 
 ---
+
+## [1.6.9] — 2026-12-13
+### Português (PT-BR)
+- **Correção definitiva dos volumes de purga (`Flushing volumes`) do OrcaSlicer na Kobra X:**
+  - O plugin agora lê `flush_multiplier`, `flush_volumes_matrix` e `flush_volumes_vector` do `.gcode` gerado pelo OrcaSlicer e injeta automaticamente no cabeçalho `; project_info = ...` e `; flush_multiplier_calculate_by_acnext: 1` (o formato exato lido pelo firmware da Kobra X), fazendo a tabela de purga do OrcaSlicer funcionar de verdade e eliminando manchas em trocas de cor.
+
+### English
+- **Definitive fix for OrcaSlicer `Flushing volumes` on Kobra X:**
+  - The plugin now reads `flush_multiplier`, `flush_volumes_matrix`, and `flush_volumes_vector` from OrcaSlicer G-code and automatically injects `; project_info = ...` and `; flush_multiplier_calculate_by_acnext: 1` into the header (matching Anycubic Slicer Next), so the Kobra X firmware respects OrcaSlicer's custom purge table and prevents color bleeding.
 
 ## [1.6.8] — 2026-12-13
 ### Português (PT-BR)

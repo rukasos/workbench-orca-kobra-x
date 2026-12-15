@@ -1,6 +1,6 @@
 {
-    "version":  "1.6.10",
-    "sha256":  "6a8b3b818b569381ce2d017ff9505eacf11ba4429977b447114f6bf90f7477f3",
-    "updated_at":  "2026-12-15T03:42:42Z",
-    "notes":  "Full multicolor Flushing volumes support over Anycubic Cloud on Kobra X and ACE printers (automatic .gcode.3mf packaging + full Anycubic Slicer Next flush metadata, scale-verified) and automatic chamber light type detection for Kobra S1 / S1 Max"
+    "version":  "1.6.11",
+    "sha256":  "70ebe06883a23ef5fcf91b7805bb9d6e95d3c96c8a53ea0d249ac3905135305d",
+    "updated_at":  "2026-12-15T19:42:33Z",
+    "notes":  "Refined Dark and Light UI/UX redesign (aligned dividers, unified segmented controls, drawn SVG icons, 2-column responsive layout down to 900px) and complete 9-language camera placeholder translation"
 }

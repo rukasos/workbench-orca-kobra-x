@@ -1,9 +1,22 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.10** em `2026-12-14`).  
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.10** (`2026-12-14`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.11** em `2026-12-15`).  
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.11** (`2026-12-15`).
 
 ---
+
+## [1.6.11] — 2026-12-15
+### Português (PT-BR)
+- **Refinamento completo de UI/UX (Dark & Light):**
+  - Nova hierarquia de superfícies, tokens `--surface-2` e `--ok` definidos, barra lateral mais limpa com linhas planas e divisória horizontal perfeitamente alinhada com o painel inferior.
+  - Botões secundários (`ghost`) discretos e legíveis em ambos os temas, controles segmentados unificados, ícones vetoriais SVG consistentes (D-pad, eixo Z, chevrons e modais) e layout responsivo em 2 colunas até `900px`.
+- **Tradução completa do aviso da câmera nos 9 idiomas:** corrigidas as partes do texto em volta de `Iniciar` no placeholder da câmera para `es`, `de`, `fr`, `it`, `zh`, `ru` e `ja`.
+
+### English
+- **Refined UI/UX redesign (Dark & Light themes):**
+  - Cleaner surface hierarchy, added missing `--surface-2` and `--ok` tokens, flatter left sidebar rows with pixel-aligned horizontal divider across the bottom strip.
+  - Quieter, legible secondary (`ghost`) buttons in both themes, unified segmented controls, consistent drawn SVG icons (D-pad, Z-axis, chevrons, modals), and 2-column responsive layout down to `900px`.
+- **Complete 9-language camera placeholder translation:** fixed the split text segments around `Start` in the camera placeholder for `es`, `de`, `fr`, `it`, `zh`, `ru`, and `ja`.
 
 ## [1.6.10] — 2026-12-14
 ### Português (PT-BR)

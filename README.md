@@ -11,8 +11,9 @@
 
 ## Screenshots / Capturas de Tela
 
-### Main Workbench Dashboard / Painel Principal
-![Anycubic Cloud Workbench Dashboard](docs/images/workbench-dashboard.png)
+### Main Workbench Dashboard (Dark & Light) / Painel Principal (Escuro e Claro)
+![Anycubic Cloud Workbench Dashboard (Dark)](docs/images/workbench-dashboard.png)
+![Anycubic Cloud Workbench Dashboard (Light)](docs/images/workbench-dashboard-light.png)
 
 ### Color-Matched "Start Print" Dialog / Janela "Iniciar impressão" com Mapeamento Colorido
 ![Start Print Dialog with Color-Matched Filament Mapping](docs/images/start-print-dialog.png)

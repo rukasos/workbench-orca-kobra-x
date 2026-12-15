@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.6.9"
+# version = "1.6.10"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -198,7 +198,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.6.9"
+PLUGIN_VERSION = "1.6.10"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -3280,7 +3280,7 @@ class MqttService:
                     "ts": round(_now(), 1),
                 })
                 del STATE.recent_messages[:-10]
-                global _wb_mqtt_temp, _wb_mqtt_temp_ts, _wb_mqtt_fan, _wb_mqtt_light, _wb_mqtt_mcb, _wb_light_on, _wb_fan_pct
+                global _wb_mqtt_temp, _wb_mqtt_temp_ts, _wb_mqtt_fan, _wb_mqtt_light, _wb_mqtt_mcb, _wb_light_on, _wb_light_type, _wb_fan_pct
                 global _wb_last_layer_seen, _wb_last_progress_seen, _wb_stage_current
                 _stop_words = {"stop", "stopped", "stoped", "cancel", "cancelled", "canceled"}
                 _idle_words = {"free", "idle", "ready"}
@@ -3444,6 +3444,9 @@ class MqttService:
                     lv = _as_int(_find([payload], ["status"]))
                     if lv is not None:
                         _wb_light_on = bool(lv)
+                    lt_rep = _as_int(_find([payload], ["type"]))
+                    if lt_rep is not None and lt_rep in (1, 2, 3):
+                        _wb_light_type = lt_rep
                 elif "multiColorBox/report" in topic:
                     _wb_mqtt_mcb = payload
                     mcb_stage = _extract_mcb_feed_stage(payload)
@@ -4160,8 +4163,126 @@ def upload_gcode(path, on_progress=None):
     return _upload_gcode_common(real, name, size, on_progress)
 
 
-def upload_gcode_bytes(data, name, on_progress=None):
-    """Upload G-code held in memory (used by the localhost bridge)."""
+def _wrap_gcode_as_3mf(gcode_bytes, gcode_name):
+    """Wrap an enriched multicolor .gcode into an Anycubic Slicer Next compatible
+    .gcode.3mf ZIP (Metadata/plate_1.gcode + project_settings.config + slice_info.config)
+    so Kobra X / S1 firmware (gklib) reads flush_volumes_matrix natively."""
+    try:
+        tail = gcode_bytes[-131072:].decode("utf-8", errors="ignore")
+        m_mat = re.search(r";\s*flush_volumes_matrix\s*=\s*([0-9.,\s]+)", tail)
+        if not m_mat:
+            return None, None
+        flush_mat = [str(x.strip()) for x in m_mat.group(1).split(",") if x.strip()]
+        mat_n = int(round(len(flush_mat) ** 0.5))
+        if mat_n < 2 or mat_n * mat_n != len(flush_mat):
+            return None, None
+        m_vec = re.search(r";\s*flush_volumes_vector\s*=\s*([0-9.,\s]+)", tail)
+        flush_vec = [str(x.strip()) for x in m_vec.group(1).split(",") if x.strip()] if m_vec else ["140"] * (mat_n * 2)
+        meta = _parse_gcode_metadata(gcode_bytes)
+        used_fils = meta.get("filaments") or []
+        if len(used_fils) < 2:
+            return None, None
+
+        # Build flush_volumes_chan_multipliers_str matching AnycubicSlicerNext
+        m_cols = re.search(r";\s*filament_colour\s*=\s*([^\r\n]+)", tail)
+        raw_cols = [c.strip().upper() for c in m_cols.group(1).split(";") if c.strip()] if m_cols else []
+        chan_mult_map = {c: 1 for c in raw_cols} if raw_cols else {}
+        proj_cfg = {
+            "flush_into_infill": "0",
+            "flush_into_objects": "0",
+            "flush_into_support": "0",
+            "flush_multiplier": "1",
+            "printer_flush_multiplier": "1",
+            "flush_volumes_chan_multipliers": ["1"] * mat_n,
+            "flush_volumes_chan_multipliers_str": json.dumps(chan_mult_map, separators=(",", ":")),
+            "flush_volumes_matrix": flush_mat,
+            "flush_volumes_vector": flush_vec,
+        }
+        weight_g = meta.get("weight_g") or 0.0
+        time_sec = meta.get("time_sec") or 0
+        fil_xml_lines = []
+        for f in used_fils:
+            fid = int(f.get("paint_index", 0)) + 1
+            fhex = str(f.get("hex") or "#FFFFFF").upper()
+            fmat = str(f.get("material") or "PLA")
+            fg = float(f.get("grams") or 0.0)
+            fm = round(fg / 2.98, 2) if fg > 0 else 0.0
+            fil_xml_lines.append(
+                f'    <filament id="{fid}" tray_info_idx="GFPLA" type="{fmat}" color="{fhex}" used_m="{fm}" used_g="{fg:.2f}" />'
+            )
+        m_model = re.search(r";\s*printer_model\s*=\s*([^\r\n]+)", tail)
+        printer_model_id = (m_model.group(1).strip().replace('"', "") if m_model else "") or "Anycubic Kobra X"
+        m_noz = re.search(r";\s*nozzle_diameter\s*=\s*([0-9.]+)", tail)
+        nozzle_diam = m_noz.group(1).strip() if m_noz else "0.4"
+        slice_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<config>\n'
+            '  <header>\n'
+            '    <header_item key="X-ACNext-Client-Type" value="slicer"/>\n'
+            '    <header_item key="X-ACNext-Client-Version" value="2.0.0.7 20261126120133"/>\n'
+            '  </header>\n'
+            '  <plate>\n'
+            '    <metadata key="index" value="1"/>\n'
+            f'    <metadata key="printer_model_id" value="{printer_model_id}"/>\n'
+            f'    <metadata key="nozzle_diameters" value="{nozzle_diam}"/>\n'
+            '    <metadata key="timelapse_type" value="0"/>\n'
+            f'    <metadata key="prediction" value="{int(time_sec)}"/>\n'
+            f'    <metadata key="weight" value="{float(weight_g):.2f}"/>\n'
+            '    <metadata key="outside" value="false"/>\n'
+            '    <metadata key="support_used" value="false"/>\n'
+            '    <metadata key="label_object_enabled" value="false"/>\n'
+            + "\n".join(fil_xml_lines) + "\n"
+            '  </plate>\n'
+            '</config>\n'
+        )
+        content_types = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">\n'
+            ' <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>\n'
+            ' <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>\n'
+            ' <Default Extension="png" ContentType="image/png"/>\n'
+            ' <Default Extension="gcode" ContentType="text/x.gcode"/>\n'
+            '</Types>\n'
+        )
+        rels_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n'
+            ' <Relationship Target="/Metadata/plate_1.png" Id="rel-2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail"/>\n'
+            '</Relationships>\n'
+        )
+        md5_hex = hashlib.md5(gcode_bytes).hexdigest().upper()
+        # Extract header+thumbnail metadata block for Metadata/plate_1.gcode.metadata
+        meta_end = gcode_bytes.find(b"; THUMBNAIL_BLOCK_END")
+        if meta_end >= 0:
+            meta_bytes = gcode_bytes[:meta_end + len(b"; THUMBNAIL_BLOCK_END")] + b"\n"
+        else:
+            hdr_end = gcode_bytes.find(b"; HEADER_BLOCK_END")
+            meta_bytes = (gcode_bytes[:hdr_end + len(b"; HEADER_BLOCK_END")] + b"\n") if hdr_end >= 0 else gcode_bytes[:4096]
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", content_types)
+            zf.writestr("_rels/.rels", rels_xml)
+            zf.writestr("Metadata/plate_1.gcode", gcode_bytes)
+            zf.writestr("Metadata/plate_1.gcode.md5", md5_hex)
+            zf.writestr("Metadata/plate_1.gcode.metadata", meta_bytes)
+            zf.writestr("Metadata/project_settings.config", json.dumps(proj_cfg, indent=2))
+            zf.writestr("Metadata/slice_info.config", slice_xml)
+            thumb_b64 = meta.get("thumbnail")
+            if thumb_b64:
+                try:
+                    raw_png = base64.b64decode(thumb_b64.split(",", 1)[-1])
+                    zf.writestr("Metadata/plate_1.png", raw_png)
+                    zf.writestr("Metadata/plate_1_small.png", raw_png)
+                except Exception:
+                    pass
+        base_n = gcode_name if gcode_name.lower().endswith(".gcode.3mf") else (gcode_name + ".3mf")
+        return buf.getvalue(), base_n
+    except Exception:
+        return None, None
+
+
+def upload_gcode_bytes(data, name, on_progress=None, bundle_bytes=None, bundle_name=None):
+    """Upload G-code (or full .gcode.3mf bundle when provided/multicolor) held in memory."""
     name = os.path.basename(str(name or "").replace("\\", "/")).strip()
     if not name:
         name = "upload.gcode"
@@ -4173,6 +4294,19 @@ def upload_gcode_bytes(data, name, on_progress=None):
     if not body:
         raise UploadError("That G-code file is empty.")
     body = _ensure_anycubic_gcode_metadata(body)
+    # Cache skip-object geometry from the extracted G-code first
+    _cache_gcode_object_geometry(body, bundle_name or name)
+    # If multicolor and OrcaSlicer sent standalone .gcode, wrap it into a .gcode.3mf bundle
+    # so Kobra X / S1 / 3 firmware reads flush_volumes_matrix natively.
+    if not bundle_bytes:
+        bundle_bytes, bundle_name = _wrap_gcode_as_3mf(body, name)
+    if bundle_bytes and bundle_name and str(bundle_name).lower().endswith(".gcode.3mf"):
+        try:
+            b_bytes = bytes(bundle_bytes)
+            b_name = os.path.basename(str(bundle_name).replace("\\", "/")).strip()
+            return _upload_gcode_common(b_bytes, b_name, len(b_bytes), on_progress)
+        except Exception:
+            pass
     return _upload_gcode_common(body, name, len(body), on_progress)
 
 
@@ -4531,7 +4665,7 @@ def _ensure_anycubic_gcode_metadata(gcode_bytes):
         head_sample = gcode_bytes[:16384].decode("utf-8", errors="ignore")
         tail_sample = gcode_bytes[-131072:].decode("utf-8", errors="ignore")
 
-        # 1. Inject Anycubic Slicer Next project_info flush header for Kobra X firmware
+        # 1. Inject Anycubic Slicer Next paint_info + project_info flush header for Kobra X firmware
         if not re.search(r";\s*project_info\s*=", head_sample, re.IGNORECASE):
             m_mult = re.search(r";\s*flush_multiplier\s*=\s*([0-9.]+)", tail_sample)
             m_mat = re.search(r";\s*flush_volumes_matrix\s*=\s*([0-9.,\s]+)", tail_sample)
@@ -4542,22 +4676,79 @@ def _ensure_anycubic_gcode_metadata(gcode_bytes):
                     flush_mat = [float(x.strip()) for x in m_mat.group(1).split(",") if x.strip()]
                     flush_vec = [float(x.strip()) for x in m_vec.group(1).split(",") if x.strip()] if m_vec else [140.0, 140.0, 140.0, 140.0, 140.0, 140.0]
                     if flush_mat:
+                        hdr_lines = []
+                        hdr_meta = _parse_gcode_metadata(gcode_bytes)
+                        used_fils = hdr_meta.get("filaments") or []
+                        if not re.search(r";\s*paint_info\s*=", head_sample, re.IGNORECASE) and used_fils:
+                            hdr_paint = [
+                                {
+                                    "material_type": str(f.get("material") or "PLA"),
+                                    "paint_color": list(f.get("color") or [140, 140, 140]),
+                                    "paint_index": int(f.get("paint_index", 0)),
+                                }
+                                for f in used_fils
+                            ]
+                            hdr_lines.append("; paint_info = " + json.dumps(hdr_paint, separators=(",", ":")))
+                        # Keep full N x N flush_volumes_matrix (never shrink, because G-code T<n> uses original tool indices)
+                        # and match flush_volumes_chan_multipliers length to N (exact AnycubicSlicerNext format).
+                        mat_n = int(round(len(flush_mat) ** 0.5))
+                        chan_n = mat_n if (mat_n * mat_n == len(flush_mat) and mat_n > 0) else max(1, len(used_fils))
+                        if len(flush_vec) < chan_n * 2:
+                            flush_vec = [140.0] * (chan_n * 2)
+                        # OrcaSlicer stores already-effective values in flush_volumes_matrix when edited manually,
+                        # so use flush_multiplier=1.0 in project_info to avoid scaling them down by 0.7.
                         proj_info = {
-                            "flush_multiplier": flush_mult,
-                            "flush_volumes_chan_multipliers": [1.0, 1.0, 1.0, 1.0],
+                            "flush_multiplier": 1.0,
+                            "flush_volumes_chan_multipliers": [1.0] * chan_n,
                             "flush_volumes_matrix": flush_mat,
                             "flush_volumes_vector": flush_vec,
                         }
-                        hdr_inject = (
-                            "; project_info = " + json.dumps(proj_info, separators=(",", ":")) + "\n"
-                            "; flush_multiplier_calculate_by_acnext: 1\n"
-                        ).encode("utf-8")
+                        hdr_lines.append("; project_info = " + json.dumps(proj_info, separators=(",", ":")))
+                        hdr_lines.append("; flush_multiplier_calculate_by_acnext: 1")
+                        hdr_lines.append("; test_mode: 0")
+                        hdr_inject = ("\n".join(hdr_lines) + "\n").encode("utf-8")
                         marker = b"; HEADER_BLOCK_END"
                         idx = gcode_bytes.find(marker, 0, 16384)
                         if idx >= 0:
                             gcode_bytes = gcode_bytes[:idx] + hdr_inject + gcode_bytes[idx:]
                         else:
                             gcode_bytes = hdr_inject + gcode_bytes
+                        # Match AnycubicSlicerNext generator line so Kobra X firmware enables project_info parser
+                        gcode_bytes = re.sub(
+                            rb"; generated by OrcaSlicer [^\r\n]+",
+                            b"; generated by AnycubicSlicerNext 2.0.0.7 (OrcaSlicer)",
+                            gcode_bytes,
+                            count=1,
+                        )
+                        # Inject AnycubicSlicerNext / issue #15696 footer flush keys right after flush_into_support
+                        if b"; flush_multiplier_any" not in gcode_bytes[-131072:]:
+                            m_cols = re.search(r";\s*filament_colour\s*=\s*([^\r\n]+)", tail_sample)
+                            raw_cols = [c.strip().upper() for c in m_cols.group(1).split(";") if c.strip()] if m_cols else []
+                            chan_map = {c: 1 for c in raw_cols} if raw_cols else {}
+                            chan_str_json = json.dumps(chan_map, separators=(",", ":")).replace('"', '\\"')
+                            footer_flush = (
+                                "; flush_multiplier_any = 1\n"
+                                "; flush_volumes_chan_multipliers = %s\n"
+                                "; flush_volumes_chan_multipliers_str = %s\n"
+                                "; printer_flush_multiplier = 1\n"
+                            ) % (",".join(["1"] * chan_n), chan_str_json)
+                            # Keep footer flush_multiplier consistent with project_info (1.0) because Orca matrix is already multiplied
+                            tail_start = max(0, len(gcode_bytes) - 131072)
+                            tail_bytes = gcode_bytes[tail_start:]
+                            footer_flush_bytes = footer_flush.encode("utf-8")
+                            tail_bytes = re.sub(
+                                rb"(;\s*flush_into_support\s*=\s*[^\r\n]+\r?\n)",
+                                lambda m: m.group(1) + footer_flush_bytes,
+                                tail_bytes,
+                                count=1,
+                            )
+                            tail_bytes = re.sub(
+                                rb"(;\s*flush_multiplier\s*=\s*)[^\r\n]+",
+                                rb"\g<1>1",
+                                tail_bytes,
+                                count=1,
+                            )
+                            gcode_bytes = gcode_bytes[:tail_start] + tail_bytes
                 except Exception:
                     pass
 
@@ -5220,7 +5411,11 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         if not data:
             self._error(400, "That G-code file is empty.")
             return
+        bundle_bytes = None
+        bundle_name = None
         if bundle:
+            bundle_bytes = data
+            bundle_name = filename
             try:
                 data = _gcode_from_3mf(
                     data, _field_value(fields, "plateindex"))
@@ -5269,7 +5464,7 @@ class _BridgeHandler(BaseHTTPRequestHandler):
                     _wb_remember_thumb(filename, gcode_meta.get("thumbnail"), persist=True)
                 except Exception:
                     pass
-            result = upload_gcode_bytes(data, filename, progress)
+            result = upload_gcode_bytes(data, filename, progress, bundle_bytes=bundle_bytes, bundle_name=bundle_name)
             confirm_mode = bool(_get_wb_print_prefs().get("confirm_before_print", True))
             if print_it and confirm_mode:
                 with STATE.lock:
@@ -5612,6 +5807,7 @@ def control_print(action, confirmed=False):
 # ============================================================================
 _wb_cmd_lock = threading.Lock()
 _wb_light_on = False
+_wb_light_type = None
 _wb_speed_mode = 2
 _wb_fan_pct = None
 _wb_mqtt_temp = None
@@ -6431,23 +6627,36 @@ def wb_set_speed_mode(mode):
 
 
 def wb_set_light(on):
-    global _wb_light_on
+    global _wb_light_on, _wb_light_type
     on = bool(on)
     with STATE.lock:
         pr = dict(STATE.printer or {})
     model_str = (str(pr.get("model") or "") + " " + str(pr.get("name") or "")).lower()
-    # Kobra S1 / S1 Max chamber LED uses type=1 (or type=2); Kobra X camera light uses type=3
-    light_types = (1, 2, 3) if ("s1" in model_str) else (3, 1, 2)
+    # Use the exact light type reported by the printer over MQTT light/report when known
+    if _wb_light_type in (1, 2, 3):
+        light_types = (_wb_light_type,)
+        send_all = False
+    elif "s1" in model_str:
+        # Cloud returns HTTP 200 even for unused types on S1, so send all 3 if type not yet reported
+        light_types = (3, 2, 1)
+        send_all = True
+    else:
+        light_types = (3, 1, 2)
+        send_all = False
     ok, msg = False, ""
     for lt in light_types:
-        ok, msg = _send_wb_order(
+        r_ok, r_msg = _send_wb_order(
             1233,
             data={"type": lt, "status": 1 if on else 0, "brightness": 100 if on else 0},
             use_project=False,
             str_order_id=True,
         )
-        if ok:
-            break
+        if r_ok:
+            ok, msg = True, r_msg
+            if not send_all:
+                break
+        elif not ok:
+            msg = r_msg
     if not ok:
         return False, msg
     _wb_light_on = on

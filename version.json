@@ -1,6 +1,6 @@
 {
-    "version":  "1.6.9",
-    "sha256":  "b358a29d80d041afad3fecb72ca6c4790962cf79a59d1bbfdfca1915aab7e5e9",
-    "updated_at":  "2026-12-14T03:22:37Z",
-    "notes":  "v1.6.9: Automatic Kobra X project_info flush header injection so OrcaSlicer Flushing Volumes work natively and eliminate multicolor bleeding."
+    "version":  "1.6.10",
+    "sha256":  "6a8b3b818b569381ce2d017ff9505eacf11ba4429977b447114f6bf90f7477f3",
+    "updated_at":  "2026-12-15T03:42:42Z",
+    "notes":  "Full multicolor Flushing volumes support over Anycubic Cloud on Kobra X and ACE printers (automatic .gcode.3mf packaging + full Anycubic Slicer Next flush metadata, scale-verified) and automatic chamber light type detection for Kobra S1 / S1 Max"
 }

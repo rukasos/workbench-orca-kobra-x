@@ -1,9 +1,24 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.9** em `2026-12-13`).  
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.9** (`2026-12-13`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.10** em `2026-12-14`).  
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.10** (`2026-12-14`).
 
 ---
+
+## [1.6.10] — 2026-12-14
+### Português (PT-BR)
+- **Volumes de purga multicor (`Flushing volumes`) 100% funcionais pela Anycubic Cloud na Kobra X (e impressoras ACE):**
+  - Empacotamento automático de arquivos multicor em **`.gcode.3mf`** (`Metadata/plate_1.gcode`, `.md5`, `.metadata`, `project_settings.config`, `slice_info.config`) com modelo de impressora e bico dinâmicos (compatível com Kobra X, Kobra 3, Kobra 3 Max, Kobra S1 e S1 Max) e fallback seguro para `.gcode`.
+  - Injeção completa dos metadados de purga do Anycubic Slicer Next (`; paint_info`, `; project_info` com matriz `N×N` intacta, `; flush_multiplier_calculate_by_acnext: 1`, `; test_mode: 0`, `; flush_multiplier_any = 1`, `; flush_volumes_chan_multipliers`, `; flush_volumes_chan_multipliers_str` e `; printer_flush_multiplier = 1`) — validado na balança igualando exatamente a purga do Anycubic Slicer Next e eliminando manchas em trocas de cor (ex.: Marrom → Branco).
+- **Auto-detecção da luz da câmara na Kobra S1 / S1 Max:**
+  - O plugin agora captura automaticamente o `type` real reportado pela impressora no evento MQTT `light/report` e aplica fallback multi-tipo `(3, 2, 1)` quando necessário, permitindo ligar/desligar a luz da câmara diretamente pelo botão do Workbench.
+
+### English
+- **Full multicolor `Flushing volumes` support over Anycubic Cloud on Kobra X (and ACE printers):**
+  - Automatically wraps multicolor prints into a native **`.gcode.3mf`** bundle (`Metadata/plate_1.gcode`, `.md5`, `.metadata`, `project_settings.config`, `slice_info.config`) with dynamic printer model and nozzle metadata (supporting Kobra X, Kobra 3, Kobra 3 Max, Kobra S1, and S1 Max) plus automatic fallback to `.gcode`.
+  - Injects the complete Anycubic Slicer Next flush metadata set (`; paint_info`, full `N×N` `; project_info`, `; flush_multiplier_calculate_by_acnext: 1`, `; test_mode: 0`, `; flush_multiplier_any = 1`, `; flush_volumes_chan_multipliers`, `; flush_volumes_chan_multipliers_str`, and `; printer_flush_multiplier = 1`) — scale-verified to match Anycubic Slicer Next purge weight and eliminate dark-to-white color bleeding.
+- **Kobra S1 / S1 Max chamber light auto-detection:**
+  - Automatically captures the printer's exact light `type` ID from MQTT `light/report` payloads and sends multi-type fallback `(3, 2, 1)` when unknown so the chamber light toggle button works natively on Kobra S1 / S1 Max.
 
 ## [1.6.9] — 2026-12-13
 ### Português (PT-BR)

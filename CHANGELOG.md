@@ -1,9 +1,20 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.11** em `2026-12-15`).  
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.11** (`2026-12-15`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.12** em `2026-12-15`).  
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.12** (`2026-12-15`).
 
 ---
+
+## [1.6.12] — 2026-12-15
+### Português (PT-BR)
+- **Correção de contraste no Tema Claro (Light Mode):**
+  - Corrigido o seletor de idioma (`PT-BR` / `English` etc.) na barra lateral para exibir texto escuro sobre fundo branco com contraste nítido.
+  - Reforçadas as bordas, divisórias, textos secundários (`--border`, `--border-subtle`, `--fg-secondary`, `--fg-muted`) e a legibilidade de botões desabilitados no Tema Claro.
+
+### English
+- **Light Mode contrast fixes:**
+  - Fixed the language selector dropdown in the left sidebar so it renders crisp dark text on a white surface.
+  - Strengthened borders, dividers, secondary/muted text tokens, and disabled button legibility in Light Mode.
 
 ## [1.6.11] — 2026-12-15
 ### Português (PT-BR)

@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.6.11"
+# version = "1.6.12"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -198,7 +198,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.6.11"
+PLUGIN_VERSION = "1.6.12"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -8673,13 +8673,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     --sidebar: #eaeaeD;
     --surface: #ffffff;
     --surface-2: #f6f6f9;
-    --surface-hover: #f1f1f4;
-    --surface-active: #e6e6eb;
-    --border: #dcdce1;
-    --border-subtle: #e9e9ed;
+    --surface-hover: #ececf0;
+    --surface-active: #e0e0e6;
+    --border: #c5c5ce;
+    --border-subtle: #dcdce2;
     --fg: #18181b;
-    --fg-secondary: #4a4a52;
-    --fg-muted: #64646e;
+    --fg-secondary: #383840;
+    --fg-muted: #55555f;
     --accent: #00796b;
     --accent-hover: #006458;
     --accent-fg: #ffffff;
@@ -10284,7 +10284,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     box-shadow: 0 0 0 3px var(--accent-soft);
   }
   .temp-set-row input[type="number"] { flex: 1; width: auto; min-width: 0; }
-  .rail-footer select { background: transparent; border-color: var(--border); cursor: pointer; }
+  .rail-footer select, select#langSelect {
+    background-color: var(--input-bg);
+    color: var(--fg);
+    border-color: var(--border);
+    cursor: pointer;
+  }
+  [data-theme="light"] .rail-footer select,
+  [data-theme="light"] select#langSelect {
+    background-color: var(--surface);
+    color: var(--fg);
+  }
+  [data-theme="light"] button:disabled { opacity: 0.56; }
 
   /* ---- Badges ---- */
   .badge { padding: 3px 9px; border-radius: 999px; font-size: 11.5px; }

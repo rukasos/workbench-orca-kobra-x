@@ -1,6 +1,6 @@
 {
-    "version":  "1.6.11",
-    "sha256":  "70ebe06883a23ef5fcf91b7805bb9d6e95d3c96c8a53ea0d249ac3905135305d",
-    "updated_at":  "2026-12-15T19:42:33Z",
-    "notes":  "Refined Dark and Light UI/UX redesign (aligned dividers, unified segmented controls, drawn SVG icons, 2-column responsive layout down to 900px) and complete 9-language camera placeholder translation"
+    "version":  "1.6.12",
+    "sha256":  "281d12d7b7b4e78f525fa433dec2166a6c6794ac1944c2989cfa404082cb0ef4",
+    "updated_at":  "2026-12-16T01:00:13Z",
+    "notes":  "Light Mode contrast fixes for language selector, borders, dividers, secondary text, and disabled buttons"
 }

@@ -1,9 +1,18 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.12** em `2026-12-15`).  
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.12** (`2026-12-15`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.13** em `2026-12-16`).  
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.13** (`2026-12-16`).
 
 ---
+
+## [1.6.13] — 2026-12-16
+### Português (PT-BR)
+- **Estimativa de purga multicor + Total real na janela "Iniciar impressão":**
+  - Em impressões multicor, o plugin agora conta automaticamente as trocas de ferramenta (`T<n>`) no G-code, cruza com a `flush_volumes_matrix` e a densidade do filamento, e exibe **`Purga est.: +X,X g (N trocas) · Total: Y,Y g`** logo abaixo do peso do filamento (traduzido nos 9 idiomas e validado na balança).
+
+### English
+- **Estimated multicolor purge + real total filament in the "Start Print" dialog:**
+  - For multicolor prints, the plugin now counts every `T<n>` toolchange in the G-code, multiplies by the `flush_volumes_matrix` and filament density, and displays **`Est. purge: +X.X g (N swaps) · Total: Y.Y g`** right below the filament weight (translated across all 9 languages and scale-verified).
 
 ## [1.6.12] — 2026-12-15
 ### Português (PT-BR)

@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.6.12"
+# version = "1.6.13"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -198,7 +198,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.6.12"
+PLUGIN_VERSION = "1.6.13"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -4517,6 +4517,8 @@ def _parse_gcode_metadata(gcode_bytes):
         "time_str": "",
         "weight_g": None,
         "length_m": None,
+        "purge_g": None,
+        "toolchanges": 0,
         "total_layers": None,
         "model_size": "",
         "filaments": [],
@@ -4629,6 +4631,34 @@ def _parse_gcode_metadata(gcode_bytes):
             mlay = re.search(r";\s*total_layers\s*[:=]\s*(\d+)", text, re.IGNORECASE)
         if mlay:
             meta["total_layers"] = int(mlay.group(1))
+
+        # 5b. Estimated chute purge [g] from T<n> transitions + flush_volumes_matrix
+        try:
+            fvm_m = re.search(r";\s*flush_volumes_matrix\s*=\s*([0-9.,\s]+)", text)
+            if fvm_m:
+                fvm = [float(x.strip()) for x in fvm_m.group(1).split(",") if x.strip()]
+                mat_n = int(round(len(fvm) ** 0.5))
+                if mat_n >= 2 and mat_n * mat_n == len(fvm):
+                    dens_list = _parse_num_list(r";\s*filament_density\s*[:=]\s*([^\r\n]+)")
+                    avg_dens = (sum(dens_list) / len(dens_list)) if dens_list else 1.24
+                    if avg_dens <= 0:
+                        avg_dens = 1.24
+                    body_txt = gcode_bytes.decode("utf-8", errors="ignore")
+                    curr_t = None
+                    t_changes = 0
+                    purge_mm3 = 0.0
+                    for tm in re.finditer(r"(?m)^T(\d+)\b", body_txt):
+                        nxt = int(tm.group(1))
+                        if curr_t is not None and nxt != curr_t:
+                            t_changes += 1
+                            if 0 <= curr_t < mat_n and 0 <= nxt < mat_n:
+                                purge_mm3 += fvm[curr_t * mat_n + nxt]
+                        curr_t = nxt
+                    if t_changes > 0 and purge_mm3 > 0:
+                        meta["toolchanges"] = t_changes
+                        meta["purge_g"] = round((purge_mm3 / 1000.0) * avg_dens, 1)
+        except Exception:
+            pass
 
         # 6. Model dimensions (X, Y, Z in mm)
         msize = re.search(r";\s*model_size\s*[:=]\s*([0-9.,\s]+)", text, re.IGNORECASE)
@@ -13884,6 +13914,7 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
     <div id="previewStats" class="preview-stats" style="display:none;">
       <div id="statTime" class="stat-line"></div>
       <div id="statMat" class="stat-line"></div>
+      <div id="statPurge" class="stat-line" style="display:none;"></div>
     </div>
   </div>
   <div id="printerWarn" class="printer-warn"></div>
@@ -13992,6 +14023,30 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
   if (PAYLOAD.length_m != null) matParts.push(String(PAYLOAD.length_m).replace(".", ",") + " m");
   if (matParts.length) {
     document.getElementById("statMat").innerHTML = "<span>Filamento:</span> " + matParts.join(" / ");
+    hasStats = true;
+  }
+  if (PAYLOAD.purge_g != null && Number(PAYLOAD.purge_g) > 0) {
+    var lang = (PAYLOAD.prefs && PAYLOAD.prefs.language) || "pt";
+    var PURGE_I18N = {
+      pt: ["Purga est.:", "trocas", "Total:"],
+      en: ["Est. purge:", "swaps", "Total:"],
+      es: ["Purga est.:", "cambios", "Total:"],
+      de: ["Gesch. Spülung:", "Wechsel", "Gesamt:"],
+      fr: ["Purge est. :", "chang.", "Total :"],
+      it: ["Spurgo st.:", "cambi", "Totale:"],
+      zh: ["预估冲刷：", "次换色", "总计："],
+      ru: ["Оцен. продувка:", "смен", "Итого:"],
+      ja: ["推定パージ:", "回切替", "合計:"]
+    };
+    var pi = PURGE_I18N[lang] || PURGE_I18N.en;
+    var pgStr = "+" + String(PAYLOAD.purge_g).replace(".", ",") + " g";
+    var tcStr = PAYLOAD.toolchanges ? (" (" + PAYLOAD.toolchanges + " " + pi[1] + ")") : "";
+    var totStr = (PAYLOAD.weight_g != null)
+      ? (" · " + pi[2] + " " + String((Number(PAYLOAD.weight_g) + Number(PAYLOAD.purge_g)).toFixed(1)).replace(".", ",") + " g")
+      : "";
+    var spEl = document.getElementById("statPurge");
+    spEl.innerHTML = "<span>" + pi[0] + "</span> " + pgStr + tcStr + totStr;
+    spEl.style.display = "";
     hasStats = true;
   }
   if (hasStats) document.getElementById("previewStats").style.display = "flex";
@@ -14478,6 +14533,8 @@ def _show_start_print_dialog(pending, page=None):
         "time_str": meta.get("time_str") or "",
         "weight_g": meta.get("weight_g"),
         "length_m": meta.get("length_m"),
+        "purge_g": meta.get("purge_g"),
+        "toolchanges": meta.get("toolchanges") or 0,
         "filaments": gcode_fils,
         "printer_slots": default_slots,
         "suggested": default_suggested,

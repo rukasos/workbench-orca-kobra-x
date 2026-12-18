@@ -1,6 +1,6 @@
 {
-    "version":  "1.6.13",
-    "sha256":  "ad9cbfb72709003f0af14e4a023c5ea7827f10e94f190e5b8470d379f1c28c4a",
-    "updated_at":  "2026-12-17T02:09:52Z",
-    "notes":  "Estimated multicolor purge weight and real total filament in the Start Print dialog (9 languages, scale-verified)"
+    "version":  "1.6.14",
+    "sha256":  "b8684ed0c8f4edec30ed8632e23e43a5868f4637a13c443870e045cb5cfdfe05",
+    "updated_at":  "2026-12-18T01:36:19Z",
+    "notes":  "Dashboard dividers removed in light and dark themes"
 }

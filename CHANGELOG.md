@@ -1,9 +1,17 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.13** em `2026-12-16`).  
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.13** (`2026-12-16`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.14** em `2026-12-18`).  
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.14** (`2026-12-18`).
 
 ---
+
+## [1.6.14] ? 2026-12-18
+
+### Portugu?s (PT-BR)
+- Removidas as divis?rias entre os pain?is do dashboard para uma interface mais limpa nos temas claro e escuro.
+
+### English
+- Removed dashboard panel dividers for a cleaner interface in both light and dark themes.
 
 ## [1.6.13] — 2026-12-16
 ### Português (PT-BR)

@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.6.13"
+# version = "1.6.14"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -198,7 +198,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.6.13"
+PLUGIN_VERSION = "1.6.14"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -10406,6 +10406,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .col-left { border-right: 0; border-bottom: 1px solid var(--border-subtle); overflow: visible; }
     .col-right { overflow: visible; }
   }
+  .rail, .rail-section, .rail-footer, .col-left,
+  .left-bottom, .zone-div, .zone-sep { border: 0; }
 </style>
 </head>
 <body>

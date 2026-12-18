@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.5.9"
+# version = "1.6.14"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -94,6 +94,7 @@ MQTT_HOST = "mqtt-universe.anycubic.com"
 MQTT_PORT = 8883
 MQTT_SUB_TEMPLATE = "anycubic/anycubicCloud/v1/+/public/{machine_type}/{unionid}/#"
 MQTT_VIDEO_TEMPLATE = "anycubic/anycubicCloud/v1/web/printer/{machine_type}/{unionid}/video"
+MQTT_SKIP_TEMPLATE = "anycubic/anycubicCloud/v1/web/printer/{machine_type}/{unionid}/skip"
 # paho-mqtt passes source_address=("", 0) to socket.create_connection even when
 # no bind address is configured, so the host's audit hook sees socket.bind.
 # A first connect can be blocked while the permission prompt is open; retry
@@ -107,6 +108,8 @@ UPLOAD_LOCK_PATH = "/v2/cloud_storage/lockStorageSpace"
 UPLOAD_UNLOCK_PATH = "/v2/cloud_storage/unlockStorageSpace"
 UPLOAD_CLAIM_PATH = "/v2/profile/newUploadFile"
 SEND_ORDER_PATH = "/work/operation/sendOrder"
+GCODE_INFO_PATH = "/work/gcode/info"
+SKIP_OBJECTS_ORDER_ID = 1238
 PROJECTS_PATH = "/work/project/getProjects"
 USER_FILES_PATH = "/work/index/files"
 DELETE_CLOUD_FILES_PATH = "/work/index/delFiles"
@@ -195,7 +198,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.5.10"
+PLUGIN_VERSION = "1.6.14"
 
 # Updates are managed natively by OrcaSlicer Plugin Hub (Orca Cloud).
 def updater_status() -> dict:
@@ -2929,6 +2932,36 @@ class MqttService:
             return False, "Could not publish %s (rc=%s)." % (action, rc)
         return True, msgid
 
+    def publish_skip_query(self):
+        """Query currently skipped objects on the active print via MQTT skip/query_obj."""
+        with STATE.lock:
+            printer = dict(STATE.printer or {})
+            connected = STATE.mqtt_connected
+        client = self.client
+        if not self.running or not connected or client is None:
+            return False, "MQTT is not connected."
+        key = printer.get("key") or ""
+        if not key:
+            return False, "Select a printer first."
+        topic = MQTT_SKIP_TEMPLATE.format(
+            machine_type=printer.get("machine_type", 20021), unionid=key)
+        msgid = str(uuid.uuid4())
+        payload = {
+            "type": "skip",
+            "action": "query_obj",
+            "timestamp": int(_now() * 1000),
+            "msgid": msgid,
+            "data": None,
+        }
+        try:
+            info = client.publish(topic, json.dumps(payload), qos=1)
+        except Exception as exc:
+            return False, "Could not publish skip query: %s" % exc
+        rc = getattr(info, "rc", 0)
+        if rc != 0:
+            return False, "Could not publish skip query (rc=%s)." % rc
+        return True, msgid
+
     # ---- lifecycle ---------------------------------------------------------
 
     def start(self):
@@ -3103,7 +3136,7 @@ class MqttService:
                     "ts": round(_now(), 1),
                 })
                 del STATE.recent_messages[:-10]
-                global _wb_mqtt_temp, _wb_mqtt_temp_ts, _wb_mqtt_fan, _wb_mqtt_light, _wb_mqtt_mcb, _wb_light_on, _wb_fan_pct
+                global _wb_mqtt_temp, _wb_mqtt_temp_ts, _wb_mqtt_fan, _wb_mqtt_light, _wb_mqtt_mcb, _wb_light_on, _wb_light_type, _wb_fan_pct
                 global _wb_last_layer_seen, _wb_last_progress_seen, _wb_stage_current
                 _stop_words = {"stop", "stopped", "stoped", "cancel", "cancelled", "canceled"}
                 _idle_words = {"free", "idle", "ready"}
@@ -3267,6 +3300,9 @@ class MqttService:
                     lv = _as_int(_find([payload], ["status"]))
                     if lv is not None:
                         _wb_light_on = bool(lv)
+                    lt_rep = _as_int(_find([payload], ["type"]))
+                    if lt_rep is not None and lt_rep in (1, 2, 3):
+                        _wb_light_type = lt_rep
                 elif "multiColorBox/report" in topic:
                     _wb_mqtt_mcb = payload
                     mcb_stage = _extract_mcb_feed_stage(payload)
@@ -3275,6 +3311,12 @@ class MqttService:
                 elif ("file/report" in topic or "/file" in topic
                       or (isinstance(payload, dict) and str(payload.get("type") or "").strip().lower() == "file")):
                     _wb_handle_mqtt_file_event(self._printer_id, payload)
+                elif ("skip/report" in topic
+                      or (isinstance(payload, dict) and str(payload.get("type") or "").strip().lower() == "skip")):
+                    _wb_handle_mqtt_skip_event(self._printer_id, payload)
+                elif ("buried/report" in topic
+                      or (isinstance(payload, dict) and str(payload.get("action") or "") == "PrintStart")):
+                    _wb_handle_mqtt_print_start_objects(self._printer_id, payload)
         except Exception:
             pass
 
@@ -3901,6 +3943,8 @@ def _upload_gcode_common(source, name, size, on_progress=None):
     if not logged_in or not token:
         raise UploadError("Sign in before uploading.")
 
+    _cache_gcode_object_geometry(source, name)
+
     save_cloud = bool(_get_wb_print_prefs().get("save_to_cloud", False))
     report("lock", 1.0)
     try:
@@ -3975,8 +4019,126 @@ def upload_gcode(path, on_progress=None):
     return _upload_gcode_common(real, name, size, on_progress)
 
 
-def upload_gcode_bytes(data, name, on_progress=None):
-    """Upload G-code held in memory (used by the localhost bridge)."""
+def _wrap_gcode_as_3mf(gcode_bytes, gcode_name):
+    """Wrap an enriched multicolor .gcode into an Anycubic Slicer Next compatible
+    .gcode.3mf ZIP (Metadata/plate_1.gcode + project_settings.config + slice_info.config)
+    so Kobra X / S1 firmware (gklib) reads flush_volumes_matrix natively."""
+    try:
+        tail = gcode_bytes[-131072:].decode("utf-8", errors="ignore")
+        m_mat = re.search(r";\s*flush_volumes_matrix\s*=\s*([0-9.,\s]+)", tail)
+        if not m_mat:
+            return None, None
+        flush_mat = [str(x.strip()) for x in m_mat.group(1).split(",") if x.strip()]
+        mat_n = int(round(len(flush_mat) ** 0.5))
+        if mat_n < 2 or mat_n * mat_n != len(flush_mat):
+            return None, None
+        m_vec = re.search(r";\s*flush_volumes_vector\s*=\s*([0-9.,\s]+)", tail)
+        flush_vec = [str(x.strip()) for x in m_vec.group(1).split(",") if x.strip()] if m_vec else ["140"] * (mat_n * 2)
+        meta = _parse_gcode_metadata(gcode_bytes)
+        used_fils = meta.get("filaments") or []
+        if len(used_fils) < 2:
+            return None, None
+
+        # Build flush_volumes_chan_multipliers_str matching AnycubicSlicerNext
+        m_cols = re.search(r";\s*filament_colour\s*=\s*([^\r\n]+)", tail)
+        raw_cols = [c.strip().upper() for c in m_cols.group(1).split(";") if c.strip()] if m_cols else []
+        chan_mult_map = {c: 1 for c in raw_cols} if raw_cols else {}
+        proj_cfg = {
+            "flush_into_infill": "0",
+            "flush_into_objects": "0",
+            "flush_into_support": "0",
+            "flush_multiplier": "1",
+            "printer_flush_multiplier": "1",
+            "flush_volumes_chan_multipliers": ["1"] * mat_n,
+            "flush_volumes_chan_multipliers_str": json.dumps(chan_mult_map, separators=(",", ":")),
+            "flush_volumes_matrix": flush_mat,
+            "flush_volumes_vector": flush_vec,
+        }
+        weight_g = meta.get("weight_g") or 0.0
+        time_sec = meta.get("time_sec") or 0
+        fil_xml_lines = []
+        for f in used_fils:
+            fid = int(f.get("paint_index", 0)) + 1
+            fhex = str(f.get("hex") or "#FFFFFF").upper()
+            fmat = str(f.get("material") or "PLA")
+            fg = float(f.get("grams") or 0.0)
+            fm = round(fg / 2.98, 2) if fg > 0 else 0.0
+            fil_xml_lines.append(
+                f'    <filament id="{fid}" tray_info_idx="GFPLA" type="{fmat}" color="{fhex}" used_m="{fm}" used_g="{fg:.2f}" />'
+            )
+        m_model = re.search(r";\s*printer_model\s*=\s*([^\r\n]+)", tail)
+        printer_model_id = (m_model.group(1).strip().replace('"', "") if m_model else "") or "Anycubic Kobra X"
+        m_noz = re.search(r";\s*nozzle_diameter\s*=\s*([0-9.]+)", tail)
+        nozzle_diam = m_noz.group(1).strip() if m_noz else "0.4"
+        slice_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<config>\n'
+            '  <header>\n'
+            '    <header_item key="X-ACNext-Client-Type" value="slicer"/>\n'
+            '    <header_item key="X-ACNext-Client-Version" value="2.0.0.7 20261126120133"/>\n'
+            '  </header>\n'
+            '  <plate>\n'
+            '    <metadata key="index" value="1"/>\n'
+            f'    <metadata key="printer_model_id" value="{printer_model_id}"/>\n'
+            f'    <metadata key="nozzle_diameters" value="{nozzle_diam}"/>\n'
+            '    <metadata key="timelapse_type" value="0"/>\n'
+            f'    <metadata key="prediction" value="{int(time_sec)}"/>\n'
+            f'    <metadata key="weight" value="{float(weight_g):.2f}"/>\n'
+            '    <metadata key="outside" value="false"/>\n'
+            '    <metadata key="support_used" value="false"/>\n'
+            '    <metadata key="label_object_enabled" value="false"/>\n'
+            + "\n".join(fil_xml_lines) + "\n"
+            '  </plate>\n'
+            '</config>\n'
+        )
+        content_types = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">\n'
+            ' <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>\n'
+            ' <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>\n'
+            ' <Default Extension="png" ContentType="image/png"/>\n'
+            ' <Default Extension="gcode" ContentType="text/x.gcode"/>\n'
+            '</Types>\n'
+        )
+        rels_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n'
+            ' <Relationship Target="/Metadata/plate_1.png" Id="rel-2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail"/>\n'
+            '</Relationships>\n'
+        )
+        md5_hex = hashlib.md5(gcode_bytes).hexdigest().upper()
+        # Extract header+thumbnail metadata block for Metadata/plate_1.gcode.metadata
+        meta_end = gcode_bytes.find(b"; THUMBNAIL_BLOCK_END")
+        if meta_end >= 0:
+            meta_bytes = gcode_bytes[:meta_end + len(b"; THUMBNAIL_BLOCK_END")] + b"\n"
+        else:
+            hdr_end = gcode_bytes.find(b"; HEADER_BLOCK_END")
+            meta_bytes = (gcode_bytes[:hdr_end + len(b"; HEADER_BLOCK_END")] + b"\n") if hdr_end >= 0 else gcode_bytes[:4096]
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", content_types)
+            zf.writestr("_rels/.rels", rels_xml)
+            zf.writestr("Metadata/plate_1.gcode", gcode_bytes)
+            zf.writestr("Metadata/plate_1.gcode.md5", md5_hex)
+            zf.writestr("Metadata/plate_1.gcode.metadata", meta_bytes)
+            zf.writestr("Metadata/project_settings.config", json.dumps(proj_cfg, indent=2))
+            zf.writestr("Metadata/slice_info.config", slice_xml)
+            thumb_b64 = meta.get("thumbnail")
+            if thumb_b64:
+                try:
+                    raw_png = base64.b64decode(thumb_b64.split(",", 1)[-1])
+                    zf.writestr("Metadata/plate_1.png", raw_png)
+                    zf.writestr("Metadata/plate_1_small.png", raw_png)
+                except Exception:
+                    pass
+        base_n = gcode_name if gcode_name.lower().endswith(".gcode.3mf") else (gcode_name + ".3mf")
+        return buf.getvalue(), base_n
+    except Exception:
+        return None, None
+
+
+def upload_gcode_bytes(data, name, on_progress=None, bundle_bytes=None, bundle_name=None):
+    """Upload G-code (or full .gcode.3mf bundle when provided/multicolor) held in memory."""
     name = os.path.basename(str(name or "").replace("\\", "/")).strip()
     if not name:
         name = "upload.gcode"
@@ -3988,6 +4150,19 @@ def upload_gcode_bytes(data, name, on_progress=None):
     if not body:
         raise UploadError("That G-code file is empty.")
     body = _ensure_anycubic_gcode_metadata(body)
+    # Cache skip-object geometry from the extracted G-code first
+    _cache_gcode_object_geometry(body, bundle_name or name)
+    # If multicolor and OrcaSlicer sent standalone .gcode, wrap it into a .gcode.3mf bundle
+    # so Kobra X / S1 / 3 firmware reads flush_volumes_matrix natively.
+    if not bundle_bytes:
+        bundle_bytes, bundle_name = _wrap_gcode_as_3mf(body, name)
+    if bundle_bytes and bundle_name and str(bundle_name).lower().endswith(".gcode.3mf"):
+        try:
+            b_bytes = bytes(bundle_bytes)
+            b_name = os.path.basename(str(bundle_name).replace("\\", "/")).strip()
+            return _upload_gcode_common(b_bytes, b_name, len(b_bytes), on_progress)
+        except Exception:
+            pass
     return _upload_gcode_common(body, name, len(body), on_progress)
 
 
@@ -4198,6 +4373,8 @@ def _parse_gcode_metadata(gcode_bytes):
         "time_str": "",
         "weight_g": None,
         "length_m": None,
+        "purge_g": None,
+        "toolchanges": 0,
         "total_layers": None,
         "model_size": "",
         "filaments": [],
@@ -4311,6 +4488,34 @@ def _parse_gcode_metadata(gcode_bytes):
         if mlay:
             meta["total_layers"] = int(mlay.group(1))
 
+        # 5b. Estimated chute purge [g] from T<n> transitions + flush_volumes_matrix
+        try:
+            fvm_m = re.search(r";\s*flush_volumes_matrix\s*=\s*([0-9.,\s]+)", text)
+            if fvm_m:
+                fvm = [float(x.strip()) for x in fvm_m.group(1).split(",") if x.strip()]
+                mat_n = int(round(len(fvm) ** 0.5))
+                if mat_n >= 2 and mat_n * mat_n == len(fvm):
+                    dens_list = _parse_num_list(r";\s*filament_density\s*[:=]\s*([^\r\n]+)")
+                    avg_dens = (sum(dens_list) / len(dens_list)) if dens_list else 1.24
+                    if avg_dens <= 0:
+                        avg_dens = 1.24
+                    body_txt = gcode_bytes.decode("utf-8", errors="ignore")
+                    curr_t = None
+                    t_changes = 0
+                    purge_mm3 = 0.0
+                    for tm in re.finditer(r"(?m)^T(\d+)\b", body_txt):
+                        nxt = int(tm.group(1))
+                        if curr_t is not None and nxt != curr_t:
+                            t_changes += 1
+                            if 0 <= curr_t < mat_n and 0 <= nxt < mat_n:
+                                purge_mm3 += fvm[curr_t * mat_n + nxt]
+                        curr_t = nxt
+                    if t_changes > 0 and purge_mm3 > 0:
+                        meta["toolchanges"] = t_changes
+                        meta["purge_g"] = round((purge_mm3 / 1000.0) * avg_dens, 1)
+        except Exception:
+            pass
+
         # 6. Model dimensions (X, Y, Z in mm)
         msize = re.search(r";\s*model_size\s*[:=]\s*([0-9.,\s]+)", text, re.IGNORECASE)
         if msize:
@@ -4338,12 +4543,101 @@ def _parse_gcode_metadata(gcode_bytes):
 
 def _ensure_anycubic_gcode_metadata(gcode_bytes):
     """Append Anycubic Slicer Next compatible footer blocks (total filament used,
-    ams_info/paint_info and statistics) when missing so Anycubic Cloud records
-    filament consumption (g/m), total layers and model dimensions in print history."""
+    ams_info/paint_info and statistics) and inject Kobra X header flush metadata
+    (project_info + flush_multiplier_calculate_by_acnext) when missing."""
     if not gcode_bytes:
         return gcode_bytes
     try:
-        tail_sample = gcode_bytes[-65536:].decode("utf-8", errors="ignore")
+        head_sample = gcode_bytes[:16384].decode("utf-8", errors="ignore")
+        tail_sample = gcode_bytes[-131072:].decode("utf-8", errors="ignore")
+
+        # 1. Inject Anycubic Slicer Next paint_info + project_info flush header for Kobra X firmware
+        if not re.search(r";\s*project_info\s*=", head_sample, re.IGNORECASE):
+            m_mult = re.search(r";\s*flush_multiplier\s*=\s*([0-9.]+)", tail_sample)
+            m_mat = re.search(r";\s*flush_volumes_matrix\s*=\s*([0-9.,\s]+)", tail_sample)
+            m_vec = re.search(r";\s*flush_volumes_vector\s*=\s*([0-9.,\s]+)", tail_sample)
+            if m_mat:
+                try:
+                    flush_mult = float(m_mult.group(1)) if m_mult else 1.0
+                    flush_mat = [float(x.strip()) for x in m_mat.group(1).split(",") if x.strip()]
+                    flush_vec = [float(x.strip()) for x in m_vec.group(1).split(",") if x.strip()] if m_vec else [140.0, 140.0, 140.0, 140.0, 140.0, 140.0]
+                    if flush_mat:
+                        hdr_lines = []
+                        hdr_meta = _parse_gcode_metadata(gcode_bytes)
+                        used_fils = hdr_meta.get("filaments") or []
+                        if not re.search(r";\s*paint_info\s*=", head_sample, re.IGNORECASE) and used_fils:
+                            hdr_paint = [
+                                {
+                                    "material_type": str(f.get("material") or "PLA"),
+                                    "paint_color": list(f.get("color") or [140, 140, 140]),
+                                    "paint_index": int(f.get("paint_index", 0)),
+                                }
+                                for f in used_fils
+                            ]
+                            hdr_lines.append("; paint_info = " + json.dumps(hdr_paint, separators=(",", ":")))
+                        # Keep full N x N flush_volumes_matrix (never shrink, because G-code T<n> uses original tool indices)
+                        # and match flush_volumes_chan_multipliers length to N (exact AnycubicSlicerNext format).
+                        mat_n = int(round(len(flush_mat) ** 0.5))
+                        chan_n = mat_n if (mat_n * mat_n == len(flush_mat) and mat_n > 0) else max(1, len(used_fils))
+                        if len(flush_vec) < chan_n * 2:
+                            flush_vec = [140.0] * (chan_n * 2)
+                        # OrcaSlicer stores already-effective values in flush_volumes_matrix when edited manually,
+                        # so use flush_multiplier=1.0 in project_info to avoid scaling them down by 0.7.
+                        proj_info = {
+                            "flush_multiplier": 1.0,
+                            "flush_volumes_chan_multipliers": [1.0] * chan_n,
+                            "flush_volumes_matrix": flush_mat,
+                            "flush_volumes_vector": flush_vec,
+                        }
+                        hdr_lines.append("; project_info = " + json.dumps(proj_info, separators=(",", ":")))
+                        hdr_lines.append("; flush_multiplier_calculate_by_acnext: 1")
+                        hdr_lines.append("; test_mode: 0")
+                        hdr_inject = ("\n".join(hdr_lines) + "\n").encode("utf-8")
+                        marker = b"; HEADER_BLOCK_END"
+                        idx = gcode_bytes.find(marker, 0, 16384)
+                        if idx >= 0:
+                            gcode_bytes = gcode_bytes[:idx] + hdr_inject + gcode_bytes[idx:]
+                        else:
+                            gcode_bytes = hdr_inject + gcode_bytes
+                        # Match AnycubicSlicerNext generator line so Kobra X firmware enables project_info parser
+                        gcode_bytes = re.sub(
+                            rb"; generated by OrcaSlicer [^\r\n]+",
+                            b"; generated by AnycubicSlicerNext 2.0.0.7 (OrcaSlicer)",
+                            gcode_bytes,
+                            count=1,
+                        )
+                        # Inject AnycubicSlicerNext / issue #15696 footer flush keys right after flush_into_support
+                        if b"; flush_multiplier_any" not in gcode_bytes[-131072:]:
+                            m_cols = re.search(r";\s*filament_colour\s*=\s*([^\r\n]+)", tail_sample)
+                            raw_cols = [c.strip().upper() for c in m_cols.group(1).split(";") if c.strip()] if m_cols else []
+                            chan_map = {c: 1 for c in raw_cols} if raw_cols else {}
+                            chan_str_json = json.dumps(chan_map, separators=(",", ":")).replace('"', '\\"')
+                            footer_flush = (
+                                "; flush_multiplier_any = 1\n"
+                                "; flush_volumes_chan_multipliers = %s\n"
+                                "; flush_volumes_chan_multipliers_str = %s\n"
+                                "; printer_flush_multiplier = 1\n"
+                            ) % (",".join(["1"] * chan_n), chan_str_json)
+                            # Keep footer flush_multiplier consistent with project_info (1.0) because Orca matrix is already multiplied
+                            tail_start = max(0, len(gcode_bytes) - 131072)
+                            tail_bytes = gcode_bytes[tail_start:]
+                            footer_flush_bytes = footer_flush.encode("utf-8")
+                            tail_bytes = re.sub(
+                                rb"(;\s*flush_into_support\s*=\s*[^\r\n]+\r?\n)",
+                                lambda m: m.group(1) + footer_flush_bytes,
+                                tail_bytes,
+                                count=1,
+                            )
+                            tail_bytes = re.sub(
+                                rb"(;\s*flush_multiplier\s*=\s*)[^\r\n]+",
+                                rb"\g<1>1",
+                                tail_bytes,
+                                count=1,
+                            )
+                            gcode_bytes = gcode_bytes[:tail_start] + tail_bytes
+                except Exception:
+                    pass
+
         has_stats = bool(re.search(r";\s*statistics\s*=\s*begin", tail_sample, re.IGNORECASE))
         has_ams = bool(re.search(r";\s*ams_info\s*=\s*begin", tail_sample, re.IGNORECASE))
         has_total_used_g = bool(re.search(r";\s*total filament used \[g\]\s*=", tail_sample, re.IGNORECASE))
@@ -4665,18 +4959,81 @@ def _apply_bridge_api_key(key):
                 pass
 
 
+def _persistent_bridge_key_path():
+    """Return a version-independent path for bridge.key so updates never rotate the API key."""
+    base = os.path.dirname(_get_data_dir())
+    parent = os.path.join(base, "anycubic_cloud_workbench")
+    return os.path.join(parent, "bridge.key")
+
+
+def _load_persistent_bridge_key():
+    try:
+        p = _persistent_bridge_key_path()
+        if os.path.isfile(p):
+            with open(p, "r", encoding="utf-8") as fh:
+                val = fh.read().strip()
+                if len(val) >= 16:
+                    return val
+    except Exception:
+        pass
+    return ""
+
+
+def _save_persistent_bridge_key(key):
+    if not key or len(str(key).strip()) < 16:
+        return
+    try:
+        p = _persistent_bridge_key_path()
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(str(key).strip() + "\n")
+    except Exception:
+        pass
+
+
+def _derive_account_bridge_key():
+    """Derive a cross-device stable API key from the signed-in Anycubic account (user_id + email).
+
+    Returns empty string if the user is not signed in with a known email/user_id yet.
+    """
+    with STATE.lock:
+        email = str(STATE.email or "").strip().lower()
+        printer = dict(STATE.printer or {})
+        project = dict(STATE.project or {}) if STATE.project else {}
+    uid = str(printer.get("user_id") or project.get("user_id") or "").strip()
+    if not email or not uid:
+        return ""
+    seed = "|".join([_BRIDGE_KEY_SALT, "acct", uid, email])
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()
+
+
 def bridge_api_key():
     """Return the API key for the local bridge.
 
-    Order of preference: an existing key from this install (or recovered from
-    OrcaSlicer's plugin config), otherwise the key derived from this machine.
-    The key is never regenerated, so it survives updates and reinstalls.
+    Order of preference: cross-device account key (same across all PCs signed
+    into the same Anycubic account), persistent bridge.key outside the version
+    folder, existing key in STATE, otherwise derived from this machine.
     """
+    acct_key = _derive_account_bridge_key()
+    if acct_key:
+        with STATE.lock:
+            if STATE.bridge_api_key != acct_key:
+                STATE.bridge_api_key = acct_key
+        _apply_bridge_api_key(acct_key)
+        _save_persistent_bridge_key(acct_key)
+        return acct_key
+    persisted = _load_persistent_bridge_key()
+    if persisted:
+        with STATE.lock:
+            if STATE.bridge_api_key != persisted:
+                STATE.bridge_api_key = persisted
+        return persisted
     with STATE.lock:
         key = STATE.bridge_api_key
-    if key:
-        return key
-    return _derive_bridge_api_key()
+    if not key:
+        key = _derive_bridge_api_key()
+    _save_persistent_bridge_key(key)
+    return key
 
 
 def _parse_multipart_form(content_type, body):
@@ -4824,12 +5181,16 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         if not expected:
             return True
         provided = str(self.headers.get("X-Api-Key", "") or "").strip()
-        derived = _derive_bridge_api_key()
+        candidates = [
+            expected,
+            _derive_account_bridge_key(),
+            _load_persistent_bridge_key(),
+            _derive_bridge_api_key(),
+        ]
         try:
-            if hmac.compare_digest(provided, expected):
-                return True
-            if derived and hmac.compare_digest(provided, derived):
-                return True
+            for cand in candidates:
+                if cand and hmac.compare_digest(provided, cand):
+                    return True
             return False
         except TypeError:
             return False
@@ -4936,7 +5297,11 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         if not data:
             self._error(400, "That G-code file is empty.")
             return
+        bundle_bytes = None
+        bundle_name = None
         if bundle:
+            bundle_bytes = data
+            bundle_name = filename
             try:
                 data = _gcode_from_3mf(
                     data, _field_value(fields, "plateindex"))
@@ -4985,7 +5350,7 @@ class _BridgeHandler(BaseHTTPRequestHandler):
                     _wb_remember_thumb(filename, gcode_meta.get("thumbnail"), persist=True)
                 except Exception:
                     pass
-            result = upload_gcode_bytes(data, filename, progress)
+            result = upload_gcode_bytes(data, filename, progress, bundle_bytes=bundle_bytes, bundle_name=bundle_name)
             confirm_mode = bool(_get_wb_print_prefs().get("confirm_before_print", True))
             if print_it and confirm_mode:
                 with STATE.lock:
@@ -5328,6 +5693,7 @@ def control_print(action, confirmed=False):
 # ============================================================================
 _wb_cmd_lock = threading.Lock()
 _wb_light_on = False
+_wb_light_type = None
 _wb_speed_mode = 2
 _wb_fan_pct = None
 _wb_mqtt_temp = None
@@ -5411,6 +5777,7 @@ def _default_wb_print_prefs():
         "assist_auto_feed": False,
         "assist_belt": True,
         "language": "pt",
+        "theme": "dark",
     }
 
 
@@ -5535,8 +5902,12 @@ def wb_set_print_prefs(payload):
             _set_wb_hw_pref_locked(pid, hw_updates)
         if payload.get("language") is not None:
             lang_val = str(payload["language"]).strip().lower()
-            if lang_val in ("pt", "en"):
+            if lang_val in ("pt", "en", "es", "de", "fr", "it", "zh", "ru", "ja"):
                 _wb_print_prefs["language"] = lang_val
+        if payload.get("theme") is not None:
+            theme_val = str(payload["theme"]).strip().lower()
+            if theme_val in ("dark", "light"):
+                _wb_print_prefs["theme"] = theme_val
         bool_keys = (
             "auto_leveling", "vibration_compensation", "flow_calibration",
             "confirm_before_print", "save_to_cloud",
@@ -5560,7 +5931,20 @@ def wb_set_print_prefs(payload):
 
     if section == "language":
         lang_now = prefs_snap.get("language", "pt")
-        return True, ("Language changed to English." if lang_now == "en" else "Idioma alterado para Português (BR).")
+        _lang_msgs = {
+            "pt": "Idioma alterado para Português (BR).",
+            "en": "Language changed to English.",
+            "es": "Idioma cambiado a Español.",
+            "de": "Sprache auf Deutsch geändert.",
+            "fr": "Langue changée en Français.",
+            "it": "Lingua cambiata in Italiano.",
+            "zh": "语言已切换为简体中文。",
+            "ru": "Язык изменён на Русский.",
+            "ja": "言語を日本語に変更しました。",
+        }
+        return True, _lang_msgs.get(lang_now, "Language updated.")
+    if section == "theme":
+        return True, ""
 
     with STATE.lock:
         printer_snap = dict(STATE.printer or {})
@@ -6129,23 +6513,36 @@ def wb_set_speed_mode(mode):
 
 
 def wb_set_light(on):
-    global _wb_light_on
+    global _wb_light_on, _wb_light_type
     on = bool(on)
-    # Kobra X uses type=3 for camera light
-    ok, msg = _send_wb_order(
-        1233,
-        data={"type": 3, "status": 1 if on else 0, "brightness": 100 if on else 0},
-        use_project=False,
-        str_order_id=True,
-    )
-    if not ok:
-        # Fallback to type=1 if firmware expects type 1
-        ok, msg = _send_wb_order(
+    with STATE.lock:
+        pr = dict(STATE.printer or {})
+    model_str = (str(pr.get("model") or "") + " " + str(pr.get("name") or "")).lower()
+    # Use the exact light type reported by the printer over MQTT light/report when known
+    if _wb_light_type in (1, 2, 3):
+        light_types = (_wb_light_type,)
+        send_all = False
+    elif "s1" in model_str:
+        # Cloud returns HTTP 200 even for unused types on S1, so send all 3 if type not yet reported
+        light_types = (3, 2, 1)
+        send_all = True
+    else:
+        light_types = (3, 1, 2)
+        send_all = False
+    ok, msg = False, ""
+    for lt in light_types:
+        r_ok, r_msg = _send_wb_order(
             1233,
-            data={"type": 1, "status": 1 if on else 0, "brightness": 100 if on else 0},
+            data={"type": lt, "status": 1 if on else 0, "brightness": 100 if on else 0},
             use_project=False,
             str_order_id=True,
         )
+        if r_ok:
+            ok, msg = True, r_msg
+            if not send_all:
+                break
+        elif not ok:
+            msg = r_msg
     if not ok:
         return False, msg
     _wb_light_on = on
@@ -6825,6 +7222,387 @@ def wb_delete_saved_file(source, filename="", file_id=None, filepath=""):
     return True, "Arquivo excluído: %s" % fname
 
 
+_wb_skip_lock = threading.RLock()
+_wb_skip_geom_cache = {}
+_wb_skip_state = {
+    "printer_id": None,
+    "taskid": None,
+    "gcode_id": None,
+    "objects": [],
+    "skipped": [],
+    "exclude_object": False,
+    "plate_img": "",
+    "geometry": {},
+    "loading": False,
+    "error": "",
+    "ts": 0.0,
+    "mqtt_ts": 0.0,
+}
+
+
+def _cache_gcode_object_geometry(source, name):
+    """Parse EXCLUDE_OBJECT_DEFINE polygons/centers from a G-code file or bytes for 2D plate hover."""
+    try:
+        head = b""
+        if isinstance(source, (bytes, bytearray)):
+            head = bytes(source[:524288])
+        elif isinstance(source, str) and os.path.isfile(source):
+            with open(source, "rb") as fh:
+                head = fh.read(524288)
+        if not head:
+            return
+        text = head.decode("utf-8", "ignore")
+        objs = {}
+        bed_w, bed_h = 250.0, 250.0
+        for line in text.splitlines():
+            s = line.strip()
+            if s.startswith("; printable_area") or s.startswith("; bed_shape"):
+                pts = re.findall(r"(-?\d+(?:\.\d+)?)\s*x\s*(-?\d+(?:\.\d+)?)", s)
+                if pts:
+                    xs = [float(p[0]) for p in pts]
+                    ys = [float(p[1]) for p in pts]
+                    if max(xs) > 50 and max(ys) > 50:
+                        bed_w, bed_h = max(xs), max(ys)
+            elif "EXCLUDE_OBJECT_DEFINE" in s:
+                m_name = re.search(r"NAME=([^\s]+)", s)
+                if not m_name:
+                    continue
+                oname = m_name.group(1).strip()
+                center = None
+                m_ctr = re.search(r"CENTER=([-\d\.]+),([-\d\.]+)", s)
+                if m_ctr:
+                    center = [float(m_ctr.group(1)), float(m_ctr.group(2))]
+                poly = []
+                m_poly = re.search(r"POLYGON=(\[\[.*?\]\])", s)
+                if m_poly:
+                    try:
+                        raw_p = json.loads(m_poly.group(1))
+                        if isinstance(raw_p, list):
+                            poly = [[float(pt[0]), float(pt[1])] for pt in raw_p if isinstance(pt, list) and len(pt) >= 2]
+                    except Exception:
+                        poly = []
+                objs[oname] = {"center": center, "polygon": poly}
+        if objs:
+            key = os.path.basename(str(name or "")).lower()
+            stem = re.sub(r"(\.gcode)?(\.3mf)?$", "", key)
+            with _wb_skip_lock:
+                if len(_wb_skip_geom_cache) > 20:
+                    _wb_skip_geom_cache.clear()
+                entry = {"bed": [bed_w, bed_h], "objects": objs}
+                _wb_skip_geom_cache[key] = entry
+                if stem:
+                    _wb_skip_geom_cache[stem] = entry
+    except Exception:
+        pass
+
+
+def _lookup_skip_geometry(filename):
+    if not filename:
+        return {}
+    key = os.path.basename(str(filename)).lower()
+    stem = re.sub(r"(\.gcode)?(\.3mf)?$", "", key)
+    with _wb_skip_lock:
+        return dict(_wb_skip_geom_cache.get(key) or _wb_skip_geom_cache.get(stem) or {})
+
+
+def _wb_handle_mqtt_print_start_objects(printer_id, payload):
+    """Capture source_info.models from buried/report PrintStart as fallback object list."""
+    if not isinstance(payload, dict):
+        return
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return
+    src_info = data.get("source_info")
+    if isinstance(src_info, str):
+        try:
+            src_info = json.loads(src_info)
+        except Exception:
+            src_info = None
+    if not isinstance(src_info, dict):
+        return
+    models = src_info.get("models")
+    if not isinstance(models, list) or not models:
+        return
+    names = []
+    seen = set()
+    for m in models:
+        if isinstance(m, dict):
+            n = str(m.get("name") or "").strip()
+            if n and n not in seen:
+                seen.add(n)
+                names.append(n)
+    if not names:
+        return
+    tid = str(data.get("taskid") or "")
+    with _wb_skip_lock:
+        if _wb_skip_state.get("printer_id") in (None, printer_id) and not _wb_skip_state.get("objects"):
+            _wb_skip_state["printer_id"] = printer_id
+            if tid:
+                _wb_skip_state["taskid"] = tid
+            _wb_skip_state["objects"] = names
+            _wb_skip_state["exclude_object"] = True
+
+
+def _wb_handle_mqtt_skip_event(printer_id, payload):
+    """Store live objects_skip_parts reported by the printer on skip/report."""
+    if not isinstance(payload, dict):
+        return
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return
+    parts = data.get("objects_skip_parts")
+    if not isinstance(parts, list):
+        return
+    clean = []
+    seen = set()
+    for item in parts:
+        s = str(item or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            clean.append(s)
+    with _wb_skip_lock:
+        if _wb_skip_state.get("printer_id") in (None, printer_id):
+            _wb_skip_state["printer_id"] = printer_id
+            _wb_skip_state["skipped"] = clean
+            _wb_skip_state["mqtt_ts"] = _now()
+
+
+def _wb_get_skip_snapshot(printer_id, task_id=None):
+    """Return a JSON-safe snapshot of the current print's skippable objects."""
+    with _wb_skip_lock:
+        if _wb_skip_state.get("printer_id") != printer_id or (
+            task_id is not None and _wb_skip_state.get("taskid") not in (None, str(task_id))
+        ):
+            return {
+                "objects": [],
+                "skipped": [],
+                "exclude_object": False,
+                "plate_img": "",
+                "geometry": {},
+                "loading": False,
+                "error": "",
+            }
+        return {
+            "objects": list(_wb_skip_state.get("objects") or []),
+            "skipped": list(_wb_skip_state.get("skipped") or []),
+            "exclude_object": bool(_wb_skip_state.get("exclude_object")),
+            "plate_img": str(_wb_skip_state.get("plate_img") or ""),
+            "geometry": dict(_wb_skip_state.get("geometry") or {}),
+            "loading": bool(_wb_skip_state.get("loading")),
+            "error": str(_wb_skip_state.get("error") or ""),
+        }
+
+
+def _extract_plate_objects(gcode_info_data):
+    """Extract (object_names, exclude_object_flag) from /work/gcode/info response data."""
+    if not isinstance(gcode_info_data, dict):
+        return [], False
+    plate_info = gcode_info_data.get("plate_info")
+    if isinstance(plate_info, str):
+        try:
+            plate_info = json.loads(plate_info)
+        except Exception:
+            plate_info = []
+    if not isinstance(plate_info, list):
+        plate_info = [plate_info] if isinstance(plate_info, dict) else []
+    names = []
+    seen = set()
+    exclude_flag = False
+    for entry in plate_info:
+        if not isinstance(entry, dict):
+            continue
+        part = entry.get("part")
+        if not isinstance(part, dict):
+            continue
+        if _as_int(part.get("exclude_object")) == 1 or part.get("exclude_object") is True:
+            exclude_flag = True
+        obj_list = part.get("object_name") or []
+        if isinstance(obj_list, list):
+            for n in obj_list:
+                s = str(n or "").strip()
+                if s and s not in seen:
+                    seen.add(s)
+                    names.append(s)
+    return names, exclude_flag
+
+
+_skip_query_in_flight = False
+
+
+def wb_query_skip_objects():
+    """Fetch skippable object list from /work/gcode/info and query live skipped parts via MQTT."""
+    global _skip_query_in_flight
+    with _wb_skip_lock:
+        if _skip_query_in_flight:
+            return True, "Consulta já em andamento."
+        _skip_query_in_flight = True
+    try:
+        return _wb_query_skip_objects_impl()
+    finally:
+        with _wb_skip_lock:
+            _skip_query_in_flight = False
+
+
+def _wb_query_skip_objects_impl():
+    with STATE.lock:
+        token = STATE.workbench_token
+        logged_in = STATE.is_logged_in()
+        printer = dict(STATE.printer or {})
+        project = dict(STATE.project or {}) if STATE.project else None
+        mqtt_svc = STATE.mqtt_service if STATE.mqtt_connected else None
+    if not logged_in or not token:
+        return False, "Faça login na Anycubic Cloud primeiro."
+    pid = printer.get("id")
+    if not pid:
+        return False, "Selecione uma impressora primeiro."
+
+    if not project or (not project.get("gcode_id") and not project.get("file_id") and not project.get("gcode_name")):
+        try:
+            projects = get_projects(limit=5)
+            active = find_active_project(projects, pid)
+            if active:
+                project = active
+                with STATE.lock:
+                    STATE.project = dict(active)
+                    STATE.project_ts = _now()
+        except Exception:
+            pass
+
+    if not project:
+        return False, "Nenhuma impressão ativa encontrada."
+
+    task_id = str(project.get("id") or project.get("taskid") or "")
+    gcode_id = project.get("gcode_id") or project.get("file_id") or None
+    if not gcode_id:
+        gname = str(project.get("gcode_name") or "").strip().lower()
+        if gname:
+            with _wb_files_lock:
+                for cf in (_wb_files_state.get("cloud") or []):
+                    cname = str(cf.get("name") or "").strip().lower()
+                    if cname == gname or cname.startswith(gname):
+                        gcode_id = cf.get("id")
+                        break
+
+    geom = _lookup_skip_geometry(project.get("gcode_name") or "")
+    with _wb_skip_lock:
+        same_job = (
+            _wb_skip_state.get("printer_id") == pid
+            and _wb_skip_state.get("taskid") == task_id
+            and (not gcode_id or _wb_skip_state.get("gcode_id") == gcode_id)
+        )
+        if not same_job:
+            _wb_skip_state.update({
+                "printer_id": pid,
+                "taskid": task_id,
+                "gcode_id": gcode_id,
+                "objects": [],
+                "skipped": [],
+                "exclude_object": False,
+                "plate_img": "",
+                "geometry": geom,
+                "loading": True,
+                "error": "",
+                "ts": 0.0,
+                "mqtt_ts": 0.0,
+            })
+        else:
+            _wb_skip_state["loading"] = True
+            _wb_skip_state["error"] = ""
+            if gcode_id and not _wb_skip_state.get("gcode_id"):
+                _wb_skip_state["gcode_id"] = gcode_id
+            if not _wb_skip_state.get("geometry") and geom:
+                _wb_skip_state["geometry"] = geom
+        cached_objs = list(_wb_skip_state.get("objects") or [])
+
+    if gcode_id and not cached_objs:
+        try:
+            resp = _http_json("GET", "%s?id=%s" % (GCODE_INFO_PATH, gcode_id), None, token=token, timeout=5)
+            if resp.get("code") == 1 and isinstance(resp.get("data"), dict):
+                names, excl = _extract_plate_objects(resp["data"])
+                pimg = str(resp["data"].get("img") or resp["data"].get("image_id") or "")
+                with _wb_skip_lock:
+                    if names:
+                        _wb_skip_state["objects"] = names
+                    _wb_skip_state["exclude_object"] = excl or bool(names)
+                    if pimg.startswith("http"):
+                        _wb_skip_state["plate_img"] = pimg
+                    _wb_skip_state["ts"] = _now()
+            else:
+                with _wb_skip_lock:
+                    _wb_skip_state["error"] = resp.get("msg") or "Falha ao ler peças do G-code."
+        except Exception as exc:
+            with _wb_skip_lock:
+                _wb_skip_state["error"] = "Erro ao consultar peças: %s" % exc
+
+    if mqtt_svc is not None:
+        try:
+            mqtt_svc.publish_skip_query()
+        except Exception:
+            pass
+
+    with _wb_skip_lock:
+        _wb_skip_state["loading"] = False
+    return True, "Lista de peças atualizada."
+
+
+def wb_skip_objects(parts):
+    """Send Anycubic Cloud order_id=1238 to skip one or more objects on the active plate."""
+    clean_parts = []
+    seen = set()
+    if isinstance(parts, str):
+        parts = [parts]
+    if isinstance(parts, list):
+        for p in parts:
+            s = str(p or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                clean_parts.append(s)
+    if not clean_parts:
+        return False, "Selecione pelo menos uma peça para pular."
+
+    with STATE.lock:
+        token = STATE.workbench_token
+        logged_in = STATE.is_logged_in()
+        printer = dict(STATE.printer or {})
+        mqtt_svc = STATE.mqtt_service if STATE.mqtt_connected else None
+    if not logged_in or not token:
+        return False, "Faça login na Anycubic Cloud primeiro."
+    pid = printer.get("id")
+    if not pid:
+        return False, "Selecione uma impressora primeiro."
+    device_status = _as_int(printer.get("device_status"))
+    if device_status is not None and device_status != 1:
+        return False, "A impressora está offline na nuvem."
+
+    body = {
+        "order_id": SKIP_OBJECTS_ORDER_ID,
+        "printer_id": int(pid),
+        "data": {"objects_skip_parts": clean_parts},
+    }
+    try:
+        resp = _http_json("POST", SEND_ORDER_PATH, body, token=token, timeout=20)
+    except Exception as exc:
+        return False, "Falha ao enviar comando para pular peças: %s" % exc
+    if resp.get("code") != 1:
+        return False, "Anycubic Cloud recusou o comando: %s" % (resp.get("msg") or resp)
+
+    with _wb_skip_lock:
+        cur = list(_wb_skip_state.get("skipped") or [])
+        for s in clean_parts:
+            if s not in cur:
+                cur.append(s)
+        _wb_skip_state["skipped"] = cur
+
+    if mqtt_svc is not None:
+        try:
+            time.sleep(0.35)
+            mqtt_svc.publish_skip_query()
+        except Exception:
+            pass
+
+    return True, "Peça(s) pulada(s): %d" % len(clean_parts)
+
+
 def _sync_plate_from_printer(printer, status_payload):
     """Sync build plate from printer's reported hotbed_settings.material (1=Textured, 2=Smooth, 3=Cool)."""
     sources = []
@@ -7201,6 +7979,8 @@ def build_status():
             "can_pause": can_control and (job_status not in (2, 3, 4, 7)) and not job_paused,
             "can_resume": can_control and job_paused,
             "can_stop": can_control,
+            "can_skip": bool(job_active and online and not control_busy),
+            "skip": _wb_get_skip_snapshot(printer.get("id"), project.get("id") if project else None),
         },
         "watch": {
             "dir": watch["path"],
@@ -7737,13 +8517,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   :root,
   [data-theme="dark"] {
     color-scheme: dark;
-    --bg: #1c1c1e;
-    --sidebar: #232325;
-    --surface: #222224;
-    --surface-hover: #2c2c2f;
-    --surface-active: #343438;
-    --border: #333337;
-    --border-subtle: #2a2a2e;
+    --bg: #151517;
+    --sidebar: #1a1a1d;
+    --surface: #202023;
+    --surface-2: #28282c;
+    --surface-hover: #2b2b30;
+    --surface-active: #35353a;
+    --border: #343439;
+    --border-subtle: #2a2a2f;
     --fg: #ededef;
     --fg-secondary: #b4b4ba;
     --fg-muted: #8c8c94;
@@ -7762,11 +8543,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     --danger-soft: rgba(201, 55, 55, 0.15);
     --danger-border: rgba(201, 55, 55, 0.44);
     --danger-text: #f28b8b;
-    --input-bg: #171719;
+    --input-bg: #151517;
+    --ok: #3fb950;
     --cam-bg: #0f0f10;
     --spool-rim: #48484f;
     --spool-empty: #2f2f34;
-    --scroll-track: #1c1c1e;
+    --scroll-track: #1a1a1d;
     --scroll-thumb: #3c3c40;
     --scroll-thumb-hover: #525258;
   }
@@ -7776,13 +8558,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     --bg: #f3f3f5;
     --sidebar: #eaeaeD;
     --surface: #ffffff;
-    --surface-hover: #f1f1f4;
-    --surface-active: #e6e6eb;
-    --border: #dcdce1;
-    --border-subtle: #e9e9ed;
+    --surface-2: #f6f6f9;
+    --surface-hover: #ececf0;
+    --surface-active: #e0e0e6;
+    --border: #c5c5ce;
+    --border-subtle: #dcdce2;
     --fg: #18181b;
-    --fg-secondary: #4a4a52;
-    --fg-muted: #64646e;
+    --fg-secondary: #383840;
+    --fg-muted: #55555f;
     --accent: #00796b;
     --accent-hover: #006458;
     --accent-fg: #ffffff;
@@ -7799,6 +8582,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     --danger-border: rgba(198, 40, 40, 0.34);
     --danger-text: #b71c1c;
     --input-bg: #f4f4f7;
+    --ok: #1a7f37;
     --cam-bg: #121214;
     --spool-rim: #c4c4cc;
     --spool-empty: #e4e4e9;
@@ -9173,7 +9957,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     border-color: var(--accent-hover);
   }
   button.danger {
-    background: transparent;
+    background: var(--danger-soft);
     border-color: var(--danger-border);
     color: var(--danger-text);
   }
@@ -9192,13 +9976,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     border-color: var(--danger-hover);
   }
   button.ghost {
-    background: transparent;
-    border-color: transparent;
-    color: var(--fg-secondary);
-  }
-  button.ghost:hover:not(:disabled) {
     background: var(--surface-hover);
     border-color: var(--border);
+    color: var(--fg);
+  }
+  button.ghost:hover:not(:disabled) {
+    background: var(--surface-active);
+    border-color: var(--fg-muted);
     color: var(--fg);
   }
   button.btn-sm { padding: 4px 9px; font-size: 12px; }
@@ -9260,17 +10044,226 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     border-radius: 5px;
   }
 
-  @media (max-width: 1180px) {
+  /* ==========================================================================
+     Refinement layer: one radius / type / spacing scale, quieter chrome,
+     anchored right panel, flat device list, drawn icons, responsive rail.
+     ========================================================================== */
+  :root {
+    --r-sm: 6px;
+    --r-md: 8px;
+    --r-lg: 12px;
+    --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  /* ---- Shell & rhythm ---- */
+  .shell { grid-template-columns: 236px minmax(0, 1fr); }
+  .workspace-grid { grid-template-columns: minmax(0, 1fr) 404px; }
+  .col-left { border-right: 1px solid var(--border-subtle); }
+  .zone { padding: 14px 18px; }
+  .zone-cam { padding: 14px 18px 12px; }
+  .zone-sep { border-bottom: 1px solid var(--border-subtle); }
+  .col-right > .zone:last-child { flex: 1 1 auto; border-bottom: 0; }
+  .left-bottom { border-top: 1px solid var(--border-subtle); min-height: 248px; }
+  .rail-section:has(+ .rail-footer) { border-bottom: 0; }
+  .zone-div { border-right: 1px solid var(--border-subtle); }
+  .pane-head { margin-bottom: 10px; min-height: 28px; }
+  .pane-title { font-size: 13px; font-weight: 600; letter-spacing: 0; }
+
+  /* ---- Left rail ---- */
+  .rail { border-right: 1px solid var(--border-subtle); }
+  .rail-section { padding: 14px 16px; border-bottom: 1px solid var(--border-subtle); }
+  .rail-title { font-size: 12px; font-weight: 600; color: var(--fg-secondary); }
+  .printer-thumb { width: 52px; height: 52px; }
+  h1#printerName { font-size: 14px; font-weight: 650; }
+  .kv-row { padding: 6px 0; }
+  .kv-row:last-child { padding-bottom: 0; }
+
+  .dev-cards { gap: 2px; margin-top: 10px; }
+  .dev-card {
+    width: calc(100% + 16px);
+    margin: 0 -8px;
+    padding: 7px 8px;
+    border: 0;
+    border-radius: var(--r-sm);
+    background: transparent;
+  }
+  .dev-card:hover { background: var(--surface-hover); border-color: transparent; }
+  .dev-card-lbl { font-size: 11px; }
+  .dev-card-val { font-size: 12.5px; }
+  .dev-card-chev { display: inline-flex; align-items: center; color: var(--fg-muted); transition: color 140ms var(--ease-out); }
+  .dev-card:hover .dev-card-chev { color: var(--accent-text); }
+
+  .rail-footer { padding: 12px 16px 14px; gap: 6px; border-top: 1px solid var(--border-subtle); min-height: 248px; justify-content: space-between; }
+  .rail-footer .row-between { min-height: 28px; flex-wrap: nowrap; gap: 6px; }
+  .rail-footer .row-between > .muted { font-size: 12px; white-space: nowrap; }
+  .rail-footer .row-between > button,
+  .rail-footer .row-between > select { min-width: 84px; justify-content: center; }
+  .rail-footer button.ghost { border-color: var(--border); color: var(--fg); }
+  .rail-footer button.ghost:hover:not(:disabled) { border-color: var(--fg-muted); }
+  .account-line { font-size: 11.5px; }
+
+  /* ---- Buttons: one vocabulary, quiet by default ---- */
+  button {
+    padding: 5px 12px;
+    border-radius: var(--r-sm);
+    background: transparent;
+    border-color: var(--border);
+    transition: background 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out);
+  }
+  button:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--fg-muted); }
+  button.btn-sm { padding: 4px 10px; font-size: 12px; }
+  button.ghost { background: transparent; border-color: var(--border-subtle); color: var(--fg-secondary); }
+  button.ghost:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--border); color: var(--fg); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+  button.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+  button.danger { background: transparent; border-color: var(--danger-border); color: var(--danger-text); }
+  button.danger:hover:not(:disabled) { background: var(--danger); border-color: var(--danger); color: #ffffff; }
+  button.danger-solid { background: var(--danger); border-color: var(--danger); color: #ffffff; }
+  button svg { flex-shrink: 0; }
+
+  /* ---- Segmented controls ---- */
+  .seg-group, .plate-seg {
+    padding: 2px;
+    gap: 2px;
+    border: 0;
+    border-radius: var(--r-md);
+    background: var(--bg);
+    overflow: visible;
+  }
+  .seg-group button, .plate-seg button {
+    border: 0;
+    border-radius: var(--r-sm);
+    padding: 4px 11px;
+    font-size: 12px;
+    background: transparent;
+    color: var(--fg-secondary);
+  }
+  .seg-group button:hover:not(:disabled), .plate-seg button:hover:not(:disabled) { background: var(--surface-hover); color: var(--fg); }
+  .seg-group button.active, .plate-seg button.active,
+  .seg-group button.active:hover:not(:disabled), .plate-seg button.active:hover:not(:disabled) {
+    background: var(--accent);
+    color: var(--accent-fg);
+  }
+
+  /* ---- Fields ---- */
+  input[type="number"], select, .field-input {
+    min-height: 28px;
+    padding: 4px 8px;
+    border-radius: var(--r-sm);
+    border: 1px solid var(--border);
+    background: var(--input-bg);
+    color: var(--fg);
+    font-family: inherit;
+    font-size: 12px;
+  }
+  .field-input {
+    flex: 1;
+    min-width: 180px;
+    padding: 6px 9px;
+    font-family: "Cascadia Mono", "Consolas", ui-monospace, monospace;
+    font-size: 11.5px;
+  }
+  input[type="number"] { width: 64px; }
+  input[type="number"]:focus-visible, select:focus-visible, .field-input:focus-visible {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  .temp-set-row input[type="number"] { flex: 1; width: auto; min-width: 0; }
+  .rail-footer select, select#langSelect {
+    background-color: var(--input-bg);
+    color: var(--fg);
+    border-color: var(--border);
+    cursor: pointer;
+  }
+  [data-theme="light"] .rail-footer select,
+  [data-theme="light"] select#langSelect {
+    background-color: var(--surface);
+    color: var(--fg);
+  }
+  [data-theme="light"] button:disabled { opacity: 0.56; }
+
+  /* ---- Badges ---- */
+  .badge { padding: 3px 9px; border-radius: 999px; font-size: 11.5px; }
+
+  /* ---- Camera ---- */
+  .cam-wrap { border-radius: var(--r-md); border-color: var(--border-subtle); }
+  .cam-foot { margin-top: 8px; }
+
+  /* ---- Print task ---- */
+  .job-hero { gap: 14px; margin-bottom: 12px; }
+  .job-thumb-box { width: 64px; height: 64px; border-radius: var(--r-md); border-color: var(--border-subtle); }
+  #jobThumb { width: 58px; height: 58px; }
+  .job-pct { font-size: 22px; font-weight: 600; }
+  .bar { height: 4px; border-radius: 2px; background: var(--border-subtle); }
+  .job-stats { gap: 10px; padding: 10px 0; border-top: 0; border-bottom: 1px solid var(--border-subtle); }
+  .job-controls { margin-top: 12px; gap: 6px; }
+  .zone:has(#printStateBadge.off) .job-stats .stat-v { color: var(--fg-muted); font-weight: 500; }
+
+  /* ---- Print control: temperatures lead, actions anchor to the bottom ---- */
+  .thermals { gap: 0; padding-bottom: 14px; }
+  .thermal-unit { padding-right: 14px; }
+  .thermal-unit + .thermal-unit { padding-right: 0; padding-left: 14px; border-left: 1px solid var(--border-subtle); }
+  .thermal-val { font-size: 26px; font-weight: 600; letter-spacing: -0.025em; margin: 4px 0 8px; }
+  .thermal-val small { font-size: 13px; }
+  .thermal-track { height: 4px; border-radius: 2px; background: var(--border-subtle); margin-bottom: 10px; }
+  .ctrl-row { padding: 9px 0; }
+  .fan-custom-row { margin-top: 8px; }
+  .ctrl-actions {
+    margin-top: auto;
+    padding-top: 14px;
+    border-top: 1px solid var(--border-subtle);
+    gap: 6px;
+  }
+  .ctrl-nav-btn { padding: 8px 9px; gap: 4px; border-radius: var(--r-md); background: transparent; font-size: 12px; }
+  .ctrl-nav-btn:hover:not(:disabled) { background: var(--surface-hover); }
+  .ctrl-nav-btn span.chev { display: inline-flex; align-items: center; color: var(--fg-muted); }
+  #calibHint { margin-top: 10px; }
+
+  /* ---- Materials & motion ---- */
+  .spool-slot { border-radius: var(--r-md); padding: 8px 4px 6px; gap: 4px; }
+  .spool-slot.active-feed { border-color: var(--ok); box-shadow: inset 0 0 0 1px var(--ok); }
+  .extruder-col { border-left: 1px solid var(--border-subtle); }
+  .round-icon-btn, .dpad-ring, .z-pill, .extruder-btn { border-color: var(--border); }
+  .dpad-btn { gap: 3px; }
+  .dpad-btn svg, .z-pill button svg { width: 12px; height: 12px; }
+  .z-pill button { gap: 2px; }
+
+  /* ---- Modals ---- */
+  .modal-card { border-radius: var(--r-lg); border-color: var(--border); box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5); }
+  .modal-head { padding: 14px 18px; background: var(--surface); }
+  .modal-head h3 { font-size: 14px; }
+  .modal-body { padding: 16px 18px; }
+  .modal-foot { padding: 12px 18px; background: var(--surface); }
+  .toggle-row, .calib-item { border-radius: var(--r-md); }
+  .calib-time { background: var(--accent-soft); color: var(--accent-text); }
+  #picker, #signinBlock { border-radius: var(--r-md); }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
+  }
+
+  /* ---- Responsive: keep two columns as long as possible, then stack ---- */
+  @media (max-width: 1279px) {
+    .shell { grid-template-columns: 212px minmax(0, 1fr); }
+    .workspace-grid { grid-template-columns: minmax(0, 1fr) 368px; }
+    .ctrl-nav-btn { padding: 7px 7px; font-size: 11.5px; }
+    .col-left { overflow-y: auto; }
+    .zone-cam { flex: 1 0 auto; }
+    .cam-wrap { flex: none; min-height: 0; aspect-ratio: 16 / 9; }
+    .left-bottom { grid-template-columns: 1fr; }
+    .zone-div { border-right: 0; border-bottom: 1px solid var(--border-subtle); }
+  }
+  @media (max-width: 899px) {
     .shell { grid-template-columns: 1fr; height: auto; overflow: visible; }
     .main { height: auto; overflow: visible; }
-    .rail { border-right: 0; border-bottom: 1px solid var(--border); }
+    .rail { border-right: 0; border-bottom: 1px solid var(--border-subtle); }
     .workspace-grid { grid-template-columns: 1fr; overflow: visible; }
-    .col-left { border-right: 0; border-bottom: 1px solid var(--border); overflow: visible; }
+    .col-left { border-right: 0; border-bottom: 1px solid var(--border-subtle); overflow: visible; }
     .col-right { overflow: visible; }
-    .cam-wrap { aspect-ratio: 16 / 9; }
-    .left-bottom { grid-template-columns: 1fr; }
-    .zone-div { border-right: 0; border-bottom: 1px solid var(--border); }
   }
+  .rail, .rail-section, .rail-footer, .col-left,
+  .left-bottom, .zone-div, .zone-sep { border: 0; }
 </style>
 </head>
 <body>
@@ -9333,21 +10326,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <span class="dev-card-lbl">Placa de impressão</span>
             <span class="dev-card-val" id="devBedType">PEI Texturizada</span>
           </span>
-          <span class="dev-card-chev">›</span>
+          <span class="dev-card-chev"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg></span>
         </button>
         <button id="btnOpenNozzle" type="button" class="dev-card" title="Configurações do bico">
           <span class="dev-card-meta">
             <span class="dev-card-lbl">Bocal</span>
             <span class="dev-card-val" id="devNozzle">0.4mm Aço end.</span>
           </span>
-          <span class="dev-card-chev">›</span>
+          <span class="dev-card-chev"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg></span>
         </button>
         <button id="btnOpenFiles" type="button" class="dev-card" title="Ver e imprimir arquivos salvos na impressora, USB ou Nuvem">
           <span class="dev-card-meta">
             <span class="dev-card-lbl">Arquivos salvos</span>
             <span class="dev-card-val" id="devFilesSummary">Impressora · USB · Nuvem</span>
           </span>
-          <span class="dev-card-chev">›</span>
+          <span class="dev-card-chev"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg></span>
         </button>
       </div>
     </div>
@@ -9372,7 +10365,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
       <div class="row-between">
         <span class="muted">Idioma</span>
-        <button id="btnLang" type="button" class="btn-sm ghost" title="Alternar idioma (Português / English)">PT-BR</button>
+        <select id="langSelect" class="btn-sm ghost" title="Selecionar idioma" aria-label="Idioma"><option value="pt">PT-BR</option><option value="en">English</option><option value="es">Español</option><option value="de">Deutsch</option><option value="fr">Français</option><option value="it">Italiano</option><option value="zh">中文</option><option value="ru">Русский</option><option value="ja">日本語</option></select>
       </div>
       <div class="row-between">
         <span class="muted">Nuvem (2 GB)</span>
@@ -9383,7 +10376,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <button id="btnOpenDiag" type="button" class="btn-sm ghost">MQTT</button>
       </div>
       <div class="row-between">
-        <span class="muted" id="pluginVersionLabel">Workbench v1.5.10</span>
+        <span class="muted" id="pluginVersionLabel">Workbench v1.6.14</span>
         <span class="muted" style="font-size:11px;">Orca Cloud</span>
       </div>
     </div>
@@ -9426,8 +10419,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
       <div class="row" style="margin-top:8px; gap:6px;">
         <input id="quickTokenInput" type="text" spellcheck="false"
-               placeholder="Cole o token RS256 (eyJ...) ou linha do log aqui..."
-               style="flex:1; min-width:180px; background:var(--surface-2); color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-size:12px; font-family:ui-monospace,monospace;">
+               placeholder="Cole o token RS256 (eyJ...) ou linha do log aqui..." class="field-input">
         <button id="btnQuickLogin" type="button" class="btn-sm primary">Entrar</button>
       </div>
       <details style="margin-top:8px; font-size:11.5px; color:var(--fg-muted);">
@@ -9528,21 +10520,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                 </div>
 
                 <div class="dpad-ring" aria-label="Controle X e Y">
-                  <button type="button" class="dpad-btn dpad-up" data-axis="2" data-dir="1" title="Mover Y+">▲ Y</button>
-                  <button type="button" class="dpad-btn dpad-down" data-axis="2" data-dir="0" title="Mover Y-">▼ Y</button>
-                  <button type="button" class="dpad-btn dpad-left" data-axis="1" data-dir="0" title="Mover X-">◀ X</button>
-                  <button type="button" class="dpad-btn dpad-right" data-axis="1" data-dir="1" title="Mover X+">X ▶</button>
+                  <button type="button" class="dpad-btn dpad-up" data-axis="2" data-dir="1" title="Mover Y+"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 15 12 9 18 15"/></svg><span>Y</span></button>
+                  <button type="button" class="dpad-btn dpad-down" data-axis="2" data-dir="0" title="Mover Y-"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg><span>Y</span></button>
+                  <button type="button" class="dpad-btn dpad-left" data-axis="1" data-dir="0" title="Mover X-"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 6 9 12 15 18"/></svg><span>X</span></button>
+                  <button type="button" class="dpad-btn dpad-right" data-axis="1" data-dir="1" title="Mover X+"><span>X</span><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 6 15 12 9 18"/></svg></button>
                   <button type="button" class="dpad-center" data-axis="4" data-dir="2" title="Home X e Y" aria-label="Home X e Y">
                     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 10v10h14V10"/><path d="M9 20v-6h6v6"/></svg>
                   </button>
                 </div>
 
                 <div class="z-pill" aria-label="Controle eixo Z">
-                  <button type="button" data-axis="3" data-dir="1" title="Subir Z">▲ Z</button>
+                  <button type="button" data-axis="3" data-dir="1" title="Subir Z"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 15 12 9 18 15"/></svg><span>Z</span></button>
                   <button type="button" class="z-home" data-axis="3" data-dir="2" title="Home Z" aria-label="Home Z">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 10v10h14V10"/></svg>
                   </button>
-                  <button type="button" data-axis="3" data-dir="0" title="Descer Z">▼ Z</button>
+                  <button type="button" data-axis="3" data-dir="0" title="Descer Z"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg><span>Z</span></button>
                 </div>
               </div>
 
@@ -9624,6 +10616,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <div class="job-controls">
             <button id="btnPause" type="button">Pausar</button>
             <button id="btnResume" type="button" class="primary">Retomar</button>
+            <button id="btnSkipObjects" type="button">Pular peças</button>
             <button id="btnStopPrint" type="button" class="danger">Parar</button>
           </div>
 
@@ -9695,13 +10688,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
           <div class="ctrl-actions">
             <button id="btnOpenAssist" type="button" class="ctrl-nav-btn" title="Assistência de impressão">
-              <span class="lbl">Assistência</span><span class="chev">›</span>
+              <span class="lbl">Assistência</span><span class="chev"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg></span>
             </button>
             <button id="btnOpenAI" type="button" class="ctrl-nav-btn" title="Configurações de Detecção IA">
-              <span class="lbl">Detecção IA</span><span class="chev">›</span>
+              <span class="lbl">Detecção IA</span><span class="chev"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg></span>
             </button>
             <button id="btnOpenCalib" type="button" class="ctrl-nav-btn" title="Calibração da impressora">
-              <span class="lbl">Calibração</span><span class="chev">›</span>
+              <span class="lbl">Calibração</span><span class="chev"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg></span>
             </button>
           </div>
           <div class="muted" id="calibHint" style="margin-top:8px; font-size:11px;">
@@ -9718,7 +10711,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="modal-card wide" style="max-width:540px;">
     <div class="modal-head">
       <h3 id="assistModalTitle">Assistência de impressão</h3>
-      <button id="assistModalClose" type="button" class="btn-sm ghost" aria-label="Fechar">✕</button>
+      <button id="assistModalClose" type="button" class="btn-sm ghost" aria-label="Fechar"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
     </div>
     <div class="modal-body">
       <div class="toggle-row">
@@ -9762,7 +10755,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="modal-card" style="max-width:460px;">
     <div class="modal-head">
       <h3 id="aiModalTitle">Configurações de Detecção IA</h3>
-      <button id="aiModalClose" type="button" class="btn-sm ghost" aria-label="Fechar">✕</button>
+      <button id="aiModalClose" type="button" class="btn-sm ghost" aria-label="Fechar"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
     </div>
     <div class="modal-body">
       <div class="toggle-row">
@@ -9792,7 +10785,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="modal-card" style="max-width:470px;">
     <div class="modal-head">
       <h3 id="calibModalTitle">Calibração</h3>
-      <button id="calibModalClose" type="button" class="btn-sm ghost" aria-label="Fechar">✕</button>
+      <button id="calibModalClose" type="button" class="btn-sm ghost" aria-label="Fechar"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
     </div>
     <div class="modal-body">
       <label class="calib-item" id="rowCalibPid">
@@ -9836,7 +10829,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="modal-card wide" style="max-width:540px;">
     <div class="modal-head">
       <h3 id="plateModalTitle">Configurações da mesa aquecida</h3>
-      <button id="plateModalClose" type="button" class="btn-sm ghost" aria-label="Fechar">✕</button>
+      <button id="plateModalClose" type="button" class="btn-sm ghost" aria-label="Fechar"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
     </div>
     <div class="modal-body">
       <div class="plate-cards" id="plateCards">
@@ -9873,7 +10866,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="modal-card wide" style="max-width:560px;">
     <div class="modal-head">
       <h3 id="nozzleModalTitle">Configurações do bico</h3>
-      <button id="nozzleModalClose" type="button" class="btn-sm ghost" aria-label="Fechar">✕</button>
+      <button id="nozzleModalClose" type="button" class="btn-sm ghost" aria-label="Fechar"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
     </div>
     <div class="modal-body">
       <div class="nozzle-grid" id="nozzleCards">
@@ -9899,7 +10892,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="modal-card">
     <div class="modal-head">
       <h3 id="slotModalTitle">Editar Filamento — Canal 1</h3>
-      <button id="slotModalClose" type="button" class="btn-sm ghost" aria-label="Fechar">✕</button>
+      <button id="slotModalClose" type="button" class="btn-sm ghost" aria-label="Fechar"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
     </div>
     <div class="modal-body">
       <div class="modal-preview-row">
@@ -9952,7 +10945,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
       <div style="display:flex; gap:6px; align-items:center;">
         <button id="btnFilesReload" type="button" class="btn-sm">Atualizar</button>
-        <button id="filesModalClose" type="button" class="btn-sm ghost" aria-label="Fechar">✕</button>
+        <button id="filesModalClose" type="button" class="btn-sm ghost" aria-label="Fechar"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
       </div>
     </div>
     <div class="modal-body">
@@ -9990,12 +10983,49 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   </div>
 </div>
 
+<!-- MODAL: PULAR PEÇAS NA MESA -->
+<div id="skipObjectsModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="skipModalTitle">
+  <div class="modal-card wide" style="max-width:760px;">
+    <div class="modal-head">
+      <h3 id="skipModalTitle">Pular peças na mesa</h3>
+      <button id="skipModalClose" type="button" class="btn-sm ghost" aria-label="Fechar"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+    </div>
+    <div class="modal-body" style="display:flex; flex-direction:column; gap:10px;">
+      <div class="row" style="justify-content:space-between; align-items:center; gap:8px;">
+        <span id="skipSummary" class="muted" style="font-size:12px;">Carregando peças da impressão...</span>
+        <button id="btnSkipRefresh" type="button" class="btn-sm">Atualizar</button>
+      </div>
+      <div style="display:grid; grid-template-columns: 280px 1fr; gap:12px; align-items:stretch;">
+        <div id="skipPlateBox" style="position:relative; border:1px solid var(--border); border-radius:10px; background:#23262b; aspect-ratio:1/1; overflow:hidden; display:flex; align-items:center; justify-content:center;">
+          <img id="skipPlateImg" alt="" style="display:none; width:100%; height:100%; object-fit:contain; opacity:0.88;">
+          <svg id="skipPlateSvg" viewBox="0 0 250 250" style="width:100%; height:100%; display:block;"></svg>
+          <div id="skipPlateHint" style="position:absolute; bottom:6px; left:8px; right:8px; font-size:10px; color:rgba(255,255,255,0.68); text-align:center; pointer-events:none;"></div>
+        </div>
+        <div style="display:flex; flex-direction:column; gap:8px; min-width:0;">
+          <div id="skipObjectsList" style="height:260px; overflow:auto; display:flex; flex-direction:column; gap:5px; border:1px solid var(--border); border-radius:8px; padding:8px; background:var(--panel-2);"></div>
+          <div id="skipConfirmBar" class="confirm" style="display:none;">
+            <div id="skipConfirmText" style="font-size:12px;"></div>
+            <div class="row" style="margin-top:8px; justify-content:flex-end; gap:8px;">
+              <button id="btnSkipConfirmCancel" type="button" class="btn-sm">Cancelar</button>
+              <button id="btnSkipConfirmGo" type="button" class="btn-sm danger-solid">Confirmar</button>
+            </div>
+          </div>
+          <div class="row" style="justify-content:flex-end; gap:8px; margin-top:auto;">
+            <button id="btnSkipClear" type="button" class="btn-sm">Limpar tudo</button>
+            <button id="btnSkipSelected" type="button" class="danger" disabled>Pular selecionadas</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- MODAL: DIAGNÓSTICO MQTT -->
 <div id="diagModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="diagModalTitle">
   <div class="modal-card wide">
     <div class="modal-head">
       <h3 id="diagModalTitle">Diagnóstico MQTT (payloads brutos)</h3>
-      <button id="diagModalClose" type="button" class="btn-sm ghost" aria-label="Fechar">✕</button>
+      <button id="diagModalClose" type="button" class="btn-sm ghost" aria-label="Fechar"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
     </div>
     <div class="modal-body">
       <pre id="raw" style="max-height:360px; margin:0;">-</pre>
@@ -10049,7 +11079,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
   try { applyTheme(localStorage.getItem("acw-theme") || "dark"); } catch (e) { applyTheme("dark"); }
   $("btnTheme").onclick = function () {
-    applyTheme((document.documentElement.getAttribute("data-theme") || "dark") === "dark" ? "light" : "dark");
+    var nextT = (document.documentElement.getAttribute("data-theme") || "dark") === "dark" ? "light" : "dark";
+    window._wbThemeManualLock = true;
+    setTimeout(function () { window._wbThemeManualLock = false; }, 3500);
+    applyTheme(nextT);
+    B.postMessage({ type: "wb_set_print_prefs", _section: "theme", theme: nextT });
   };
 
   $("btnCamFs").onclick = function () {
@@ -10241,7 +11275,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   function openModal(id) { $(id).classList.add("open"); }
   function closeModal(id) { $(id).classList.remove("open"); }
   function closeAllModals() {
-    ["slotModal", "diagModal", "assistModal", "aiModal", "calibModal", "plateModal", "nozzleModal", "filesModal"].forEach(closeModal);
+    ["slotModal", "diagModal", "assistModal", "aiModal", "calibModal", "plateModal", "nozzleModal", "filesModal", "skipObjectsModal"].forEach(closeModal);
   }
   function openDiagModal() { openModal("diagModal"); }
   function closeDiagModal() { closeModal("diagModal"); }
@@ -10382,6 +11416,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     var busy = !!job.busy;
     $("btnPause").disabled = !(job.can_pause && !busy);
     $("btnResume").disabled = !(job.can_resume && !busy);
+    if ($("btnSkipObjects")) $("btnSkipObjects").disabled = !(job.can_skip && !busy);
     $("btnStopPrint").disabled = !(job.can_stop && !busy);
 
     var hint;
@@ -10824,9 +11859,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     if (typeof renderPrinterFiles === "function") {
       renderPrinterFiles(d);
+      renderSkipObjects(d);
     }
     if (d.print_prefs && d.print_prefs.language && !window._wbLangManualLock) {
-      currentLang = (d.print_prefs.language === "en") ? "en" : "pt";
+      currentLang = (["pt","en","es","de","fr","it","zh","ru","ja"].indexOf(d.print_prefs.language) >= 0) ? d.print_prefs.language : "pt";
+    }
+    if (d.print_prefs && d.print_prefs.theme && !window._wbThemeManualLock) {
+      var savedT = (d.print_prefs.theme === "light") ? "light" : "dark";
+      if ((document.documentElement.getAttribute("data-theme") || "dark") !== savedT) {
+        applyTheme(savedT);
+      }
     }
 
     var temps = d.temps || {};
@@ -11449,6 +12491,279 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     };
   }
 
+  var skipSelectedMap = {};
+  var skipHoveredObj = "";
+  var lastSkipRenderKey = "";
+
+  function _friendlyObjectName(raw) {
+    var s = String(raw || "");
+    var m = s.match(/^(.*?)_id_(\\d+)_copy_(\\d+)$/);
+    if (m) {
+      var base = m[1].replace(/_/g, " ");
+      return base + " (#" + (parseInt(m[3], 10) + 1) + " · ID " + m[2] + ")";
+    }
+    return s;
+  }
+
+  function _updateSkipActionBtn() {
+    var count = Object.keys(skipSelectedMap).filter(function (k) { return !!skipSelectedMap[k]; }).length;
+    var btn = $("btnSkipSelected");
+    if (!btn) return;
+    btn.disabled = count === 0;
+    var lbl = currentLang === "en" ? "Skip selected" : "Pular selecionadas";
+    btn.textContent = count > 0 ? (lbl + " (" + count + ")") : lbl;
+  }
+
+  function _syncSkipHoverHighlight() {
+    document.querySelectorAll("[data-skip-obj]").forEach(function (el) {
+      var name = el.getAttribute("data-skip-obj");
+      var isHover = (name === skipHoveredObj);
+      var isSel = !!skipSelectedMap[name];
+      var isSkip = el.getAttribute("data-skip-done") === "1";
+      if (el.tagName && el.tagName.toLowerCase() === "label") {
+        el.style.borderColor = isHover ? "#ff7a18" : (isSel ? "#1f7ae0" : "var(--border)");
+        el.style.background = isHover ? "rgba(255, 122, 24, 0.14)" : "var(--panel)";
+      } else {
+        el.setAttribute("stroke", isHover ? "#ff7a18" : (isSel ? "#4da3ff" : (isSkip ? "#555a63" : "#1f7ae0")));
+        el.setAttribute("stroke-width", isHover ? "2.4" : (isSel ? "2.0" : "1.1"));
+        if (isHover) el.setAttribute("stroke-dasharray", "5 3");
+        else el.removeAttribute("stroke-dasharray");
+        el.setAttribute("fill", isSkip ? "rgba(110,115,124,0.35)" : (isHover ? "rgba(255,122,24,0.32)" : (isSel ? "rgba(31,122,224,0.45)" : "rgba(25,118,210,0.35)")));
+      }
+    });
+  }
+
+  function _renderSkipPlateMap(objects, skippedSet, sk) {
+    var svg = $("skipPlateSvg");
+    var img = $("skipPlateImg");
+    var hint = $("skipPlateHint");
+    if (!svg) return;
+    var geom = (sk && sk.geometry) ? sk.geometry : {};
+    var gObjs = geom.objects || {};
+    var bed = Array.isArray(geom.bed) && geom.bed.length >= 2 ? geom.bed : [250, 250];
+    var bw = Number(bed[0]) || 250;
+    var bh = Number(bed[1]) || 250;
+    svg.setAttribute("viewBox", "0 0 " + bw + " " + bh);
+    svg.innerHTML = "";
+
+    var hasAnyGeom = Object.keys(gObjs).length > 0;
+    if (!hasAnyGeom && sk && sk.plate_img && img) {
+      img.src = sk.plate_img;
+      img.style.display = "block";
+      svg.style.display = "none";
+      if (hint) hint.textContent = currentLang === "en" ? "2D hover highlight active for OrcaSlicer uploads" : "Destaque 2D ao passar o mouse ativo para envios via OrcaSlicer";
+      return;
+    }
+    if (img) img.style.display = "none";
+    svg.style.display = "block";
+    if (hint) hint.textContent = hasAnyGeom ? (currentLang === "en" ? "Hover or click a part on the plate" : "Passe o mouse ou clique na peça na mesa") : "";
+
+    var ns = "http://www.w3.org/2000/svg";
+    for (var gx = 25; gx < bw; gx += 25) {
+      var lx = document.createElementNS(ns, "line");
+      lx.setAttribute("x1", gx); lx.setAttribute("y1", 0); lx.setAttribute("x2", gx); lx.setAttribute("y2", bh);
+      lx.setAttribute("stroke", gx % 50 === 0 ? "rgba(255,255,255,0.12)" : "rgba(255,255,255,0.05)");
+      lx.setAttribute("stroke-width", "0.7");
+      svg.appendChild(lx);
+    }
+    for (var gy = 25; gy < bh; gy += 25) {
+      var ly = document.createElementNS(ns, "line");
+      ly.setAttribute("x1", 0); ly.setAttribute("y1", gy); ly.setAttribute("x2", bw); ly.setAttribute("y2", gy);
+      ly.setAttribute("stroke", gy % 50 === 0 ? "rgba(255,255,255,0.12)" : "rgba(255,255,255,0.05)");
+      ly.setAttribute("stroke-width", "0.7");
+      svg.appendChild(ly);
+    }
+
+    objects.forEach(function (objName) {
+      var info = gObjs[objName];
+      if (!info) return;
+      var isSkipped = !!skippedSet[objName];
+      var shape = null;
+      if (Array.isArray(info.polygon) && info.polygon.length >= 3) {
+        shape = document.createElementNS(ns, "polygon");
+        var pts = info.polygon.map(function (pt) {
+          return pt[0].toFixed(1) + "," + (bh - pt[1]).toFixed(1);
+        }).join(" ");
+        shape.setAttribute("points", pts);
+      } else if (Array.isArray(info.center) && info.center.length >= 2) {
+        shape = document.createElementNS(ns, "circle");
+        shape.setAttribute("cx", info.center[0].toFixed(1));
+        shape.setAttribute("cy", (bh - info.center[1]).toFixed(1));
+        shape.setAttribute("r", "8");
+      }
+      if (!shape) return;
+      shape.setAttribute("data-skip-obj", objName);
+      shape.setAttribute("data-skip-done", isSkipped ? "1" : "0");
+      shape.style.cursor = isSkipped ? "default" : "pointer";
+      shape.onmouseenter = function () { skipHoveredObj = objName; _syncSkipHoverHighlight(); };
+      shape.onmouseleave = function () { if (skipHoveredObj === objName) { skipHoveredObj = ""; _syncSkipHoverHighlight(); } };
+      if (!isSkipped) {
+        shape.onclick = function () {
+          if (skipSelectedMap[objName]) delete skipSelectedMap[objName];
+          else skipSelectedMap[objName] = true;
+          if ($("skipConfirmBar")) $("skipConfirmBar").style.display = "none";
+          renderSkipObjects(lastStatus);
+        };
+      }
+      svg.appendChild(shape);
+    });
+    _syncSkipHoverHighlight();
+  }
+
+  function renderSkipObjects(d, forceRedraw) {
+    var modal = $("skipObjectsModal");
+    if (!modal || !modal.classList.contains("open")) return;
+    var job = (d && d.job) ? d.job : {};
+    var sk = job.skip || {};
+    var objects = Array.isArray(sk.objects) ? sk.objects : [];
+    var skipped = Array.isArray(sk.skipped) ? sk.skipped : [];
+    var geomKeys = (sk.geometry && sk.geometry.objects) ? Object.keys(sk.geometry.objects).length : 0;
+    var rKey = JSON.stringify([objects, skipped, !!sk.loading, sk.error || "", sk.plate_img || "", geomKeys, currentLang]);
+    if (!forceRedraw && rKey === lastSkipRenderKey) {
+      _updateSkipActionBtn();
+      _syncSkipHoverHighlight();
+      return;
+    }
+    lastSkipRenderKey = rKey;
+    var skippedSet = {};
+    skipped.forEach(function (n) { skippedSet[n] = true; delete skipSelectedMap[n]; });
+
+    var summary = $("skipSummary");
+    if (summary) {
+      if (sk.loading) {
+        summary.textContent = currentLang === "en" ? "Loading objects from plate..." : "Carregando peças da placa...";
+      } else if (sk.error) {
+        summary.textContent = sk.error;
+      } else if (objects.length > 0) {
+        summary.textContent = currentLang === "en"
+          ? (objects.length + " object(s) on plate · " + skipped.length + " skipped")
+          : (objects.length + " peça(s) na mesa · " + skipped.length + " pulada(s)");
+      } else {
+        summary.textContent = currentLang === "en"
+          ? "No object metadata found (enable Exclude objects in OrcaSlicer)."
+          : "Nenhuma peça identificada (ative Excluir objetos no OrcaSlicer).";
+      }
+    }
+
+    _renderSkipPlateMap(objects, skippedSet, sk);
+
+    var listEl = $("skipObjectsList");
+    if (!listEl) return;
+    listEl.innerHTML = "";
+    if (!objects.length) {
+      var empty = document.createElement("div");
+      empty.className = "muted";
+      empty.style.padding = "12px";
+      empty.style.textAlign = "center";
+      empty.textContent = sk.loading
+        ? (currentLang === "en" ? "Querying Anycubic Cloud & printer..." : "Consultando Anycubic Cloud e impressora...")
+        : (currentLang === "en" ? "No skippable objects available for this job." : "Nenhuma peça disponível para pular neste trabalho.");
+      listEl.appendChild(empty);
+      _updateSkipActionBtn();
+      return;
+    }
+
+    objects.forEach(function (objName) {
+      var isSkipped = !!skippedSet[objName];
+      var row = document.createElement("label");
+      row.setAttribute("data-skip-obj", objName);
+      row.setAttribute("data-skip-done", isSkipped ? "1" : "0");
+      row.style.cssText = "display:flex; align-items:center; justify-content:space-between; gap:10px; padding:7px 9px; border-radius:6px; border:1px solid var(--border); background:var(--panel); cursor:" + (isSkipped ? "default" : "pointer") + "; opacity:" + (isSkipped ? "0.55" : "1") + "; transition:border-color .12s, background .12s;";
+      row.onmouseenter = function () { skipHoveredObj = objName; _syncSkipHoverHighlight(); };
+      row.onmouseleave = function () { if (skipHoveredObj === objName) { skipHoveredObj = ""; _syncSkipHoverHighlight(); } };
+
+      var left = document.createElement("div");
+      left.style.cssText = "display:flex; align-items:center; gap:8px; min-width:0; flex:1;";
+
+      var chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.disabled = isSkipped;
+      chk.checked = isSkipped || !!skipSelectedMap[objName];
+      chk.onchange = function () {
+        if (chk.checked) skipSelectedMap[objName] = true;
+        else delete skipSelectedMap[objName];
+        $("skipConfirmBar").style.display = "none";
+        _updateSkipActionBtn();
+        _syncSkipHoverHighlight();
+      };
+
+      var txtWrap = document.createElement("div");
+      txtWrap.style.cssText = "min-width:0; flex:1;";
+      var titleEl = document.createElement("div");
+      titleEl.style.cssText = "font-size:12px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;";
+      titleEl.textContent = _friendlyObjectName(objName);
+      titleEl.title = objName;
+      var subEl = document.createElement("div");
+      subEl.className = "muted";
+      subEl.style.cssText = "font-size:10px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;";
+      subEl.textContent = objName;
+      txtWrap.appendChild(titleEl);
+      txtWrap.appendChild(subEl);
+
+      left.appendChild(chk);
+      left.appendChild(txtWrap);
+      row.appendChild(left);
+
+      if (isSkipped) {
+        var badge = document.createElement("span");
+        badge.className = "badge warn";
+        badge.textContent = currentLang === "en" ? "Skipped" : "Pulada";
+        row.appendChild(badge);
+      }
+      listEl.appendChild(row);
+    });
+    _updateSkipActionBtn();
+    _syncSkipHoverHighlight();
+  }
+
+  function openSkipObjectsModal() {
+    skipSelectedMap = {};
+    skipHoveredObj = "";
+    lastSkipRenderKey = "";
+    if ($("skipConfirmBar")) $("skipConfirmBar").style.display = "none";
+    openModal("skipObjectsModal");
+    B.postMessage({ type: "wb_query_skip_objects" });
+    if (lastStatus) renderSkipObjects(lastStatus, true);
+  }
+
+  if ($("btnSkipObjects")) $("btnSkipObjects").onclick = openSkipObjectsModal;
+  if ($("skipModalClose")) $("skipModalClose").onclick = function () { closeModal("skipObjectsModal"); };
+  if ($("skipObjectsModal")) $("skipObjectsModal").onclick = function (e) {
+    if (e.target === this) closeModal("skipObjectsModal");
+  };
+  if ($("btnSkipRefresh")) $("btnSkipRefresh").onclick = function () {
+    var b = $("btnSkipRefresh");
+    if (b) {
+      if (b.disabled) return;
+      b.disabled = true;
+      setTimeout(function () { b.disabled = false; }, 1200);
+    }
+    B.postMessage({ type: "wb_query_skip_objects" });
+  };
+  if ($("btnSkipClear")) $("btnSkipClear").onclick = function () {
+    skipSelectedMap = {};
+    if ($("skipConfirmBar")) $("skipConfirmBar").style.display = "none";
+    if (lastStatus) renderSkipObjects(lastStatus, true);
+  };
+  if ($("btnSkipSelected")) $("btnSkipSelected").onclick = function () {
+    var parts = Object.keys(skipSelectedMap).filter(function (k) { return !!skipSelectedMap[k]; });
+    if (!parts.length) return;
+    $("skipConfirmText").textContent = currentLang === "en"
+      ? ("Skip " + parts.length + " selected object(s)? This cannot be undone during this print.")
+      : ("Pular " + parts.length + " peça(s) selecionada(s)? Isso não pode ser desfeito nesta impressão.");
+    $("skipConfirmBar").style.display = "block";
+  };
+  if ($("btnSkipConfirmCancel")) $("btnSkipConfirmCancel").onclick = function () {
+    $("skipConfirmBar").style.display = "none";
+  };
+  if ($("btnSkipConfirmGo")) $("btnSkipConfirmGo").onclick = function () {
+    var parts = Object.keys(skipSelectedMap).filter(function (k) { return !!skipSelectedMap[k]; });
+    $("skipConfirmBar").style.display = "none";
+    if (!parts.length) return;
+    skipSelectedMap = {};
+    B.postMessage({ type: "wb_skip_objects", parts: parts });
+  };
+
   $("btnOpenDiag").onclick = openDiagModal;
   $("diagModalClose").onclick = closeDiagModal;
 
@@ -11510,6 +12825,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     "Parar": "Stop",
     "Pausar": "Pause",
     "Retomar": "Resume",
+    "Pular peças": "Skip objects",
+    "Pular peças na mesa": "Skip objects on plate",
+    "Pular selecionadas": "Skip selected",
+    "Atualizar": "Refresh",
+    "Confirmar": "Confirm",
+    "Limpar tudo": "Clear all",
+    "Carregando peças da impressão...": "Loading print objects...",
     "Visualização via nuvem sem interferir na impressão ativa.": "Cloud live view without interfering with active prints.",
     "Transmissão ao vivo ativa.": "Live stream active.",
     "Gestão de materiais": "Material Management",
@@ -11721,6 +13043,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     "Conta Anycubic": "Anycubic Account",
     "Low-Temp / Fria": "Low-Temp / Cool Plate",
     "PEI Lisa / Transfer": "Smooth / Transfer PEI",
+    "Iniciar Auto Leveling após trocar (desmarque se já está calibrada na máquina)": "Start Auto Leveling after switching (uncheck if already calibrated on machine)",
     "Nenhum dado MQTT recebido ainda.": "No MQTT data received yet.",
     "Carregando impressoras...": "Loading printers...",
     "Atualizando dados da Anycubic Cloud...": "Refreshing Anycubic Cloud data...",
@@ -11758,8 +13081,90 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     "Amarelo": "Yellow",
     "Dourado": "Gold",
     "Cinza": "Gray",
-    "Rosa": "Pink"
+    "Rosa": "Pink",
+    "Plugin atualizado!": "Plugin updated!",
+    "O monitoramento inicia automaticamente com a impressora selecionada.": "Monitoring starts automatically with the selected printer.",
+    "Enviando...": "Sending...",
+    "Cor personalizada": "Custom color",
+    "Selecionar idioma": "Select language",
+    "Carregando...": "Loading...",
+    "Selecione uma impressora.": "Select a printer.",
+    "Trocando impressora...": "Switching printer...",
+    "Remover arquivo": "Delete file",
+    "Sem impressora": "No printer",
+    "Falha no envio": "Send failed",
+    "Ponte erro": "Bridge error",
+    "Nenhuma peça identificada (ative Excluir objetos no OrcaSlicer).": "No objects identified (enable Exclude objects in OrcaSlicer).",
+    "A nuvem não retornou o ID da tarefa ativa.": "Cloud did not return the active job ID.",
+    "Dados inválidos.": "Invalid data.",
+    "Motores destravados para movimento manual.": "Steppers unlocked for manual motion.",
+    "Cor RGB inválida.": "Invalid RGB color.",
+    "Extrudindo filamento no bico...": "Extruding filament at nozzle...",
+    "Recuando filamento na extrusora...": "Retracting filament at extruder...",
+    "Origem de arquivos inválida.": "Invalid file source.",
+    "Selecione uma impressora primeiro.": "Select a printer first.",
+    "ID do arquivo na nuvem não informado.": "Cloud file ID not provided.",
+    "Origem de arquivo inválida.": "Invalid file source.",
+    "Nome do arquivo não informado.": "File name not provided.",
+    "Faça login na Anycubic Cloud antes de iniciar uma impressão.": "Sign in to Anycubic Cloud before starting a print.",
+    "Impressora não encontrada nesta conta.": "Printer not found on this account.",
+    "Consulta já em andamento.": "Query already in progress.",
+    "Lista de peças atualizada.": "Object list updated.",
+    "Selecione pelo menos uma peça para pular.": "Select at least one object to skip.",
+    "A impressora está offline na nuvem.": "The printer is offline on the cloud."
   };
+
+  var I18N_EXTRA = {"es": {"Impressora": "Impresora", "Trocar": "Cambiar", "Informações do dispositivo": "Información del dispositivo", "Modelo": "Modelo", "Uso total": "Uso total", "Sinal": "Señal", "Placa de impressão": "Placa de impresión", "Bocal": "Boquilla", "Arquivos salvos": "Archivos guardados", "Impressora · USB · Nuvem": "Impresora · USB · Nube", "Ponte ativa": "Puente activo", "Copiar API": "Copiar API", "Tema": "Tema", "Claro": "Claro", "Escuro": "Oscuro", "Idioma": "Idioma", "Nuvem (2 GB)": "Nube (2 GB)", "Não salvar": "No guardar", "Salvar": "Guardar", "Diagnóstico": "Diagnóstico", "Atualizar": "Actualizar", "Câmera": "Cámara", "Luz": "Luz", "Luz ON": "Luz ON", "Iniciar": "Iniciar", "Reconectar": "Reconectar", "Parar": "Detener", "Câmera desligada.": "Cámara apagada.", "Ao vivo": "En vivo", "Erro": "Error", "Ociosa": "Inactiva", "Imprimindo": "Imprimiendo", "Pausada": "Pausada", "Concluída": "Completada", "Tarefa de impressão": "Tarea de impresión", "Nenhuma impressão ativa": "Sin impresión activa", "Aguardando trabalho": "Esperando trabajo", "Controles disponíveis durante impressão.": "Controles disponibles durante la impresión.", "Camadas": "Capas", "Restante": "Restante", "Término": "Fin", "Filamento": "Filamento", "Pausar": "Pausar", "Retomar": "Reanudar", "Pular peças": "Omitir piezas", "Pular selecionadas": "Omitir seleccionadas", "Pulada": "Omitida", "Controle de impressão": "Control de impresión", "Mesa": "Cama", "Definir": "Aplicar", "Modo de Velocidade": "Modo de Velocidad", "Silencioso": "Silencioso", "Padrão": "Estándar", "Esporte": "Deporte", "Ventoinha": "Ventilador", "Assistência": "Asistencia", "Detecção IA": "Detección IA", "Calibração": "Calibración", "Gestão de materiais": "Gestión de materiales", "Mover Eixos": "Mover Ejes", "Extrusora": "Extrusor", "Disponível quando parada": "Disponible cuando está detenida", "Cancelar": "Cancelar", "Fechar": "Cerrar", "PEI Texturizada": "PEI Texturizada", "Low-Temp / Fria": "Baja Temp. / Fría", "PEI Lisa / Transfer": "PEI Lisa / Alta Temp.", "Configurações da mesa aquecida": "Configuración de cama caliente", "Configurações do bico": "Configuración de boquilla", "Selecionar impressora da conta": "Seleccionar impresora", "Conectar conta Anycubic Cloud": "Conectar cuenta Anycubic Cloud", "Entrar": "Iniciar sesión", "Desconectado": "Desconectado", "Verificando conta...": "Verificando cuenta...", "Aço endurecido": "Acero endurecido", "Latão": "Latón", "Em andamento": "En progreso", "Pronta para imprimir": "Lista para imprimir", "Assistência de impressão": "Asistencia de impresión", "Detecção de IA": "Detección IA", "Detecção de espaguete": "Detección de espagueti", "Detecção de objetos estranhos": "Detección de objetos extraños", "Detecção de fim de filamento": "Detección de fin de filamento", "Detecção de entupimento": "Detección de atasco", "Alimentação automática (ACE Pro)": "Alimentación automática (ACE Pro)", "Detecção de tensão da correia": "Detección de tensión de correa", "Calibração PID": "Calibración PID", "Nivelamento da mesa": "Nivelación de cama", "Compensação de Ressonância": "Compensación de resonancia", "Calibração de Fluxo": "Calibración de flujo", "Aplicar calibração no próximo envio": "Aplicar calibración en el próximo envío", "Iniciar Auto Leveling após trocar (desmarque se já está calibrada na máquina)": "Iniciar Auto Leveling al cambiar (desmarcar si ya está calibrada)", "Memória interna da impressora, USB e Nuvem Anycubic": "Memoria interna, USB y Nube Anycubic", "Pendrive (USB)": "USB", "Filtrar arquivos por nome...": "Filtrar archivos por nombre...", "Cores rápidas": "Colores rápidos", "Cor personalizada": "Color personalizado", "Material": "Material", "Visualização via nuvem sem interferir na impressão ativa.": "Vista en vivo sin interferir con la impresión.", "Transmissão ao vivo ativa.": "Transmisión en vivo activa.", "Feche a câmera no app do celular e tente novamente.": "Cierra la cámara en la app móvil e intenta de nuevo.", "Carregando peças da impressão...": "Cargando piezas de la impresión...", "Nenhuma peça disponível para pular nesta impressão.": "No hay piezas disponibles para omitir.", "Iniciar impressão": "Iniciar impresión", "Pronto para imprimir:": "Listo para imprimir:", "Plugin atualizado!": "¡Plugin actualizado!", "O monitoramento inicia automaticamente com a impressora selecionada.": "El monitoreo inicia automáticamente con la impresora seleccionada.", "Enviando...": "Enviando...", "Selecionar idioma": "Seleccionar idioma", "Carregando...": "Cargando...", "Selecione uma impressora.": "Selecciona una impresora.", "Trocando impressora...": "Cambiando impresora...", "Remover arquivo": "Eliminar archivo", "Sem impressora": "Sin impresora", "Falha no envio": "Error al enviar", "Ponte erro": "Error de puente", "Nenhuma peça identificada (ative Excluir objetos no OrcaSlicer).": "Ninguna pieza identificada (activa Excluir objetos en OrcaSlicer).", "Info do dispositivo": "Info del dispositivo", "PEI Lisa": "PEI Lisa", "Placa Fria": "Placa Fría", "0.4mm Aço end.": "0.4mm Acero end.", "0.4mm Latão": "0.4mm Latón", "Ponte offline": "Puente offline", "Ponte...": "Puente...", "Copiado!": "¡Copiado!", "Verificando...": "Verificando...", "Reiniciar": "Reiniciar", "Desligada": "Apagada", "Conectando...": "Conectando...", "Aguardando": "Esperando", "Pronta": "Lista", "Online": "En línea", "Offline": "Sin conexión", "Pular peças na mesa": "Omitir piezas en cama", "Confirmar": "Confirmar", "Limpar tudo": "Limpiar todo", "4 canais": "4 canales", "Em uso": "En uso", "Na tarefa": "En tarea", "Vazio": "Vacío", "Clique no filamento para selecionar": "Clic en un filamento para seleccionar", "Editar": "Editar", "Mover eixo": "Mover ejes", "Extrusor": "Extrusor", "Pronto": "Listo", "Bloqueado na impressão": "Bloqueado al imprimir", "Modo de velocidade": "Modo de velocidad", "Calibração pré-impressão ativa para o próximo envio do OrcaSlicer.": "Calibración previa activa para el próximo envío de OrcaSlicer.", "Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.": "Cambiar la placa en Info del dispositivo activa Auto Leveling automáticamente.", "Excluir": "Eliminar", "Imprimir": "Imprimir", "Imprimir agora": "Imprimir ahora", "Pré-impressão:": "Pre-impresión:", "Nivelamento": "Nivelación", "Ressonância": "Resonancia", "Fluxo": "Flujo", "Carregando arquivos...": "Cargando archivos...", "Buscando arquivos... aguarde alguns segundos.": "Buscando archivos... espera unos segundos.", "Nenhum arquivo encontrado aqui.": "No se encontraron archivos aquí.", "Nenhum arquivo corresponde ao filtro.": "Ningún archivo coincide con el filtro.", "Memória interna": "Memoria interna", "Pendrive USB": "Memoria USB", "Nuvem Anycubic": "Nube Anycubic", "Home todos os eixos": "Home todos los ejes", "Home todos os eixos (X, Y e Z)": "Home todos los ejes (X, Y y Z)", "Home X e Y": "Home X e Y", "Home Z": "Home Z", "Mover Y+": "Mover Y+", "Mover Y-": "Mover Y-", "Mover X-": "Mover X-", "Mover X+": "Mover X+", "Subir Z": "Subir Z", "Descer Z": "Bajar Z", "Movimento manual (Destravar motores)": "Movimiento manual (Desbloquear motores)", "Recuar filamento da extrusora": "Retraer filamento del extrusor", "Carregar / Extrudar canal selecionado": "Cargar / Extruir canal seleccionado", "Editar cor e material do filamento selecionado": "Editar color y material del filamento", "Ligar/Desligar luz da câmera": "Encender/Apagar luz de cámara", "Tela cheia": "Pantalla completa", "Forçar atualização da Anycubic Cloud": "Forzar actualización desde Anycubic Cloud", "Atualizar status, filamentos e trabalho da nuvem agora": "Actualizar estado, filamentos y trabajo ahora", "Trocar impressora": "Cambiar impresora", "Configurações da mesa aquecida / placa": "Configuración de cama / placa", "Configurações do bico (diâmetro e material)": "Configuración de boquilla (diámetro y material)", "Ver e imprimir arquivos salvos na impressora, USB ou Nuvem": "Ver e imprimir archivos en impresora, USB o Nube", "Copiar API Key da ponte local 127.0.0.1:5766": "Copiar API Key del puente local 127.0.0.1:5766", "Verificar atualizações do plugin no GitHub": "Buscar actualizaciones del plugin en GitHub", "Parar impressão": "Detener impresión", "Motores destravados para movimento manual.": "Motores desbloqueados para movimiento manual.", "Extrudindo filamento no bico...": "Extruyendo filamento en la boquilla...", "Recuando filamento na extrusora...": "Retrayendo filamento en el extrusor...", "Configurações salvas.": "Configuración guardada.", "Solicitação enviada para a impressora.": "Solicitud enviada a la impresora.", "Dados atualizados da Anycubic Cloud.": "Datos actualizados desde Anycubic Cloud.", "Atualizando dados da Anycubic Cloud...": "Actualizando datos de Anycubic Cloud...", "Lista de peças atualizada.": "Lista de piezas actualizada.", "Selecione pelo menos uma peça para pular.": "Selecciona al menos una pieza para omitir.", "A impressora está offline na nuvem.": "La impresora está sin conexión en la nube.", "A impressora está offline na Anycubic Cloud.": "La impresora está sin conexión en Anycubic Cloud.", "Movimentação bloqueada durante impressão ativa.": "Movimiento bloqueado durante impresión activa.", "Destravamento bloqueado durante impressão ativa.": "Desbloqueo bloqueado durante impresión activa.", "Controle de extrusor bloqueado durante impressão ativa.": "Control de extrusor bloqueado durante impresión activa.", "Modo de velocidade só pode ser alterado durante uma impressão.": "El modo de velocidad solo se puede cambiar durante una impresión.", "Branco": "Blanco", "Preto": "Negro", "Verde": "Verde", "Laranja": "Naranja", "Vermelho": "Rojo", "Azul": "Azul", "Amarelo": "Amarillo", "Dourado": "Dorado", "Cinza": "Gris", "Rosa": "Rosa", "Alvo": "Objetivo", "Aquecendo": "Calentando", "Aquecendo bocal": "Calentando boquilla", "Aquecendo mesa": "Calentando cama", "Nivelando mesa": "Nivelando cama", "Pausando...": "Pausando...", "Retomando...": "Reanudando...", "Parando...": "Deteniendo...", "Falhou / Parada": "Falló / Detenida", "Inativo": "Inactivo", "Sem sinal": "Sin señal", "Selecione uma impressora primeiro.": "Selecciona una impresora primero.", "Dados inválidos.": "Datos inválidos.", "Consulta já em andamento.": "Consulta ya en curso.", "PID Calibration": "Calibración PID", "Otimiza o controle de temperatura do bocal e da mesa para evitar flutuações.": "Optimiza el control de temperatura de la boquilla y la cama para evitar fluctuaciones.", "Resonance Compensation": "Compensación de Resonancia", "Mede e compensa vibrações mecânicas (Input Shaper) para maior precisão e velocidade.": "Mide y compensa las vibraciones mecánicas (Input Shaper) para mayor precisión y velocidad.", "Auto Leveling": "Nivelación Automática", "LeviQ 3.0 mede e compensa desvios da placa de impressão. Ativado automaticamente ao trocar a placa.": "LeviQ 3.0 mide y compensa las desviaciones de la placa. Se activa automáticamente al cambiar la placa.", "Active Noise Cancellation": "Cancelación Activa de Ruido", "Medição ativa de ruído dos motores para reduzir barulho durante a impressão.": "Medición activa del ruido de los motores para reducir el sonido durante la impresión.", "Configurações de Detecção IA": "Configuración de Detección IA", "Detecção de Espaguete": "Detección de Espagueti", "Monitora falhas de extrusão via câmera durante a impressão.": "Monitorea fallos de extrusión mediante la cámara durante la impresión.", "Detecção de Objetos Estranhos": "Detección de Objetos Extraños", "Verifica a mesa antes de iniciar a impressão.": "Verifica la cama antes de iniciar la impresión.", "Alerta de ruptura de filamento": "Alerta de rotura de filamento", "Alerta e pausa a impressão ao detectar fim ou ruptura de filamento, evitando impressão vazia.": "Alerta y pausa la impresión al detectar fin o rotura de filamento, evitando imprimir en vacío.", "Alerta de entupimento de filamento": "Alerta de atasco de filamento", "Alerta e pausa a impressão ao detectar obstrução anormal do bocal, evitando impressão vazia.": "Alerta y pausa la impresión al detectar una obstrucción anormal de la boquilla, evitando imprimir en vacío.", "Alimentação automática": "Alimentación automática", "Quando o filamento acabar, troca automaticamente para outro slot do mesmo tipo e cor para continuar a impressão.": "Cuando se acaba el filamento, cambia automáticamente a otra ranura del mismo material y color para continuar.", "Detecção de correia": "Detección de correa", "Monitora o estado da correia e alerta ao detectar folga, deslizamento ou anomalias.": "Monitorea el estado de la correa y alerta al detectar holgura, deslizamiento o anomalías.", "Câmera desligada. Clique em": "Cámara apagada. Haz clic en", "para abrir o vídeo ao vivo.": "para abrir el video en vivo."}, "de": {"Impressora": "Drucker", "Trocar": "Wechseln", "Informações do dispositivo": "Geräteinformationen", "Modelo": "Modell", "Uso total": "Gesamtnutzung", "Sinal": "Signal", "Placa de impressão": "Druckplatte", "Bocal": "Düse", "Arquivos salvos": "Gespeicherte Dateien", "Impressora · USB · Nuvem": "Drucker · USB · Cloud", "Ponte ativa": "Bridge aktiv", "Copiar API": "API kopieren", "Tema": "Design", "Claro": "Hell", "Escuro": "Dunkel", "Idioma": "Sprache", "Nuvem (2 GB)": "Cloud (2 GB)", "Não salvar": "Nicht speichern", "Salvar": "Speichern", "Diagnóstico": "Diagnose", "Atualizar": "Aktualisieren", "Câmera": "Kamera", "Luz": "Licht", "Luz ON": "Licht AN", "Iniciar": "Starten", "Reconectar": "Neu verbinden", "Parar": "Stopp", "Câmera desligada.": "Kamera aus.", "Ao vivo": "Live", "Erro": "Fehler", "Ociosa": "Bereit", "Imprimindo": "Druckt", "Pausada": "Pausiert", "Concluída": "Fertig", "Tarefa de impressão": "Druckauftrag", "Nenhuma impressão ativa": "Kein aktiver Druck", "Aguardando trabalho": "Warte auf Auftrag", "Controles disponíveis durante impressão.": "Steuerung während des Drucks verfügbar.", "Camadas": "Schichten", "Restante": "Verbleibend", "Término": "Ende", "Filamento": "Filament", "Pausar": "Pause", "Retomar": "Fortsetzen", "Pular peças": "Objekte überspringen", "Pular selecionadas": "Auswahl überspringen", "Pulada": "Übersprungen", "Controle de impressão": "Drucksteuerung", "Mesa": "Heizbett", "Definir": "Setzen", "Modo de Velocidade": "Geschwindigkeit", "Silencioso": "Leise", "Padrão": "Standard", "Esporte": "Sport", "Ventoinha": "Lüfter", "Assistência": "Assistenz", "Detecção IA": "KI-Erkennung", "Calibração": "Kalibrierung", "Gestão de materiais": "Materialverwaltung", "Mover Eixos": "Achsen bewegen", "Extrusora": "Extruder", "Disponível quando parada": "Verfügbar im Leerlauf", "Cancelar": "Abbrechen", "Fechar": "Schließen", "PEI Texturizada": "Texturiertes PEI", "Low-Temp / Fria": "Kaltplatte", "PEI Lisa / Transfer": "Glattes PEI", "Configurações da mesa aquecida": "Heizbett-Einstellungen", "Configurações do bico": "Düsen-Einstellungen", "Selecionar impressora da conta": "Drucker auswählen", "Conectar conta Anycubic Cloud": "Anycubic Cloud verbinden", "Entrar": "Anmelden", "Desconectado": "Getrennt", "Verificando conta...": "Konto wird geprüft...", "Aço endurecido": "Gehärteter Stahl", "Latão": "Messing", "Em andamento": "Läuft", "Pronta para imprimir": "Druckbereit", "Assistência de impressão": "Druckassistenz", "Detecção de IA": "KI-Erkennung", "Detecção de espaguete": "Spaghetti-Erkennung", "Detecção de objetos estranhos": "Fremdkörper-Erkennung", "Detecção de fim de filamento": "Filamentende-Erkennung", "Detecção de entupimento": "Verstopfungs-Erkennung", "Alimentação automática (ACE Pro)": "Auto-Zufuhr (ACE Pro)", "Detecção de tensão da correia": "Riemenspannung-Erkennung", "Calibração PID": "PID-Kalibrierung", "Nivelamento da mesa": "Bettnivellierung", "Compensação de Ressonância": "Resonanzkompensation", "Calibração de Fluxo": "Flusskalibrierung", "Aplicar calibração no próximo envio": "Kalibrierung beim nächsten Druck anwenden", "Iniciar Auto Leveling após trocar (desmarque se já está calibrada na máquina)": "Auto-Leveling nach Wechsel starten (abwählen falls kalibriert)", "Memória interna da impressora, USB e Nuvem Anycubic": "Interner Speicher, USB und Anycubic Cloud", "Pendrive (USB)": "USB-Stick", "Filtrar arquivos por nome...": "Dateien nach Namen filtern...", "Cores rápidas": "Schnellfarben", "Cor personalizada": "Benutzerdefinierte Farbe", "Material": "Material", "Visualização via nuvem sem interferir na impressão ativa.": "Cloud-Livebild ohne Störung des aktiven Drucks.", "Transmissão ao vivo ativa.": "Livestream aktiv.", "Feche a câmera no app do celular e tente novamente.": "Kamera in der Handy-App schließen und erneut versuchen.", "Carregando peças da impressão...": "Lade Druckobjekte...", "Nenhuma peça disponível para pular nesta impressão.": "Keine überspringbaren Objekte verfügbar.", "Iniciar impressão": "Druck starten", "Pronto para imprimir:": "Bereit zum Drucken:", "Plugin atualizado!": "Plugin aktualisiert!", "O monitoramento inicia automaticamente com a impressora selecionada.": "Die Überwachung startet automatisch mit dem ausgewählten Drucker.", "Enviando...": "Wird gesendet...", "Selecionar idioma": "Sprache wählen", "Carregando...": "Wird geladen...", "Selecione uma impressora.": "Bitte einen Drucker auswählen.", "Trocando impressora...": "Drucker wird gewechselt...", "Remover arquivo": "Datei löschen", "Sem impressora": "Kein Drucker", "Falha no envio": "Senden fehlgeschlagen", "Ponte erro": "Bridge-Fehler", "Nenhuma peça identificada (ative Excluir objetos no OrcaSlicer).": "Keine Objekte erkannt (Objekte ausschließen in OrcaSlicer aktivieren).", "Info do dispositivo": "Geräteinfo", "PEI Lisa": "Glattes PEI", "Placa Fria": "Kaltplatte", "0.4mm Aço end.": "0.4mm Gehärtet", "0.4mm Latão": "0.4mm Messing", "Ponte offline": "Bridge offline", "Ponte...": "Bridge...", "Copiado!": "Kopiert!", "Verificando...": "Prüfe...", "Reiniciar": "Neustart", "Desligada": "Aus", "Conectando...": "Verbinde...", "Aguardando": "Wartet", "Pronta": "Bereit", "Online": "Online", "Offline": "Offline", "Pular peças na mesa": "Objekte auf Bett überspringen", "Confirmar": "Bestätigen", "Limpar tudo": "Alle löschen", "4 canais": "4 Kanäle", "Em uso": "In Benutzung", "Na tarefa": "Im Auftrag", "Vazio": "Leer", "Clique no filamento para selecionar": "Filament zum Auswählen anklicken", "Editar": "Bearbeiten", "Mover eixo": "Achsen bewegen", "Extrusor": "Extruder", "Pronto": "Bereit", "Bloqueado na impressão": "Während Druck gesperrt", "Modo de velocidade": "Geschwindigkeitsmodus", "Calibração pré-impressão ativa para o próximo envio do OrcaSlicer.": "Vorab-Kalibrierung für nächsten OrcaSlicer-Upload aktiv.", "Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.": "Wechseln der Platte in Geräteinfo aktiviert Auto-Leveling automatisch.", "Excluir": "Löschen", "Imprimir": "Drucken", "Imprimir agora": "Jetzt drucken", "Pré-impressão:": "Vor dem Druck:", "Nivelamento": "Nivellierung", "Ressonância": "Resonanz", "Fluxo": "Fluss", "Carregando arquivos...": "Lade Dateien...", "Buscando arquivos... aguarde alguns segundos.": "Suche Dateien... bitte warten.", "Nenhum arquivo encontrado aqui.": "Keine Dateien gefunden.", "Nenhum arquivo corresponde ao filtro.": "Keine Datei entspricht dem Filter.", "Memória interna": "Interner Speicher", "Pendrive USB": "USB-Stick", "Nuvem Anycubic": "Anycubic Cloud", "Home todos os eixos": "Alle Achsen Home", "Home todos os eixos (X, Y e Z)": "Alle Achsen Home (X, Y & Z)", "Home X e Y": "Home X & Y", "Home Z": "Home Z", "Mover Y+": "Y+ bewegen", "Mover Y-": "Y- bewegen", "Mover X-": "X- bewegen", "Mover X+": "X+ bewegen", "Subir Z": "Z+ bewegen", "Descer Z": "Z- bewegen", "Movimento manual (Destravar motores)": "Manuelle Bewegung (Motoren entsperren)", "Recuar filamento da extrusora": "Filament zurückziehen", "Carregar / Extrudar canal selecionado": "Gewählten Kanal laden / extrudieren", "Editar cor e material do filamento selecionado": "Farbe & Material bearbeiten", "Ligar/Desligar luz da câmera": "Kameralicht ein-/ausschalten", "Tela cheia": "Vollbild", "Forçar atualização da Anycubic Cloud": "Aktualisierung aus Anycubic Cloud erzwingen", "Atualizar status, filamentos e trabalho da nuvem agora": "Status, Filamente & Druckauftrag aktualisieren", "Trocar impressora": "Drucker wechseln", "Configurações da mesa aquecida / placa": "Heizbett- / Platteneinstellungen", "Configurações do bico (diâmetro e material)": "Düseneinstellungen (Durchmesser & Material)", "Ver e imprimir arquivos salvos na impressora, USB ou Nuvem": "Gespeicherte Dateien auf Drucker, USB oder Cloud anzeigen", "Copiar API Key da ponte local 127.0.0.1:5766": "API-Key der lokalen Bridge 127.0.0.1:5766 kopieren", "Verificar atualizações do plugin no GitHub": "Auf Plugin-Updates auf GitHub prüfen", "Parar impressão": "Druck stoppen", "Motores destravados para movimento manual.": "Motoren für manuelle Bewegung entsperrt.", "Extrudindo filamento no bico...": "Filament wird an der Düse extrudiert...", "Recuando filamento na extrusora...": "Filament wird zurückgezogen...", "Configurações salvas.": "Einstellungen gespeichert.", "Solicitação enviada para a impressora.": "Anfrage an Drucker gesendet.", "Dados atualizados da Anycubic Cloud.": "Daten aus Anycubic Cloud aktualisiert.", "Atualizando dados da Anycubic Cloud...": "Aktualisiere Anycubic Cloud-Daten...", "Lista de peças atualizada.": "Objektliste aktualisiert.", "Selecione pelo menos uma peça para pular.": "Wähle mindestens ein Objekt zum Überspringen.", "A impressora está offline na nuvem.": "Der Drucker ist in der Cloud offline.", "A impressora está offline na Anycubic Cloud.": "Der Drucker ist in Anycubic Cloud offline.", "Movimentação bloqueada durante impressão ativa.": "Achsenbewegung während aktivem Druck gesperrt.", "Destravamento bloqueado durante impressão ativa.": "Entsperren während aktivem Druck gesperrt.", "Controle de extrusor bloqueado durante impressão ativa.": "Extrudersteuerung während aktivem Druck gesperrt.", "Modo de velocidade só pode ser alterado durante uma impressão.": "Geschwindigkeitsmodus kann nur während eines Drucks geändert werden.", "Branco": "Weiß", "Preto": "Schwarz", "Verde": "Grün", "Laranja": "Orange", "Vermelho": "Rot", "Azul": "Blau", "Amarelo": "Gelb", "Dourado": "Gold", "Cinza": "Grau", "Rosa": "Rosa", "Alvo": "Ziel", "Aquecendo": "Heizt", "Aquecendo bocal": "Düse heizt", "Aquecendo mesa": "Bett heizt", "Nivelando mesa": "Bettnivellierung", "Pausando...": "Pausiere...", "Retomando...": "Setze fort...", "Parando...": "Stoppe...", "Falhou / Parada": "Fehlgeschlagen / Gestoppt", "Inativo": "Inaktiv", "Sem sinal": "Kein Signal", "Selecione uma impressora primeiro.": "Bitte zuerst einen Drucker wählen.", "Dados inválidos.": "Ungültige Daten.", "Consulta já em andamento.": "Abfrage läuft bereits.", "PID Calibration": "PID-Kalibrierung", "Otimiza o controle de temperatura do bocal e da mesa para evitar flutuações.": "Optimiert die Temperaturregelung von Düse und Heizbett gegen Schwankungen.", "Resonance Compensation": "Resonanzkompensation", "Mede e compensa vibrações mecânicas (Input Shaper) para maior precisão e velocidade.": "Misst und kompensiert mechanische Vibrationen (Input Shaper) für höhere Präzision und Geschwindigkeit.", "Auto Leveling": "Auto-Leveling", "LeviQ 3.0 mede e compensa desvios da placa de impressão. Ativado automaticamente ao trocar a placa.": "LeviQ 3.0 misst und kompensiert Abweichungen der Druckplatte. Wird beim Plattenwechsel automatisch aktiviert.", "Active Noise Cancellation": "Aktive Geräuschunterdrückung", "Medição ativa de ruído dos motores para reduzir barulho durante a impressão.": "Aktive Motorgeräusch-Kalibrierung zur Geräuschreduzierung während des Drucks.", "Configurações de Detecção IA": "KI-Erkennungseinstellungen", "Detecção de Espaguete": "Spaghetti-Erkennung", "Monitora falhas de extrusão via câmera durante a impressão.": "Überwacht Extrusionsfehler per Kamera während des Drucks.", "Detecção de Objetos Estranhos": "Fremdkörper-Erkennung", "Verifica a mesa antes de iniciar a impressão.": "Prüft das Heizbett vor dem Start des Drucks.", "Alerta de ruptura de filamento": "Filamentbruch-Warnung", "Alerta e pausa a impressão ao detectar fim ou ruptura de filamento, evitando impressão vazia.": "Warnt und pausiert den Druck bei Filamentende oder -bruch, um Leerdruck zu vermeiden.", "Alerta de entupimento de filamento": "Verstopfungs-Warnung", "Alerta e pausa a impressão ao detectar obstrução anormal do bocal, evitando impressão vazia.": "Warnt und pausiert den Druck bei abnormaler Düsenverstopfung, um Leerdruck zu vermeiden.", "Alimentação automática": "Auto-Zufuhr Backup", "Quando o filamento acabar, troca automaticamente para outro slot do mesmo tipo e cor para continuar a impressão.": "Wechselt bei leerem Filament automatisch auf einen anderen Slot mit gleichem Material und gleicher Farbe.", "Detecção de correia": "Riemenerkennung", "Monitora o estado da correia e alerta ao detectar folga, deslizamento ou anomalias.": "Überwacht den Riemenzustand und warnt bei Lockerung, Durchrutschen oder Anomalien.", "Câmera desligada. Clique em": "Kamera aus. Klicke auf", "para abrir o vídeo ao vivo.": "um das Live-Video zu öffnen."}, "fr": {"Impressora": "Imprimante", "Trocar": "Changer", "Informações do dispositivo": "Infos appareil", "Modelo": "Modèle", "Uso total": "Utilisation", "Sinal": "Signal", "Placa de impressão": "Plateau", "Bocal": "Buse", "Arquivos salvos": "Fichiers enregistrés", "Impressora · USB · Nuvem": "Imprimante · USB · Cloud", "Ponte ativa": "Pont actif", "Copiar API": "Copier API", "Tema": "Thème", "Claro": "Clair", "Escuro": "Sombre", "Idioma": "Langue", "Nuvem (2 GB)": "Cloud (2 Go)", "Não salvar": "Ne pas sauver", "Salvar": "Enregistrer", "Diagnóstico": "Diagnostic", "Atualizar": "Mettre à jour", "Câmera": "Caméra", "Luz": "Lumière", "Luz ON": "Lumière ON", "Iniciar": "Démarrer", "Reconectar": "Reconnecter", "Parar": "Arrêter", "Câmera desligada.": "Caméra éteinte.", "Ao vivo": "En direct", "Erro": "Erreur", "Ociosa": "Inactif", "Imprimindo": "Impression", "Pausada": "En pause", "Concluída": "Terminé", "Tarefa de impressão": "Tâche d'impression", "Nenhuma impressão ativa": "Aucune impression active", "Aguardando trabalho": "En attente", "Controles disponíveis durante impressão.": "Contrôles disponibles pendant l'impression.", "Camadas": "Couches", "Restante": "Restant", "Término": "Fin", "Filamento": "Filament", "Pausar": "Pause", "Retomar": "Reprendre", "Pular peças": "Ignorer objets", "Pular selecionadas": "Ignorer la sélection", "Pulada": "Ignoré", "Controle de impressão": "Contrôle d'impression", "Mesa": "Plateau", "Definir": "Appliquer", "Modo de Velocidade": "Vitesse", "Silencioso": "Silencieux", "Padrão": "Standard", "Esporte": "Sport", "Ventoinha": "Ventilateur", "Assistência": "Assistance", "Detecção IA": "Détection IA", "Calibração": "Calibration", "Gestão de materiais": "Gestion des filaments", "Mover Eixos": "Déplacer axes", "Extrusora": "Extrudeur", "Disponível quando parada": "Disponible à l'arrêt", "Cancelar": "Annuler", "Fechar": "Fermer", "PEI Texturizada": "PEI Texturé", "Low-Temp / Fria": "Basse Temp.", "PEI Lisa / Transfer": "PEI Lisse", "Configurações da mesa aquecida": "Paramètres du plateau", "Configurações do bico": "Paramètres de la buse", "Selecionar impressora da conta": "Choisir l'imprimante", "Conectar conta Anycubic Cloud": "Connecter Anycubic Cloud", "Entrar": "Connexion", "Desconectado": "Déconnecté", "Verificando conta...": "Vérification...", "Aço endurecido": "Acier trempé", "Latão": "Laiton", "Em andamento": "En cours", "Pronta para imprimir": "Prête à imprimer", "Assistência de impressão": "Assistance d'impression", "Detecção de IA": "Détection IA", "Detecção de espaguete": "Détection de spaghetti", "Detecção de objetos estranhos": "Détection d'objets étrangers", "Detecção de fim de filamento": "Détection fin de filament", "Detecção de entupimento": "Détection de bouchage", "Alimentação automática (ACE Pro)": "Chargement auto (ACE Pro)", "Detecção de tensão da correia": "Tension de courroie", "Calibração PID": "Calibration PID", "Nivelamento da mesa": "Nivellement du plateau", "Compensação de Ressonância": "Compensation de résonance", "Calibração de Fluxo": "Calibration du débit", "Aplicar calibração no próximo envio": "Appliquer au prochain envoi", "Iniciar Auto Leveling após trocar (desmarque se já está calibrada na máquina)": "Lancer Auto Leveling après changement (décocher si déjà calibré)", "Memória interna da impressora, USB e Nuvem Anycubic": "Mémoire interne, USB et Cloud Anycubic", "Pendrive (USB)": "Clé USB", "Filtrar arquivos por nome...": "Filtrer les fichiers par nom...", "Cores rápidas": "Couleurs rapides", "Cor personalizada": "Couleur personnalisée", "Material": "Matériau", "Visualização via nuvem sem interferir na impressão ativa.": "Vue cloud en direct sans perturber l'impression.", "Transmissão ao vivo ativa.": "Flux en direct actif.", "Feche a câmera no app do celular e tente novamente.": "Fermez la caméra sur l'app mobile et réessayez.", "Carregando peças da impressão...": "Chargement des objets...", "Nenhuma peça disponível para pular nesta impressão.": "Aucun objet disponible à ignorer.", "Iniciar impressão": "Démarrer l'impression", "Pronto para imprimir:": "Prêt à imprimer :", "Plugin atualizado!": "Plugin mis à jour !", "O monitoramento inicia automaticamente com a impressora selecionada.": "La surveillance démarre automatiquement avec l'imprimante sélectionnée.", "Enviando...": "Envoi en cours...", "Selecionar idioma": "Choisir la langue", "Carregando...": "Chargement...", "Selecione uma impressora.": "Sélectionnez une imprimante.", "Trocando impressora...": "Changement d'imprimante...", "Remover arquivo": "Supprimer le fichier", "Sem impressora": "Aucune imprimante", "Falha no envio": "Échec de l'envoi", "Ponte erro": "Erreur de pont", "Nenhuma peça identificada (ative Excluir objetos no OrcaSlicer).": "Aucun objet identifié (activez Exclure des objets dans OrcaSlicer).", "Info do dispositivo": "Infos appareil", "PEI Lisa": "PEI Lisse", "Placa Fria": "Plateau froid", "0.4mm Aço end.": "0.4mm Acier trempé", "0.4mm Latão": "0.4mm Laiton", "Ponte offline": "Pont hors ligne", "Ponte...": "Pont...", "Copiado!": "Copié !", "Verificando...": "Vérification...", "Reiniciar": "Redémarrer", "Desligada": "Éteinte", "Conectando...": "Connexion...", "Aguardando": "En attente", "Pronta": "Prête", "Online": "En ligne", "Offline": "Hors ligne", "Pular peças na mesa": "Ignorer objets sur plateau", "Confirmar": "Confirmer", "Limpar tudo": "Tout effacer", "4 canais": "4 canaux", "Em uso": "En cours", "Na tarefa": "Dans la tâche", "Vazio": "Vide", "Clique no filamento para selecionar": "Cliquez sur un filament pour choisir", "Editar": "Modifier", "Mover eixo": "Déplacer axes", "Extrusor": "Extrudeur", "Pronto": "Prêt", "Bloqueado na impressão": "Verrouillé en impression", "Modo de velocidade": "Mode de vitesse", "Calibração pré-impressão ativa para o próximo envio do OrcaSlicer.": "Calibration pré-impression active pour le prochain envoi OrcaSlicer.", "Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.": "Changer le plateau dans Infos appareil active l'Auto Leveling automatiquement.", "Excluir": "Supprimer", "Imprimir": "Imprimer", "Imprimir agora": "Imprimer maintenant", "Pré-impressão:": "Pré-impression :", "Nivelamento": "Nivellement", "Ressonância": "Résonance", "Fluxo": "Débit", "Carregando arquivos...": "Chargement des fichiers...", "Buscando arquivos... aguarde alguns segundos.": "Recherche des fichiers... veuillez patienter.", "Nenhum arquivo encontrado aqui.": "Aucun fichier trouvé ici.", "Nenhum arquivo corresponde ao filtro.": "Aucun fichier ne correspond au filtre.", "Memória interna": "Mémoire interne", "Pendrive USB": "Clé USB", "Nuvem Anycubic": "Cloud Anycubic", "Home todos os eixos": "Origine tous axes", "Home todos os eixos (X, Y e Z)": "Origine tous axes (X, Y & Z)", "Home X e Y": "Origine X & Y", "Home Z": "Origine Z", "Mover Y+": "Déplacer Y+", "Mover Y-": "Déplacer Y-", "Mover X-": "Déplacer X-", "Mover X+": "Déplacer X+", "Subir Z": "Monter Z", "Descer Z": "Descendre Z", "Movimento manual (Destravar motores)": "Mouvement manuel (Déverrouiller moteurs)", "Recuar filamento da extrusora": "Rétracter le filament", "Carregar / Extrudar canal selecionado": "Charger / Extruder le canal sélectionné", "Editar cor e material do filamento selecionado": "Modifier couleur et matériau", "Ligar/Desligar luz da câmera": "Allumer/Éteindre la lumière", "Tela cheia": "Plein écran", "Forçar atualização da Anycubic Cloud": "Forcer l'actualisation Anycubic Cloud", "Atualizar status, filamentos e trabalho da nuvem agora": "Actualiser état, filaments et tâche", "Trocar impressora": "Changer d'imprimante", "Configurações da mesa aquecida / placa": "Paramètres du plateau", "Configurações do bico (diâmetro e material)": "Paramètres de buse (diamètre et matériau)", "Ver e imprimir arquivos salvos na impressora, USB ou Nuvem": "Voir et imprimer fichiers sur imprimante, USB ou Cloud", "Copiar API Key da ponte local 127.0.0.1:5766": "Copier la clé API du pont local 127.0.0.1:5766", "Verificar atualizações do plugin no GitHub": "Vérifier les mises à jour sur GitHub", "Parar impressão": "Arrêter l'impression", "Motores destravados para movimento manual.": "Moteurs déverrouillés pour mouvement manuel.", "Extrudindo filamento no bico...": "Extrusion du filament...", "Recuando filamento na extrusora...": "Rétraction du filament...", "Configurações salvas.": "Paramètres enregistrés.", "Solicitação enviada para a impressora.": "Demande envoyée à l'imprimante.", "Dados atualizados da Anycubic Cloud.": "Données actualisées depuis Anycubic Cloud.", "Atualizando dados da Anycubic Cloud...": "Actualisation des données Anycubic Cloud...", "Lista de peças atualizada.": "Liste des objets mise à jour.", "Selecione pelo menos uma peça para pular.": "Sélectionnez au moins un objet à ignorer.", "A impressora está offline na nuvem.": "L'imprimante est hors ligne dans le cloud.", "A impressora está offline na Anycubic Cloud.": "L'imprimante est hors ligne sur Anycubic Cloud.", "Movimentação bloqueada durante impressão ativa.": "Mouvement bloqué pendant l'impression.", "Destravamento bloqueado durante impressão ativa.": "Déverrouillage bloqué pendant l'impression.", "Controle de extrusor bloqueado durante impressão ativa.": "Contrôle d'extrudeur bloqué pendant l'impression.", "Modo de velocidade só pode ser alterado durante uma impressão.": "Le mode de vitesse ne peut être changé que pendant une impression.", "Branco": "Blanc", "Preto": "Noir", "Verde": "Vert", "Laranja": "Orange", "Vermelho": "Rouge", "Azul": "Bleu", "Amarelo": "Jaune", "Dourado": "Doré", "Cinza": "Gris", "Rosa": "Rose", "Alvo": "Cible", "Aquecendo": "Chauffe", "Aquecendo bocal": "Chauffe buse", "Aquecendo mesa": "Chauffe plateau", "Nivelando mesa": "Nivellement plateau", "Pausando...": "Mise en pause...", "Retomando...": "Reprise...", "Parando...": "Arrêt...", "Falhou / Parada": "Échec / Arrêtée", "Inativo": "Inactif", "Sem sinal": "Sans signal", "Selecione uma impressora primeiro.": "Sélectionnez d'abord une imprimante.", "Dados inválidos.": "Données invalides.", "Consulta já em andamento.": "Requête déjà en cours.", "PID Calibration": "Calibration PID", "Otimiza o controle de temperatura do bocal e da mesa para evitar flutuações.": "Optimise le contrôle de température de la buse et du plateau pour éviter les fluctuations.", "Resonance Compensation": "Compensation de Résonance", "Mede e compensa vibrações mecânicas (Input Shaper) para maior precisão e velocidade.": "Mesure et compense les vibrations mécaniques (Input Shaper) pour plus de précision et de vitesse.", "Auto Leveling": "Nivellement Automatique", "LeviQ 3.0 mede e compensa desvios da placa de impressão. Ativado automaticamente ao trocar a placa.": "LeviQ 3.0 mesure et compense les écarts du plateau. Activé automatiquement lors du changement de plateau.", "Active Noise Cancellation": "Réduction Active du Bruit", "Medição ativa de ruído dos motores para reduzir barulho durante a impressão.": "Calibration active du bruit des moteurs pour réduire le bruit pendant l'impression.", "Configurações de Detecção IA": "Paramètres de Détection IA", "Detecção de Espaguete": "Détection de Spaghetti", "Monitora falhas de extrusão via câmera durante a impressão.": "Surveille les défauts d'extrusion par caméra pendant l'impression.", "Detecção de Objetos Estranhos": "Détection d'Objets Étrangers", "Verifica a mesa antes de iniciar a impressão.": "Vérifie le plateau avant de démarrer l'impression.", "Alerta de ruptura de filamento": "Alerte de rupture de filament", "Alerta e pausa a impressão ao detectar fim ou ruptura de filamento, evitando impressão vazia.": "Alerte et met en pause l'impression en cas de fin ou rupture de filament, évitant l'impression à vide.", "Alerta de entupimento de filamento": "Alerte de bouchage de filament", "Alerta e pausa a impressão ao detectar obstrução anormal do bocal, evitando impressão vazia.": "Alerte et met en pause l'impression en cas de bouchage anormal de la buse, évitant l'impression à vide.", "Alimentação automática": "Alimentation automatique", "Quando o filamento acabar, troca automaticamente para outro slot do mesmo tipo e cor para continuar a impressão.": "Lorsque le filament est épuisé, bascule automatiquement sur un autre emplacement de même matériau et couleur.", "Detecção de correia": "Détection de courroie", "Monitora o estado da correia e alerta ao detectar folga, deslizamento ou anomalias.": "Surveille l'état de la courroie et alerte en cas de relâchement, glissement ou anomalie.", "Câmera desligada. Clique em": "Caméra éteinte. Cliquez sur", "para abrir o vídeo ao vivo.": "pour ouvrir la vidéo en direct."}, "it": {"Impressora": "Stampante", "Trocar": "Cambia", "Informações do dispositivo": "Info dispositivo", "Modelo": "Modello", "Uso total": "Uso totale", "Sinal": "Segnale", "Placa de impressão": "Piatto di stampa", "Bocal": "Ugello", "Arquivos salvos": "File salvati", "Impressora · USB · Nuvem": "Stampante · USB · Cloud", "Ponte ativa": "Bridge attivo", "Copiar API": "Copia API", "Tema": "Tema", "Claro": "Chiaro", "Escuro": "Scuro", "Idioma": "Lingua", "Nuvem (2 GB)": "Cloud (2 GB)", "Não salvar": "Non salvare", "Salvar": "Salva", "Diagnóstico": "Diagnostica", "Atualizar": "Aggiorna", "Câmera": "Fotocamera", "Luz": "Luce", "Luz ON": "Luce ON", "Iniciar": "Avvia", "Reconectar": "Riconnetti", "Parar": "Stop", "Câmera desligada.": "Fotocamera spenta.", "Ao vivo": "Live", "Erro": "Errore", "Ociosa": "Inattiva", "Imprimindo": "In stampa", "Pausada": "In pausa", "Concluída": "Completata", "Tarefa de impressão": "Lavoro di stampa", "Nenhuma impressão ativa": "Nessuna stampa attiva", "Aguardando trabalho": "In attesa", "Controles disponíveis durante impressão.": "Controlli disponibili durante la stampa.", "Camadas": "Layer", "Restante": "Rimanente", "Término": "Fine", "Filamento": "Filamento", "Pausar": "Pausa", "Retomar": "Riprendi", "Pular peças": "Salta oggetti", "Pular selecionadas": "Salta selezionati", "Pulada": "Saltato", "Controle de impressão": "Controllo stampa", "Mesa": "Piatto", "Definir": "Imposta", "Modo de Velocidade": "Velocità", "Silencioso": "Silenzioso", "Padrão": "Standard", "Esporte": "Sport", "Ventoinha": "Ventola", "Assistência": "Assistenza", "Detecção IA": "Rilevamento IA", "Calibração": "Calibrazione", "Gestão de materiais": "Gestione materiali", "Mover Eixos": "Muovi assi", "Extrusora": "Estrusore", "Disponível quando parada": "Disponibile a riposo", "Cancelar": "Annulla", "Fechar": "Chiudi", "PEI Texturizada": "PEI Testurizzato", "Low-Temp / Fria": "Bassa Temp.", "PEI Lisa / Transfer": "PEI Liscio", "Configurações da mesa aquecida": "Impostazioni piatto", "Configurações do bico": "Impostazioni ugello", "Selecionar impressora da conta": "Seleziona stampante", "Conectar conta Anycubic Cloud": "Connetti Anycubic Cloud", "Entrar": "Accedi", "Desconectado": "Disconnesso", "Verificando conta...": "Verifica account...", "Aço endurecido": "Acciaio temprato", "Latão": "Ottone", "Em andamento": "In corso", "Pronta para imprimir": "Pronta per stampare", "Assistência de impressão": "Assistenza stampa", "Detecção de IA": "Rilevamento IA", "Detecção de espaguete": "Rilevamento spaghetti", "Detecção de objetos estranhos": "Rilevamento corpi estranei", "Detecção de fim de filamento": "Rilevamento fine filamento", "Detecção de entupimento": "Rilevamento intasamento", "Alimentação automática (ACE Pro)": "Alimentazione auto (ACE Pro)", "Detecção de tensão da correia": "Tensione cinghia", "Calibração PID": "Calibrazione PID", "Nivelamento da mesa": "Livellamento piatto", "Compensação de Ressonância": "Compensazione risonanza", "Calibração de Fluxo": "Calibrazione flusso", "Aplicar calibração no próximo envio": "Applica al prossimo invio", "Iniciar Auto Leveling após trocar (desmarque se já está calibrada na máquina)": "Avvia Auto Leveling dopo il cambio (deseleziona se già calibrato)", "Memória interna da impressora, USB e Nuvem Anycubic": "Memoria interna, USB e Cloud Anycubic", "Pendrive (USB)": "Chiavetta USB", "Filtrar arquivos por nome...": "Filtra file per nome...", "Cores rápidas": "Colori rapidi", "Cor personalizada": "Colore personalizzato", "Material": "Materiale", "Visualização via nuvem sem interferir na impressão ativa.": "Vista cloud live senza interferire con la stampa.", "Transmissão ao vivo ativa.": "Streaming live attivo.", "Feche a câmera no app do celular e tente novamente.": "Chiudi la fotocamera nell'app mobile e riprova.", "Carregando peças da impressão...": "Caricamento oggetti...", "Nenhuma peça disponível para pular nesta impressão.": "Nessun oggetto disponibile da saltare.", "Iniciar impressão": "Avvia stampa", "Pronto para imprimir:": "Pronto per la stampa:", "Plugin atualizado!": "Plugin aggiornato!", "O monitoramento inicia automaticamente com a impressora selecionada.": "Il monitoraggio si avvia automaticamente con la stampante selezionata.", "Enviando...": "Invio in corso...", "Selecionar idioma": "Seleziona lingua", "Carregando...": "Caricamento...", "Selecione uma impressora.": "Seleziona una stampante.", "Trocando impressora...": "Cambio stampante...", "Remover arquivo": "Elimina file", "Sem impressora": "Nessuna stampante", "Falha no envio": "Invio non riuscito", "Ponte erro": "Errore bridge", "Nenhuma peça identificada (ative Excluir objetos no OrcaSlicer).": "Nessun oggetto identificato (attiva Escludi oggetti in OrcaSlicer).", "Info do dispositivo": "Info dispositivo", "PEI Lisa": "PEI Liscio", "Placa Fria": "Piatto freddo", "0.4mm Aço end.": "0.4mm Acciaio temp.", "0.4mm Latão": "0.4mm Ottone", "Ponte offline": "Bridge offline", "Ponte...": "Bridge...", "Copiado!": "Copiato!", "Verificando...": "Verifica...", "Reiniciar": "Riavvia", "Desligada": "Spenta", "Conectando...": "Connessione...", "Aguardando": "In attesa", "Pronta": "Pronta", "Online": "Online", "Offline": "Offline", "Pular peças na mesa": "Salta oggetti sul piatto", "Confirmar": "Conferma", "Limpar tudo": "Cancella tutto", "4 canais": "4 canali", "Em uso": "In uso", "Na tarefa": "Nel lavoro", "Vazio": "Vuoto", "Clique no filamento para selecionar": "Clicca un filamento per selezionare", "Editar": "Modifica", "Mover eixo": "Muovi assi", "Extrusor": "Estrusore", "Pronto": "Pronto", "Bloqueado na impressão": "Bloccato in stampa", "Modo de velocidade": "Modalità velocità", "Calibração pré-impressão ativa para o próximo envio do OrcaSlicer.": "Calibrazione pre-stampa attiva per il prossimo invio OrcaSlicer.", "Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.": "Cambiare il piatto in Info dispositivo attiva automaticamente l'Auto Leveling.", "Excluir": "Elimina", "Imprimir": "Stampa", "Imprimir agora": "Stampa ora", "Pré-impressão:": "Pre-stampa:", "Nivelamento": "Livellamento", "Ressonância": "Risonanza", "Fluxo": "Flusso", "Carregando arquivos...": "Caricamento file...", "Buscando arquivos... aguarde alguns segundos.": "Ricerca file... attendi qualche secondo.", "Nenhum arquivo encontrado aqui.": "Nessun file trovato qui.", "Nenhum arquivo corresponde ao filtro.": "Nessun file corrisponde al filtro.", "Memória interna": "Memoria interna", "Pendrive USB": "Chiavetta USB", "Nuvem Anycubic": "Cloud Anycubic", "Home todos os eixos": "Home tutti gli assi", "Home todos os eixos (X, Y e Z)": "Home tutti gli assi (X, Y e Z)", "Home X e Y": "Home X e Y", "Home Z": "Home Z", "Mover Y+": "Muovi Y+", "Mover Y-": "Muovi Y-", "Mover X-": "Muovi X-", "Mover X+": "Muovi X+", "Subir Z": "Alza Z", "Descer Z": "Abbassa Z", "Movimento manual (Destravar motores)": "Movimento manuale (Sblocca motori)", "Recuar filamento da extrusora": "Ritira filamento", "Carregar / Extrudar canal selecionado": "Carica / Estrudi canale selezionato", "Editar cor e material do filamento selecionado": "Modifica colore e materiale", "Ligar/Desligar luz da câmera": "Accendi/Spegni luce fotocamera", "Tela cheia": "Schermo intero", "Forçar atualização da Anycubic Cloud": "Forza aggiornamento da Anycubic Cloud", "Atualizar status, filamentos e trabalho da nuvem agora": "Aggiorna stato, filamenti e lavoro ora", "Trocar impressora": "Cambia stampante", "Configurações da mesa aquecida / placa": "Impostazioni piatto riscaldato", "Configurações do bico (diâmetro e material)": "Impostazioni ugello (diametro e materiale)", "Ver e imprimir arquivos salvos na impressora, USB ou Nuvem": "Vedi e stampa file su stampante, USB o Cloud", "Copiar API Key da ponte local 127.0.0.1:5766": "Copia API Key del bridge locale 127.0.0.1:5766", "Verificar atualizações do plugin no GitHub": "Controlla aggiornamenti plugin su GitHub", "Parar impressão": "Ferma stampa", "Motores destravados para movimento manual.": "Motori sbloccati per movimento manuale.", "Extrudindo filamento no bico...": "Estrusione filamento...", "Recuando filamento na extrusora...": "Ritiro filamento...", "Configurações salvas.": "Impostazioni salvate.", "Solicitação enviada para a impressora.": "Richiesta inviata alla stampante.", "Dados atualizados da Anycubic Cloud.": "Dati aggiornati da Anycubic Cloud.", "Atualizando dados da Anycubic Cloud...": "Aggiornamento dati Anycubic Cloud...", "Lista de peças atualizada.": "Elenco oggetti aggiornato.", "Selecione pelo menos uma peça para pular.": "Seleziona almeno un oggetto da saltare.", "A impressora está offline na nuvem.": "La stampante è offline nel cloud.", "A impressora está offline na Anycubic Cloud.": "La stampante è offline su Anycubic Cloud.", "Movimentação bloqueada durante impressão ativa.": "Movimento bloccato durante la stampa.", "Destravamento bloqueado durante impressão ativa.": "Sblocco bloccato durante la stampa.", "Controle de extrusor bloqueado durante impressão ativa.": "Controllo estrusore bloccato durante la stampa.", "Modo de velocidade só pode ser alterado durante uma impressão.": "La modalità velocità può essere cambiata solo durante una stampa.", "Branco": "Bianco", "Preto": "Nero", "Verde": "Verde", "Laranja": "Arancione", "Vermelho": "Rosso", "Azul": "Blu", "Amarelo": "Giallo", "Dourado": "Oro", "Cinza": "Grigio", "Rosa": "Rosa", "Alvo": "Obiettivo", "Aquecendo": "Riscaldamento", "Aquecendo bocal": "Riscaldamento ugello", "Aquecendo mesa": "Riscaldamento piatto", "Nivelando mesa": "Livellamento piatto", "Pausando...": "In pausa...", "Retomando...": "Ripresa...", "Parando...": "Arresto...", "Falhou / Parada": "Fallita / Fermata", "Inativo": "Inattivo", "Sem sinal": "Nessun segnale", "Selecione uma impressora primeiro.": "Seleziona prima una stampante.", "Dados inválidos.": "Dati non validi.", "Consulta já em andamento.": "Richiesta già in corso.", "PID Calibration": "Calibrazione PID", "Otimiza o controle de temperatura do bocal e da mesa para evitar flutuações.": "Ottimizza il controllo della temperatura di ugello e piatto per evitare fluttuazioni.", "Resonance Compensation": "Compensazione Risonanza", "Mede e compensa vibrações mecânicas (Input Shaper) para maior precisão e velocidade.": "Misura e compensa le vibrazioni meccaniche (Input Shaper) per maggiore precisione e velocità.", "Auto Leveling": "Livellamento Automatico", "LeviQ 3.0 mede e compensa desvios da placa de impressão. Ativado automaticamente ao trocar a placa.": "LeviQ 3.0 misura e compensa le deviazioni del piatto. Attivato automaticamente al cambio piatto.", "Active Noise Cancellation": "Cancellazione Attiva del Rumore", "Medição ativa de ruído dos motores para reduzir barulho durante a impressão.": "Calibrazione attiva del rumore dei motori per ridurre il rumore durante la stampa.", "Configurações de Detecção IA": "Impostazioni Rilevamento IA", "Detecção de Espaguete": "Rilevamento Spaghetti", "Monitora falhas de extrusão via câmera durante a impressão.": "Monitora gli errori di estrusione tramite fotocamera durante la stampa.", "Detecção de Objetos Estranhos": "Rilevamento Corpi Estranei", "Verifica a mesa antes de iniciar a impressão.": "Controlla il piatto prima di avviare la stampa.", "Alerta de ruptura de filamento": "Avviso rottura filamento", "Alerta e pausa a impressão ao detectar fim ou ruptura de filamento, evitando impressão vazia.": "Avvisa e mette in pausa la stampa al termine o rottura del filamento, evitando la stampa a vuoto.", "Alerta de entupimento de filamento": "Avviso intasamento filamento", "Alerta e pausa a impressão ao detectar obstrução anormal do bocal, evitando impressão vazia.": "Avvisa e mette in pausa la stampa in caso di intasamento anomalo dell'ugello, evitando la stampa a vuoto.", "Alimentação automática": "Alimentazione automatica", "Quando o filamento acabar, troca automaticamente para outro slot do mesmo tipo e cor para continuar a impressão.": "Quando il filamento finisce, passa automaticamente a un altro slot dello stesso materiale e colore.", "Detecção de correia": "Rilevamento cinghia", "Monitora o estado da correia e alerta ao detectar folga, deslizamento ou anomalias.": "Monitora lo stato della cinghia e avvisa in caso di allentamento, slittamento o anomalie.", "Câmera desligada. Clique em": "Fotocamera spenta. Clicca su", "para abrir o vídeo ao vivo.": "per aprire il video live."}, "zh": {"Impressora": "打印机", "Trocar": "切换", "Informações do dispositivo": "设备信息", "Modelo": "型号", "Uso total": "总使用量", "Sinal": "信号", "Placa de impressão": "打印板", "Bocal": "喷嘴", "Arquivos salvos": "已保存文件", "Impressora · USB · Nuvem": "本地 · U盘 · 云端", "Ponte ativa": "桥接已启用", "Copiar API": "复制 API", "Tema": "主题", "Claro": "浅色", "Escuro": "深色", "Idioma": "语言", "Nuvem (2 GB)": "云端 (2 GB)", "Não salvar": "不保存", "Salvar": "保存", "Diagnóstico": "诊断", "Atualizar": "更新", "Câmera": "摄像头", "Luz": "灯光", "Luz ON": "灯光开", "Iniciar": "启动", "Reconectar": "重连", "Parar": "停止", "Câmera desligada.": "摄像头已关闭。", "Ao vivo": "直播中", "Erro": "错误", "Ociosa": "空闲", "Imprimindo": "打印中", "Pausada": "已暂停", "Concluída": "已完成", "Tarefa de impressão": "打印任务", "Nenhuma impressão ativa": "无活动打印", "Aguardando trabalho": "等待任务", "Controles disponíveis durante impressão.": "打印期间可用控制。", "Camadas": "层数", "Restante": "剩余时间", "Término": "预计完成", "Filamento": "耗材", "Pausar": "暂停", "Retomar": "继续", "Pular peças": "跳过对象", "Pular selecionadas": "跳过所选", "Pulada": "已跳过", "Controle de impressão": "打印控制", "Mesa": "热床", "Definir": "设置", "Modo de Velocidade": "速度模式", "Silencioso": "静音", "Padrão": "标准", "Esporte": "运动", "Ventoinha": "风扇", "Assistência": "打印辅助", "Detecção IA": "AI 检测", "Calibração": "校准", "Gestão de materiais": "耗材管理", "Mover Eixos": "移动轴", "Extrusora": "挤出机", "Disponível quando parada": "空闲时可用", "Cancelar": "取消", "Fechar": "关闭", "PEI Texturizada": "纹理 PEI 板", "Low-Temp / Fria": "低温打印板", "PEI Lisa / Transfer": "光面 PEI 板", "Configurações da mesa aquecida": "热床设置", "Configurações do bico": "喷嘴设置", "Selecionar impressora da conta": "选择打印机", "Conectar conta Anycubic Cloud": "连接 Anycubic 云账号", "Entrar": "登录", "Desconectado": "未连接", "Verificando conta...": "正在检查账号...", "Aço endurecido": "硬化钢", "Latão": "黄铜", "Em andamento": "进行中", "Pronta para imprimir": "准备就绪", "Assistência de impressão": "打印辅助", "Detecção de IA": "AI 检测", "Detecção de espaguete": "炒面检测", "Detecção de objetos estranhos": "异物检测", "Detecção de fim de filamento": "断料检测", "Detecção de entupimento": "堵头检测", "Alimentação automática (ACE Pro)": "自动续料 (ACE Pro)", "Detecção de tensão da correia": "皮带张力检测", "Calibração PID": "PID 校准", "Nivelamento da mesa": "自动调平", "Compensação de Ressonância": "共振补偿", "Calibração de Fluxo": "流量校准", "Aplicar calibração no próximo envio": "下次发送时应用校准", "Iniciar Auto Leveling após trocar (desmarque se já está calibrada na máquina)": "更换后启动自动调平（若已校准可取消勾选）", "Memória interna da impressora, USB e Nuvem Anycubic": "打印机存储、U盘与 Anycubic 云端", "Pendrive (USB)": "U盘 (USB)", "Filtrar arquivos por nome...": "按名称筛选文件...", "Cores rápidas": "快速选色", "Cor personalizada": "自定义颜色", "Material": "材质", "Visualização via nuvem sem interferir na impressão ativa.": "云端实时预览，不干扰当前打印。", "Transmissão ao vivo ativa.": "实时画面已连接。", "Feche a câmera no app do celular e tente novamente.": "请关闭手机 App 中的摄像头后重试。", "Carregando peças da impressão...": "正在加载打印对象...", "Nenhuma peça disponível para pular nesta impressão.": "当前任务没有可跳过的对象。", "Iniciar impressão": "开始打印", "Pronto para imprimir:": "准备打印：", "Plugin atualizado!": "插件已更新！", "O monitoramento inicia automaticamente com a impressora selecionada.": "监控将随所选打印机自动启动。", "Enviando...": "发送中...", "Selecionar idioma": "选择语言", "Carregando...": "加载中...", "Selecione uma impressora.": "请选择一台打印机。", "Trocando impressora...": "正在切换打印机...", "Remover arquivo": "删除文件", "Sem impressora": "无打印机", "Falha no envio": "发送失败", "Ponte erro": "桥接错误", "Nenhuma peça identificada (ative Excluir objetos no OrcaSlicer).": "未识别到对象（请在 OrcaSlicer 中启用排除对象）。", "Info do dispositivo": "设备信息", "PEI Lisa": "光面 PEI", "Placa Fria": "低温板", "0.4mm Aço end.": "0.4mm 硬化钢", "0.4mm Latão": "0.4mm 黄铜", "Ponte offline": "桥接离线", "Ponte...": "桥接中...", "Copiado!": "已复制！", "Verificando...": "检查中...", "Reiniciar": "重启", "Desligada": "已关闭", "Conectando...": "连接中...", "Aguardando": "等待中", "Pronta": "就绪", "Online": "在线", "Offline": "离线", "Pular peças na mesa": "跳过热床上的对象", "Confirmar": "确认", "Limpar tudo": "全部清除", "4 canais": "4 通道", "Em uso": "使用中", "Na tarefa": "任务中", "Vazio": "空", "Clique no filamento para selecionar": "点击耗材以选择", "Editar": "编辑", "Mover eixo": "移动轴", "Extrusor": "挤出机", "Pronto": "就绪", "Bloqueado na impressão": "打印时已锁定", "Modo de velocidade": "速度模式", "Calibração pré-impressão ativa para o próximo envio do OrcaSlicer.": "下次 OrcaSlicer 上传时将启用打印前校准。", "Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.": "在设备信息中更换打印板会自动启用自动调平。", "Excluir": "删除", "Imprimir": "打印", "Imprimir agora": "立即打印", "Pré-impressão:": "打印前：", "Nivelamento": "调平", "Ressonância": "共振", "Fluxo": "流量", "Carregando arquivos...": "正在加载文件...", "Buscando arquivos... aguarde alguns segundos.": "正在获取文件...请稍候。", "Nenhum arquivo encontrado aqui.": "此处未找到文件。", "Nenhum arquivo corresponde ao filtro.": "没有符合筛选条件的文件。", "Memória interna": "内部存储", "Pendrive USB": "U盘", "Nuvem Anycubic": "Anycubic 云端", "Home todos os eixos": "全部轴回零", "Home todos os eixos (X, Y e Z)": "全部轴回零 (X, Y, Z)", "Home X e Y": "X/Y 轴回零", "Home Z": "Z 轴回零", "Mover Y+": "移动 Y+", "Mover Y-": "移动 Y-", "Mover X-": "移动 X-", "Mover X+": "移动 X+", "Subir Z": "上升 Z", "Descer Z": "下降 Z", "Movimento manual (Destravar motores)": "手动移动（解锁电机）", "Recuar filamento da extrusora": "退回耗材", "Carregar / Extrudar canal selecionado": "加载/挤出所选通道", "Editar cor e material do filamento selecionado": "编辑所选耗材颜色和材质", "Ligar/Desligar luz da câmera": "开关摄像头灯光", "Tela cheia": "全屏", "Forçar atualização da Anycubic Cloud": "强制从 Anycubic 云端刷新", "Atualizar status, filamentos e trabalho da nuvem agora": "立即刷新云端状态、耗材和任务", "Trocar impressora": "切换打印机", "Configurações da mesa aquecida / placa": "热床/打印板设置", "Configurações do bico (diâmetro e material)": "喷嘴设置（直径与材质）", "Ver e imprimir arquivos salvos na impressora, USB ou Nuvem": "浏览并打印打印机、U盘或云端文件", "Copiar API Key da ponte local 127.0.0.1:5766": "复制本地桥接 127.0.0.1:5766 的 API 密钥", "Verificar atualizações do plugin no GitHub": "在 GitHub 检查插件更新", "Parar impressão": "停止打印", "Motores destravados para movimento manual.": "电机已解锁，可手动移动。", "Extrudindo filamento no bico...": "正在喷嘴挤出耗材...", "Recuando filamento na extrusora...": "正在退回耗材...", "Configurações salvas.": "设置已保存。", "Solicitação enviada para a impressora.": "请求已发送至打印机。", "Dados atualizados da Anycubic Cloud.": "已从 Anycubic 云端刷新数据。", "Atualizando dados da Anycubic Cloud...": "正在刷新 Anycubic 云端数据...", "Lista de peças atualizada.": "对象列表已更新。", "Selecione pelo menos uma peça para pular.": "请至少选择一个要跳过的对象。", "A impressora está offline na nuvem.": "打印机在云端离线。", "A impressora está offline na Anycubic Cloud.": "打印机在 Anycubic 云端离线。", "Movimentação bloqueada durante impressão ativa.": "打印期间已锁定轴移动。", "Destravamento bloqueado durante impressão ativa.": "打印期间已锁定电机解锁。", "Controle de extrusor bloqueado durante impressão ativa.": "打印期间已锁定挤出机控制。", "Modo de velocidade só pode ser alterado durante uma impressão.": "仅可在打印期间更改速度模式。", "Branco": "白色", "Preto": "黑色", "Verde": "绿色", "Laranja": "橙色", "Vermelho": "红色", "Azul": "蓝色", "Amarelo": "黄色", "Dourado": "金色", "Cinza": "灰色", "Rosa": "粉色", "Alvo": "目标", "Aquecendo": "加热中", "Aquecendo bocal": "正在加热喷嘴", "Aquecendo mesa": "正在加热热床", "Nivelando mesa": "正在自动调平", "Pausando...": "正在暂停...", "Retomando...": "正在继续...", "Parando...": "正在停止...", "Falhou / Parada": "失败 / 已停止", "Inativo": "未激活", "Sem sinal": "无信号", "Selecione uma impressora primeiro.": "请先选择一台打印机。", "Dados inválidos.": "数据无效。", "Consulta já em andamento.": "查询已在进行中。", "PID Calibration": "PID 校准", "Otimiza o controle de temperatura do bocal e da mesa para evitar flutuações.": "优化喷嘴和热床的温度控制，防止温度波动。", "Resonance Compensation": "共振补偿", "Mede e compensa vibrações mecânicas (Input Shaper) para maior precisão e velocidade.": "测量并补偿机械振动（输入整形），提高打印精度和速度。", "Auto Leveling": "自动调平", "LeviQ 3.0 mede e compensa desvios da placa de impressão. Ativado automaticamente ao trocar a placa.": "LeviQ 3.0 测量并补偿打印板偏差。更换打印板时自动启用。", "Active Noise Cancellation": "主动降噪", "Medição ativa de ruído dos motores para reduzir barulho durante a impressão.": "主动校准电机噪音，降低打印时的运行声音。", "Configurações de Detecção IA": "AI 检测设置", "Detecção de Espaguete": "炒面检测", "Monitora falhas de extrusão via câmera durante a impressão.": "打印期间通过摄像头监测挤出故障。", "Detecção de Objetos Estranhos": "异物检测", "Verifica a mesa antes de iniciar a impressão.": "开始打印前检查打印板。", "Alerta de ruptura de filamento": "断料警报", "Alerta e pausa a impressão ao detectar fim ou ruptura de filamento, evitando impressão vazia.": "检测到缺料或断料时发出警报并暂停打印，防止空打。", "Alerta de entupimento de filamento": "堵头警报", "Alerta e pausa a impressão ao detectar obstrução anormal do bocal, evitando impressão vazia.": "检测到喷嘴异常堵塞时发出警报并暂停打印，防止空打。", "Alimentação automática": "自动续料", "Quando o filamento acabar, troca automaticamente para outro slot do mesmo tipo e cor para continuar a impressão.": "耗材用完时自动切换至同材质同颜色的另一料槽继续打印。", "Detecção de correia": "皮带检测", "Monitora o estado da correia e alerta ao detectar folga, deslizamento ou anomalias.": "监测皮带状态，检测到松动、打滑或异常时发出警报。", "Câmera desligada. Clique em": "摄像头已关闭。点击", "para abrir o vídeo ao vivo.": "打开实时视频。"}, "ru": {"Impressora": "Принтер", "Trocar": "Сменить", "Informações do dispositivo": "О устройстве", "Modelo": "Модель", "Uso total": "Наработка", "Sinal": "Сигнал", "Placa de impressão": "Пластина", "Bocal": "Сопло", "Arquivos salvos": "Файлы", "Impressora · USB · Nuvem": "Принтер · USB · Облако", "Ponte ativa": "Мост активен", "Copiar API": "Копир. API", "Tema": "Тема", "Claro": "Светлая", "Escuro": "Тёмная", "Idioma": "Язык", "Nuvem (2 GB)": "Облако (2 ГБ)", "Não salvar": "Не сохранять", "Salvar": "Сохранить", "Diagnóstico": "Диагностика", "Atualizar": "Обновить", "Câmera": "Камера", "Luz": "Свет", "Luz ON": "Свет ВКЛ", "Iniciar": "Старт", "Reconectar": "Переподкл.", "Parar": "Стоп", "Câmera desligada.": "Камера выключена.", "Ao vivo": "В эфире", "Erro": "Ошибка", "Ociosa": "Ожидание", "Imprimindo": "Печать", "Pausada": "Пауза", "Concluída": "Готово", "Tarefa de impressão": "Задание печати", "Nenhuma impressão ativa": "Нет активной печати", "Aguardando trabalho": "Ожидание задания", "Controles disponíveis durante impressão.": "Управление доступно во время печати.", "Camadas": "Слои", "Restante": "Осталось", "Término": "Окончание", "Filamento": "Филамент", "Pausar": "Пауза", "Retomar": "Продолжить", "Pular peças": "Пропустить детали", "Pular selecionadas": "Пропустить выбранные", "Pulada": "Пропущено", "Controle de impressão": "Управление печатью", "Mesa": "Стол", "Definir": "Задать", "Modo de Velocidade": "Скорость", "Silencioso": "Тихий", "Padrão": "Стандарт", "Esporte": "Спорт", "Ventoinha": "Обдув", "Assistência": "Помощь", "Detecção IA": "ИИ-контроль", "Calibração": "Калибровка", "Gestão de materiais": "Управление филаментом", "Mover Eixos": "Оси", "Extrusora": "Экструдер", "Disponível quando parada": "Доступно в простое", "Cancelar": "Отмена", "Fechar": "Закрыть", "PEI Texturizada": "Текстурированный PEI", "Low-Temp / Fria": "Холодный стол", "PEI Lisa / Transfer": "Гладкий PEI", "Configurações da mesa aquecida": "Настройки стола", "Configurações do bico": "Настройки сопла", "Selecionar impressora da conta": "Выбрать принтер", "Conectar conta Anycubic Cloud": "Войти в Anycubic Cloud", "Entrar": "Войти", "Desconectado": "Отключён", "Verificando conta...": "Проверка аккаунта...", "Aço endurecido": "Закалённая сталь", "Latão": "Латунь", "Em andamento": "В процессе", "Pronta para imprimir": "Готов к печати", "Assistência de impressão": "Помощь при печати", "Detecção de IA": "ИИ-контроль", "Detecção de espaguete": "Обнаружение спагетти", "Detecção de objetos estranhos": "Посторонние предметы", "Detecção de fim de filamento": "Датчик окончания филамента", "Detecção de entupimento": "Обнаружение засора", "Alimentação automática (ACE Pro)": "Автоподача (ACE Pro)", "Detecção de tensão da correia": "Натяжение ремня", "Calibração PID": "Калибровка PID", "Nivelamento da mesa": "Автоуровень стола", "Compensação de Ressonância": "Компенсация резонанса", "Calibração de Fluxo": "Калибровка потока", "Aplicar calibração no próximo envio": "Применить при следующей печати", "Iniciar Auto Leveling após trocar (desmarque se já está calibrada na máquina)": "Запустить автоуровень после смены (снимите, если уже откалибровано)", "Memória interna da impressora, USB e Nuvem Anycubic": "Внутренняя память, USB и облако Anycubic", "Pendrive (USB)": "USB-флешка", "Filtrar arquivos por nome...": "Фильтр файлов по имени...", "Cores rápidas": "Быстрые цвета", "Cor personalizada": "Свой цвет", "Material": "Материал", "Visualização via nuvem sem interferir na impressão ativa.": "Облачное видео без влияния на печать.", "Transmissão ao vivo ativa.": "Прямая трансляция активна.", "Feche a câmera no app do celular e tente novamente.": "Закройте камеру в мобильном приложении и повторите.", "Carregando peças da impressão...": "Загрузка объектов печати...", "Nenhuma peça disponível para pular nesta impressão.": "Нет объектов для пропуска.", "Iniciar impressão": "Начать печать", "Pronto para imprimir:": "Готово к печати:", "Plugin atualizado!": "Плагин обновлён!", "O monitoramento inicia automaticamente com a impressora selecionada.": "Мониторинг запускается автоматически для выбранного принтера.", "Enviando...": "Отправка...", "Selecionar idioma": "Выбрать язык", "Carregando...": "Загрузка...", "Selecione uma impressora.": "Выберите принтер.", "Trocando impressora...": "Переключение принтера...", "Remover arquivo": "Удалить файл", "Sem impressora": "Нет принтера", "Falha no envio": "Ошибка отправки", "Ponte erro": "Ошибка моста", "Nenhuma peça identificada (ative Excluir objetos no OrcaSlicer).": "Объекты не найдены (включите Исключение объектов в OrcaSlicer).", "Info do dispositivo": "О устройстве", "PEI Lisa": "Гладкий PEI", "Placa Fria": "Холодный стол", "0.4mm Aço end.": "0.4мм Закал. сталь", "0.4mm Latão": "0.4мм Латунь", "Ponte offline": "Мост офлайн", "Ponte...": "Мост...", "Copiado!": "Скопировано!", "Verificando...": "Проверка...", "Reiniciar": "Перезапуск", "Desligada": "Выкл", "Conectando...": "Подключение...", "Aguardando": "Ожидание", "Pronta": "Готов", "Online": "Онлайн", "Offline": "Офлайн", "Pular peças na mesa": "Пропустить детали на столе", "Confirmar": "Подтвердить", "Limpar tudo": "Очистить всё", "4 canais": "4 канала", "Em uso": "Используется", "Na tarefa": "В задании", "Vazio": "Пусто", "Clique no filamento para selecionar": "Нажмите на филамент для выбора", "Editar": "Изменить", "Mover eixo": "Движение осей", "Extrusor": "Экструдер", "Pronto": "Готово", "Bloqueado na impressão": "Заблокировано при печати", "Modo de velocidade": "Режим скорости", "Calibração pré-impressão ativa para o próximo envio do OrcaSlicer.": "Предварительная калибровка активна для следующей отправки из OrcaSlicer.", "Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.": "Смена пластины в «О устройстве» автоматически включает автоуровень.", "Excluir": "Удалить", "Imprimir": "Печать", "Imprimir agora": "Печатать сейчас", "Pré-impressão:": "Перед печатью:", "Nivelamento": "Автоуровень", "Ressonância": "Резонанс", "Fluxo": "Поток", "Carregando arquivos...": "Загрузка файлов...", "Buscando arquivos... aguarde alguns segundos.": "Поиск файлов... подождите несколько секунд.", "Nenhum arquivo encontrado aqui.": "Файлы не найдены.", "Nenhum arquivo corresponde ao filtro.": "Нет файлов, соответствующих фильтру.", "Memória interna": "Внутренняя память", "Pendrive USB": "USB-флешка", "Nuvem Anycubic": "Облако Anycubic", "Home todos os eixos": "Домой все оси", "Home todos os eixos (X, Y e Z)": "Домой все оси (X, Y и Z)", "Home X e Y": "Домой X и Y", "Home Z": "Домой Z", "Mover Y+": "Двигать Y+", "Mover Y-": "Двигать Y-", "Mover X-": "Двигать X-", "Mover X+": "Двигать X+", "Subir Z": "Поднять Z", "Descer Z": "Опустить Z", "Movimento manual (Destravar motores)": "Ручное движение (Разблокировать моторы)", "Recuar filamento da extrusora": "Извлечь филамент", "Carregar / Extrudar canal selecionado": "Загрузить / выдавить выбранный канал", "Editar cor e material do filamento selecionado": "Изменить цвет и материал филамента", "Ligar/Desligar luz da câmera": "Вкл/Выкл свет камеры", "Tela cheia": "Полный экран", "Forçar atualização da Anycubic Cloud": "Принудительно обновить из Anycubic Cloud", "Atualizar status, filamentos e trabalho da nuvem agora": "Обновить статус, филаменты и задание", "Trocar impressora": "Сменить принтер", "Configurações da mesa aquecida / placa": "Настройки стола / пластины", "Configurações do bico (diâmetro e material)": "Настройки сопла (диаметр и материал)", "Ver e imprimir arquivos salvos na impressora, USB ou Nuvem": "Просмотр и печать файлов с принтера, USB или облака", "Copiar API Key da ponte local 127.0.0.1:5766": "Копировать API-ключ локального моста 127.0.0.1:5766", "Verificar atualizações do plugin no GitHub": "Проверить обновления плагина на GitHub", "Parar impressão": "Остановить печать", "Motores destravados para movimento manual.": "Моторы разблокированы для ручного перемещения.", "Extrudindo filamento no bico...": "Выдавливание филамента...", "Recuando filamento na extrusora...": "Извлечение филамента...", "Configurações salvas.": "Настройки сохранены.", "Solicitação enviada para a impressora.": "Запрос отправлен на принтер.", "Dados atualizados da Anycubic Cloud.": "Данные обновлены из Anycubic Cloud.", "Atualizando dados da Anycubic Cloud...": "Обновление данных Anycubic Cloud...", "Lista de peças atualizada.": "Список объектов обновлён.", "Selecione pelo menos uma peça para pular.": "Выберите хотя бы один объект для пропуска.", "A impressora está offline na nuvem.": "Принтер офлайн в облаке.", "A impressora está offline na Anycubic Cloud.": "Принтер офлайн в Anycubic Cloud.", "Movimentação bloqueada durante impressão ativa.": "Движение осей заблокировано во время печати.", "Destravamento bloqueado durante impressão ativa.": "Разблокировка моторов заблокирована во время печати.", "Controle de extrusor bloqueado durante impressão ativa.": "Управление экструдером заблокировано во время печати.", "Modo de velocidade só pode ser alterado durante uma impressão.": "Режим скорости можно менять только во время печати.", "Branco": "Белый", "Preto": "Чёрный", "Verde": "Зелёный", "Laranja": "Оранжевый", "Vermelho": "Красный", "Azul": "Синий", "Amarelo": "Жёлтый", "Dourado": "Золотой", "Cinza": "Серый", "Rosa": "Розовый", "Alvo": "Цель", "Aquecendo": "Нагрев", "Aquecendo bocal": "Нагрев сопла", "Aquecendo mesa": "Нагрев стола", "Nivelando mesa": "Выравнивание стола", "Pausando...": "Пауза...", "Retomando...": "Возобновление...", "Parando...": "Остановка...", "Falhou / Parada": "Ошибка / Остановлено", "Inativo": "Неактивно", "Sem sinal": "Нет сигнала", "Selecione uma impressora primeiro.": "Сначала выберите принтер.", "Dados inválidos.": "Неверные данные.", "Consulta já em andamento.": "Запрос уже выполняется.", "PID Calibration": "Калибровка PID", "Otimiza o controle de temperatura do bocal e da mesa para evitar flutuações.": "Оптимизирует контроль температуры сопла и стола для устранения колебаний.", "Resonance Compensation": "Компенсация резонанса", "Mede e compensa vibrações mecânicas (Input Shaper) para maior precisão e velocidade.": "Измеряет и компенсирует механические вибрации (Input Shaper) для большей точности и скорости.", "Auto Leveling": "Автовыравнивание", "LeviQ 3.0 mede e compensa desvios da placa de impressão. Ativado automaticamente ao trocar a placa.": "LeviQ 3.0 измеряет и компенсирует неровности стола. Включается автоматически при смене пластины.", "Active Noise Cancellation": "Активное шумоподавление", "Medição ativa de ruído dos motores para reduzir barulho durante a impressão.": "Активная калибровка шума двигателей для снижения шума во время печати.", "Configurações de Detecção IA": "Настройки ИИ-контроля", "Detecção de Espaguete": "Обнаружение спагетти", "Monitora falhas de extrusão via câmera durante a impressão.": "Отслеживает ошибки экструзии через камеру во время печати.", "Detecção de Objetos Estranhos": "Обнаружение посторонних предметов", "Verifica a mesa antes de iniciar a impressão.": "Проверяет стол перед началом печати.", "Alerta de ruptura de filamento": "Оповещение об обрыве филамента", "Alerta e pausa a impressão ao detectar fim ou ruptura de filamento, evitando impressão vazia.": "Предупреждает и приостанавливает печать при окончании или обрыве филамента.", "Alerta de entupimento de filamento": "Оповещение о засоре филамента", "Alerta e pausa a impressão ao detectar obstrução anormal do bocal, evitando impressão vazia.": "Предупреждает и приостанавливает печать при аномальном засоре сопла.", "Alimentação automática": "Автоподача (резерв)", "Quando o filamento acabar, troca automaticamente para outro slot do mesmo tipo e cor para continuar a impressão.": "Когда филамент заканчивается, автоматически переключается на другой слот с тем же материалом и цветом.", "Detecção de correia": "Контроль ремня", "Monitora o estado da correia e alerta ao detectar folga, deslizamento ou anomalias.": "Контролирует состояние ремня и предупреждает о провисании, проскальзывании или аномалиях.", "Câmera desligada. Clique em": "Камера выключена. Нажмите", "para abrir o vídeo ao vivo.": "чтобы открыть прямой эфир."}, "ja": {"Impressora": "プリンター", "Trocar": "切替", "Informações do dispositivo": "デバイス情報", "Modelo": "モデル", "Uso total": "総使用量", "Sinal": "信号", "Placa de impressão": "ビルドプレート", "Bocal": "ノズル", "Arquivos salvos": "保存ファイル", "Impressora · USB · Nuvem": "本体 · USB · クラウド", "Ponte ativa": "ブリッジ有効", "Copiar API": "APIコピー", "Tema": "テーマ", "Claro": "ライト", "Escuro": "ダーク", "Idioma": "言語", "Nuvem (2 GB)": "クラウド (2 GB)", "Não salvar": "保存しない", "Salvar": "保存", "Diagnóstico": "診断", "Atualizar": "更新", "Câmera": "カメラ", "Luz": "ライト", "Luz ON": "ライトON", "Iniciar": "開始", "Reconectar": "再接続", "Parar": "停止", "Câmera desligada.": "カメラオフ。", "Ao vivo": "ライブ", "Erro": "エラー", "Ociosa": "待機中", "Imprimindo": "印刷中", "Pausada": "一時停止", "Concluída": "完了", "Tarefa de impressão": "印刷タスク", "Nenhuma impressão ativa": "アクティブな印刷なし", "Aguardando trabalho": "ジョブ待機中", "Controles disponíveis durante impressão.": "印刷中に操作可能です。", "Camadas": "レイヤー", "Restante": "残り時間", "Término": "終了予定", "Filamento": "フィラメント", "Pausar": "一時停止", "Retomar": "再開", "Pular peças": "オブジェクトスキップ", "Pular selecionadas": "選択をスキップ", "Pulada": "スキップ済", "Controle de impressão": "印刷コントロール", "Mesa": "ベッド", "Definir": "設定", "Modo de Velocidade": "速度モード", "Silencioso": "静音", "Padrão": "標準", "Esporte": "スポーツ", "Ventoinha": "ファン", "Assistência": "印刷アシスト", "Detecção IA": "AI検知", "Calibração": "キャリブレーション", "Gestão de materiais": "フィラメント管理", "Mover Eixos": "軸移動", "Extrusora": "エクストルーダー", "Disponível quando parada": "待機中のみ利用可能", "Cancelar": "キャンセル", "Fechar": "閉じる", "PEI Texturizada": "テクスチャPEI", "Low-Temp / Fria": "低温プレート", "PEI Lisa / Transfer": "スムースPEI", "Configurações da mesa aquecida": "ヒートベッド設定", "Configurações do bico": "ノズル設定", "Selecionar impressora da conta": "プリンターを選択", "Conectar conta Anycubic Cloud": "Anycubic Cloudに接続", "Entrar": "ログイン", "Desconectado": "未接続", "Verificando conta...": "アカウント確認中...", "Aço endurecido": "焼入れ鋼", "Latão": "真鍮", "Em andamento": "進行中", "Pronta para imprimir": "印刷準備完了", "Assistência de impressão": "印刷アシスト", "Detecção de IA": "AI検知", "Detecção de espaguete": "スパゲッティ検知", "Detecção de objetos estranhos": "異物検知", "Detecção de fim de filamento": "フィラメント切れ検知", "Detecção de entupimento": "ノズル詰まり検知", "Alimentação automática (ACE Pro)": "自動給紙 (ACE Pro)", "Detecção de tensão da correia": "ベルト張力検知", "Calibração PID": "PIDキャリブレーション", "Nivelamento da mesa": "ベッドレベリング", "Compensação de Ressonância": "共振補正", "Calibração de Fluxo": "フローキャリブレーション", "Aplicar calibração no próximo envio": "次回送信時にキャリブレーションを適用", "Iniciar Auto Leveling após trocar (desmarque se já está calibrada na máquina)": "交換後にオートレベリングを開始（校正済みの場合はオフ）", "Memória interna da impressora, USB e Nuvem Anycubic": "本体ストレージ・USB・Anycubicクラウド", "Pendrive (USB)": "USBメモリ", "Filtrar arquivos por nome...": "ファイル名で検索...", "Cores rápidas": "クイックカラー", "Cor personalizada": "カスタムカラー", "Material": "素材", "Visualização via nuvem sem interferir na impressão ativa.": "印刷に影響せずクラウドライブ映像を表示。", "Transmissão ao vivo ativa.": "ライブ配信中。", "Feche a câmera no app do celular e tente novamente.": "スマホアプリのカメラを閉じて再試行してください。", "Carregando peças da impressão...": "印刷オブジェクトを読み込み中...", "Nenhuma peça disponível para pular nesta impressão.": "スキップ可能なオブジェクトはありません。", "Iniciar impressão": "印刷開始", "Pronto para imprimir:": "印刷準備完了:", "Plugin atualizado!": "プラグインが更新されました！", "O monitoramento inicia automaticamente com a impressora selecionada.": "選択したプリンターで監視が自動的に開始されます。", "Enviando...": "送信中...", "Selecionar idioma": "言語を選択", "Carregando...": "読み込み中...", "Selecione uma impressora.": "プリンターを選択してください。", "Trocando impressora...": "プリンターを切替中...", "Remover arquivo": "ファイルを削除", "Sem impressora": "プリンターなし", "Falha no envio": "送信失敗", "Ponte erro": "ブリッジエラー", "Nenhuma peça identificada (ative Excluir objetos no OrcaSlicer).": "オブジェクトが見つかりません（OrcaSlicerでオブジェクト除外を有効にしてください）。", "Info do dispositivo": "デバイス情報", "PEI Lisa": "スムースPEI", "Placa Fria": "低温プレート", "0.4mm Aço end.": "0.4mm 焼入れ鋼", "0.4mm Latão": "0.4mm 真鍮", "Ponte offline": "ブリッジオフライン", "Ponte...": "ブリッジ...", "Copiado!": "コピーしました！", "Verificando...": "確認中...", "Reiniciar": "再起動", "Desligada": "オフ", "Conectando...": "接続中...", "Aguardando": "待機中", "Pronta": "準備完了", "Online": "オンライン", "Offline": "オフライン", "Pular peças na mesa": "プレート上のオブジェクトをスキップ", "Confirmar": "確認", "Limpar tudo": "すべてクリア", "4 canais": "4 チャンネル", "Em uso": "使用中", "Na tarefa": "ジョブ内", "Vazio": "空", "Clique no filamento para selecionar": "フィラメントをクリックして選択", "Editar": "編集", "Mover eixo": "軸移動", "Extrusor": "エクストルーダー", "Pronto": "準備完了", "Bloqueado na impressão": "印刷中はロック", "Modo de velocidade": "速度モード", "Calibração pré-impressão ativa para o próximo envio do OrcaSlicer.": "次回のOrcaSlicer送信時に印刷前キャリブレーションが有効です。", "Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.": "デバイス情報でプレートを変更するとオートレベリングが自動で有効になります。", "Excluir": "削除", "Imprimir": "印刷", "Imprimir agora": "今すぐ印刷", "Pré-impressão:": "印刷前:", "Nivelamento": "レベリング", "Ressonância": "共振補正", "Fluxo": "フロー", "Carregando arquivos...": "ファイル読み込み中...", "Buscando arquivos... aguarde alguns segundos.": "ファイルを取得中...数秒お待ちください。", "Nenhum arquivo encontrado aqui.": "ファイルが見つかりません。", "Nenhum arquivo corresponde ao filtro.": "フィルターに一致するファイルがありません。", "Memória interna": "本体ストレージ", "Pendrive USB": "USBメモリ", "Nuvem Anycubic": "Anycubicクラウド", "Home todos os eixos": "全軸ホーム", "Home todos os eixos (X, Y e Z)": "全軸ホーム (X, Y, Z)", "Home X e Y": "X・Y軸ホーム", "Home Z": "Z軸ホーム", "Mover Y+": "Y+移動", "Mover Y-": "Y-移動", "Mover X-": "X-移動", "Mover X+": "X+移動", "Subir Z": "Z+移動", "Descer Z": "Z-移動", "Movimento manual (Destravar motores)": "手動移動（モーター解除）", "Recuar filamento da extrusora": "フィラメントを退避", "Carregar / Extrudar canal selecionado": "選択チャンネルをロード/押出", "Editar cor e material do filamento selecionado": "選択フィラメントの色と素材を編集", "Ligar/Desligar luz da câmera": "カメラライトのオン/オフ", "Tela cheia": "全画面", "Forçar atualização da Anycubic Cloud": "Anycubicクラウドから強制更新", "Atualizar status, filamentos e trabalho da nuvem agora": "ステータス・フィラメント・ジョブを今すぐ更新", "Trocar impressora": "プリンターを切替", "Configurações da mesa aquecida / placa": "ヒートベッド/プレート設定", "Configurações do bico (diâmetro e material)": "ノズル設定（径・素材）", "Ver e imprimir arquivos salvos na impressora, USB ou Nuvem": "本体・USB・クラウドの保存ファイルを表示・印刷", "Copiar API Key da ponte local 127.0.0.1:5766": "ローカルブリッジ 127.0.0.1:5766 のAPIキーをコピー", "Verificar atualizações do plugin no GitHub": "GitHubでプラグインの更新を確認", "Parar impressão": "印刷を停止", "Motores destravados para movimento manual.": "手動移動のためモーターを解除しました。", "Extrudindo filamento no bico...": "ノズルからフィラメントを押出中...", "Recuando filamento na extrusora...": "フィラメントを退避中...", "Configurações salvas.": "設定を保存しました。", "Solicitação enviada para a impressora.": "プリンターにリクエストを送信しました。", "Dados atualizados da Anycubic Cloud.": "Anycubicクラウドからデータを更新しました。", "Atualizando dados da Anycubic Cloud...": "Anycubicクラウドのデータを更新中...", "Lista de peças atualizada.": "オブジェクト一覧を更新しました。", "Selecione pelo menos uma peça para pular.": "スキップするオブジェクトを1つ以上選択してください。", "A impressora está offline na nuvem.": "プリンターはクラウド上でオフラインです。", "A impressora está offline na Anycubic Cloud.": "プリンターはAnycubic Cloud上でオフラインです。", "Movimentação bloqueada durante impressão ativa.": "印刷中は軸移動がロックされています。", "Destravamento bloqueado durante impressão ativa.": "印刷中はモーター解除がロックされています。", "Controle de extrusor bloqueado durante impressão ativa.": "印刷中はエクストルーダー操作がロックされています。", "Modo de velocidade só pode ser alterado durante uma impressão.": "速度モードは印刷中のみ変更できます。", "Branco": "白", "Preto": "黒", "Verde": "緑", "Laranja": "オレンジ", "Vermelho": "赤", "Azul": "青", "Amarelo": "黄", "Dourado": "ゴールド", "Cinza": "グレー", "Rosa": "ピンク", "Alvo": "目標", "Aquecendo": "加熱中", "Aquecendo bocal": "ノズル加熱中", "Aquecendo mesa": "ベッド加熱中", "Nivelando mesa": "ベッドレベリング中", "Pausando...": "一時停止中...", "Retomando...": "再開中...", "Parando...": "停止中...", "Falhou / Parada": "失敗 / 停止", "Inativo": "非アクティブ", "Sem sinal": "信号なし", "Selecione uma impressora primeiro.": "先にプリンターを選択してください。", "Dados inválidos.": "無効なデータです。", "Consulta já em andamento.": "クエリは既に実行中です。", "PID Calibration": "PIDキャリブレーション", "Otimiza o controle de temperatura do bocal e da mesa para evitar flutuações.": "ノズルとベッドの温度制御を最適化し、温度変動を防ぎます。", "Resonance Compensation": "共振補正", "Mede e compensa vibrações mecânicas (Input Shaper) para maior precisão e velocidade.": "機械的振動（インプットシェーパー）を測定・補正し、精度と速度を向上させます。", "Auto Leveling": "オートレベリング", "LeviQ 3.0 mede e compensa desvios da placa de impressão. Ativado automaticamente ao trocar a placa.": "LeviQ 3.0 がビルドプレートの傾きを測定・補正します。プレート変更時に自動で有効になります。", "Active Noise Cancellation": "アクティブノイズキャンセリング", "Medição ativa de ruído dos motores para reduzir barulho durante a impressão.": "モーターノイズを能動的に測定・補正し、印刷中の動作音を低減します。", "Configurações de Detecção IA": "AI検知設定", "Detecção de Espaguete": "スパゲッティ検知", "Monitora falhas de extrusão via câmera durante a impressão.": "印刷中にカメラで押出不良を監視します。", "Detecção de Objetos Estranhos": "異物検知", "Verifica a mesa antes de iniciar a impressão.": "印刷開始前にビルドプレートを確認します。", "Alerta de ruptura de filamento": "フィラメント切れアラート", "Alerta e pausa a impressão ao detectar fim ou ruptura de filamento, evitando impressão vazia.": "フィラメント切れや断線を検知すると通知して一時停止し、空印刷を防ぎます。", "Alerta de entupimento de filamento": "ノズル詰まりアラート", "Alerta e pausa a impressão ao detectar obstrução anormal do bocal, evitando impressão vazia.": "ノズルの異常な詰まりを検知すると通知して一時停止し、空印刷を防ぎます。", "Alimentação automática": "自動給紙バックアップ", "Quando o filamento acabar, troca automaticamente para outro slot do mesmo tipo e cor para continuar a impressão.": "フィラメントが切れると、同じ素材・色の別スロットへ自動で切り替えて印刷を継続します。", "Detecção de correia": "ベルト検知", "Monitora o estado da correia e alerta ao detectar folga, deslizamento ou anomalias.": "ベルトの状態を監視し、緩みや滑り、異常を検知すると通知します。", "Câmera desligada. Clique em": "カメラはオフです。", "para abrir o vídeo ao vivo.": "をクリックしてライブ映像を開きます。"}};
+
+  var I18N_DYN_EXTRA = {
+    es: { stop: "Detener '$1' ahora? La impresión se cancelará definitivamente.", pause: "¿Pausar '$1'?", resume: "¿Reanudar '$1'?", plate: "$1 pieza(s) en la cama · $2 omitida(s)", skip: "¿Omitir $1 pieza(s) seleccionada(s)? Esto no se puede deshacer en esta impresión.", camErr: "Error de cámara ($1): ", target: "Objetivo ", channels: "$1 canales", editCh: "Editar Canal $1", editFil: "Editar Filamento — Canal $1", ch: "Canal $1", chActive: "Canal $1 (activo en boquilla)", chEmpty: "Canal $1: vacío (clic para seleccionar)", agoS: "hace $1s", agoM: "hace $1m", agoH: "hace $1h", localCloud: "$1 local · $2 nube", files: "$1 archivo(s)", dryerOff: "Secadora ACE Pro $1: apagada", dryerOn: "Secadora ACE Pro $1: secando $2", inside: " · interior $1", leftMin: " · quedan $1 min", estMin: "Tiempo estimado $1 min", estMins: "Tiempo estimado $1 minutos", fanSet: "Ventilador ajustado al $1%.", skipped: "Pieza(s) omitida(s): $1" },
+    de: { stop: "'$1' jetzt stoppen? Der Druck wird endgültig abgebrochen.", pause: "'$1' pausieren?", resume: "'$1' fortsetzen?", plate: "$1 Objekt(e) auf dem Bett · $2 übersprungen", skip: "$1 ausgewählte(s) Objekt(e) überspringen? Dies kann in diesem Druck nicht rückgängig gemacht werden.", camErr: "Kamerafehler ($1): ", target: "Ziel ", channels: "$1 Kanäle", editCh: "Kanal $1 bearbeiten", editFil: "Filament bearbeiten — Kanal $1", ch: "Kanal $1", chActive: "Kanal $1 (aktiv in Düse)", chEmpty: "Kanal $1: leer (zum Auswählen klicken)", agoS: "vor $1s", agoM: "vor $1m", agoH: "vor $1h", localCloud: "$1 lokal · $2 Cloud", files: "$1 Datei(en)", dryerOff: "ACE Pro $1 Trockner: aus", dryerOn: "ACE Pro $1 Trockner: trocknet $2", inside: " · innen $1", leftMin: " · noch $1 Min.", estMin: "Geschätzte Zeit $1 Min.", estMins: "Geschätzte Zeit $1 Minuten", fanSet: "Lüfter auf $1% eingestellt.", skipped: "Übersprungene Objekte: $1" },
+    fr: { stop: "Arrêter '$1' maintenant ? L'impression sera définitivement annulée.", pause: "Mettre en pause '$1' ?", resume: "Reprendre '$1' ?", plate: "$1 objet(s) sur le plateau · $2 ignoré(s)", skip: "Ignorer $1 objet(s) sélectionné(s) ? Cette action est irréversible pour cette impression.", camErr: "Erreur caméra ($1) : ", target: "Cible ", channels: "$1 canaux", editCh: "Modifier Canal $1", editFil: "Modifier Filament — Canal $1", ch: "Canal $1", chActive: "Canal $1 (actif dans buse)", chEmpty: "Canal $1 : vide (cliquer pour sélectionner)", agoS: "il y a $1s", agoM: "il y a $1m", agoH: "il y a $1h", localCloud: "$1 local · $2 cloud", files: "$1 fichier(s)", dryerOff: "Sécheur ACE Pro $1 : éteint", dryerOn: "Sécheur ACE Pro $1 : séchage $2", inside: " · intérieur $1", leftMin: " · $1 min restantes", estMin: "Temps estimé $1 min", estMins: "Temps estimé $1 minutes", fanSet: "Ventilateur réglé à $1%.", skipped: "Objet(s) ignoré(s) : $1" },
+    it: { stop: "Fermare '$1' ora? La stampa verrà annullata definitivamente.", pause: "Mettere in pausa '$1'?", resume: "Riprendere '$1'?", plate: "$1 oggetto/i sul piatto · $2 saltato/i", skip: "Saltare $1 oggetto/i selezionato/i? Questa azione non può essere annullata.", camErr: "Errore fotocamera ($1): ", target: "Obiettivo ", channels: "$1 canali", editCh: "Modifica Canale $1", editFil: "Modifica Filamento — Canale $1", ch: "Canale $1", chActive: "Canale $1 (attivo nell'ugello)", chEmpty: "Canale $1: vuoto (clicca per selezionare)", agoS: "$1s fa", agoM: "$1m fa", agoH: "$1h fa", localCloud: "$1 locale · $2 cloud", files: "$1 file", dryerOff: "Essiccatore ACE Pro $1: spento", dryerOn: "Essiccatore ACE Pro $1: essiccazione $2", inside: " · interno $1", leftMin: " · $1 min rimasti", estMin: "Tempo stimato $1 min", estMins: "Tempo stimato $1 minuti", fanSet: "Ventola impostata al $1%.", skipped: "Oggetti saltati: $1" },
+    zh: { stop: "立即停止 '$1'？打印将被永久取消。", pause: "暂停 '$1'？", resume: "继续 '$1'？", plate: "热床上 $1 个对象 · 已跳过 $2 个", skip: "跳过所选的 $1 个对象？本次打印中无法撤销。", camErr: "摄像头错误 ($1)：", target: "目标 ", channels: "$1 通道", editCh: "编辑通道 $1", editFil: "编辑耗材 — 通道 $1", ch: "通道 $1", chActive: "通道 $1（喷嘴使用中）", chEmpty: "通道 $1：空（点击选择）", agoS: "$1秒前", agoM: "$1分钟前", agoH: "$1小时前", localCloud: "$1 本地 · $2 云端", files: "$1 个文件", dryerOff: "ACE Pro $1 烘干：关闭", dryerOn: "ACE Pro $1 烘干：正在烘干 $2", inside: " · 内部 $1", leftMin: " · 剩余 $1 分钟", estMin: "预计时间 $1 分钟", estMins: "预计时间 $1 分钟", fanSet: "风扇已设为 $1%。", skipped: "已跳过对象：$1" },
+    ru: { stop: "Остановить '$1' сейчас? Печать будет окончательно отменена.", pause: "Поставить '$1' на паузу?", resume: "Продолжить '$1'?", plate: "$1 объект(ов) на столе · пропущено $2", skip: "Пропустить выбранные объекты ($1)? Это нельзя отменить в текущей печати.", camErr: "Ошибка камеры ($1): ", target: "Цель ", channels: "$1 канала", editCh: "Редакт. канал $1", editFil: "Редактировать филамент — Канал $1", ch: "Канал $1", chActive: "Канал $1 (в сопле)", chEmpty: "Канал $1: пусто (нажмите для выбора)", agoS: "$1с назад", agoM: "$1м назад", agoH: "$1ч назад", localCloud: "$1 локально · $2 облако", files: "$1 файл(ов)", dryerOff: "Сушилка ACE Pro $1: выкл", dryerOn: "Сушилка ACE Pro $1: сушка $2", inside: " · внутри $1", leftMin: " · осталось $1 мин", estMin: "Примерное время $1 мин", estMins: "Примерное время $1 мин", fanSet: "Обдув установлен на $1%.", skipped: "Пропущено объектов: $1" },
+    ja: { stop: "'$1' を今すぐ停止しますか？印刷は完全にキャンセルされます。", pause: "'$1' を一時停止しますか？", resume: "'$1' を再開しますか？", plate: "プレート上に $1 個 · スキップ済 $2 個", skip: "選択した $1 個のオブジェクトをスキップしますか？この印刷では元に戻せません。", camErr: "カメラエラー ($1): ", target: "目標 ", channels: "$1 チャンネル", editCh: "チャンネル $1 を編集", editFil: "フィラメント編集 — チャンネル $1", ch: "チャンネル $1", chActive: "チャンネル $1（ノズル使用中）", chEmpty: "チャンネル $1: 空（クリックして選択）", agoS: "$1秒前", agoM: "$1分前", agoH: "$1時間前", localCloud: "$1 本体 · $2 クラウド", files: "$1 件", dryerOff: "ACE Pro $1 乾燥: オフ", dryerOn: "ACE Pro $1 乾燥: 乾燥中 $2", inside: " · 内部 $1", leftMin: " · 残り $1 分", estMin: "予想時間 $1 分", estMins: "予想時間 $1 分", fanSet: "ファンを $1% に設定しました。", skipped: "スキップしたオブジェクト: $1" }
+  };
+
+  function translateText(pt, lang) {
+    if (!lang || lang === "pt") return pt;
+    var trimmed = pt.trim();
+    if (!trimmed) return pt;
+    var dict = I18N_EXTRA[lang];
+    if (dict && dict[trimmed]) return pt.replace(trimmed, dict[trimmed]);
+    var dyn = I18N_DYN_EXTRA[lang];
+    if (dyn) {
+      var out = trimmed;
+      out = out.replace(/^Alvo\\s+/, dyn.target);
+      out = out.replace(/^(\\d+) canais$/, dyn.channels);
+      out = out.replace(/^Editar Canal\\s+(\\d+)$/, dyn.editCh);
+      out = out.replace(/^Editar Filamento — Canal\\s+(\\d+)$/, dyn.editFil);
+      out = out.replace(/^Canal\\s+(\\d+)\\s+\\(ativo no bico\\)$/, dyn.chActive);
+      out = out.replace(/^Canal\\s+(\\d+):\\s+vazio\\s+\\(clique para selecionar\\)$/, dyn.chEmpty);
+      out = out.replace(/^Canal\\s+(\\d+)$/, dyn.ch);
+      out = out.replace(/^há\\s+(\\d+)\\s*s$/, dyn.agoS);
+      out = out.replace(/^há\\s+(\\d+)\\s*m(?:in)?$/, dyn.agoM);
+      out = out.replace(/^há\\s+(\\d+)\\s*h$/, dyn.agoH);
+      out = out.replace(/^(\\d+)\\s+local\\s+·\\s+(\\d+)\\s+nuvem$/, dyn.localCloud);
+      out = out.replace(/^(\\d+)\\s+arquivo\\(s\\)/, dyn.files);
+      out = out.replace(/^Secadora ACE Pro (\\d+): desligada/, dyn.dryerOff);
+      out = out.replace(/^Secadora ACE Pro (\\d+): secando (\\S+)/, dyn.dryerOn);
+      out = out.replace(/ · interior (\\S+)/, dyn.inside);
+      out = out.replace(/ · restam (\\d+) min/, dyn.leftMin);
+      out = out.replace(/^Tempo estimado\\s+(\\d+)\\s*min$/, dyn.estMin);
+      out = out.replace(/^Tempo estimado\\s+(\\d+)\\s+minutos$/, dyn.estMins);
+      out = out.replace(/^Ventoinha ajustada para (\\d+)%\\.$/, dyn.fanSet);
+      out = out.replace(/^Peça\\(s\\) pulada\\(s\\): (\\d+)$/, dyn.skipped);
+      out = out.replace(/^Parar '(.+?)' agora\\? A impressão será cancelada definitivamente\\.$/, dyn.stop);
+      out = out.replace(/^Pausar '(.+?)'\\?$/, dyn.pause);
+      out = out.replace(/^Retomar '(.+?)'\\?$/, dyn.resume);
+      out = out.replace(/^(\\d+)\\s+peça\\(s\\) na mesa\\s*·\\s*(\\d+)\\s+pulada\\(s\\)$/, dyn.plate);
+      out = out.replace(/^Pular\\s+(\\d+)\\s+peça\\(s\\) selecionada\\(s\\)\\? Isso não pode ser desfeito nesta impressão\\.$/, dyn.skip);
+      out = out.replace(/^Erro (vídeo|sinalização|oferta|Agora|câmera):\\s*/, dyn.camErr);
+      if (out !== trimmed) return pt.replace(trimmed, out);
+    }
+    return translateTextToEn(pt);
+  }
 
   function translateTextToEn(pt) {
     var trimmed = pt.trim();
@@ -11815,20 +13220,38 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     out = out.replace(/^Iniciar impressão de\\s+/, "Start printing ");
     out = out.replace(/^Excluir permanentemente\\s+/, "Permanently delete ");
     out = out.replace(/^Atualizado para v/, "Updated to v");
+    out = out.replace(/^Parar '(.+?)' agora\\? A impressão será cancelada definitivamente\\.$/, "Stop '$1' now? The print will be permanently canceled.");
+    out = out.replace(/^Pausar '(.+?)'\\?$/, "Pause '$1'?");
+    out = out.replace(/^Retomar '(.+?)'\\?$/, "Resume '$1'?");
+    out = out.replace(/^(\\d+)\\s+peça\\(s\\) na mesa\\s*·\\s*(\\d+)\\s+pulada\\(s\\)$/, "$1 object(s) on plate · $2 skipped");
+    out = out.replace(/^Pular\\s+(\\d+)\\s+peça\\(s\\) selecionada\\(s\\)\\? Isso não pode ser desfeito nesta impressão\\.$/, "Skip $1 selected object(s)? This cannot be undone for this print.");
+    out = out.replace(/^Erro (vídeo|sinalização|oferta|Agora|câmera):\\s*/, "Camera error ($1): ");
+    out = out.replace(/^Ventoinha ajustada para (\\d+)%\\.$/, "Fan set to $1%.");
+    out = out.replace(/^Peça\\(s\\) pulada\\(s\\): (\\d+)$/, "Skipped object(s): $1");
+    out = out.replace(/^Calibração iniciada na Kobra X \\((\\d+) rotina\\(s\\)\\)\\.$/, "Calibration started ($1 routine(s)).");
+    out = out.replace(/^(\\d+) arquivo\\(s\\) na Nuvem Anycubic\\.$/, "$1 file(s) in Anycubic Cloud.");
+    out = out.replace(/^(\\d+) arquivo\\(s\\) encontrado\\(s\\) \\((.+?)\\)\\.$/, "$1 file(s) found ($2).");
+    out = out.replace(/^Arquivo removido da Nuvem Anycubic: (.+)$/, "File removed from Anycubic Cloud: $1");
+    out = out.replace(/^Já existe uma impressão em andamento em (.+)\\.$/, "A print is already running on $1.");
+    out = out.replace(/^Erro ao enviar comando: (.+)$/, "Error sending command: $1");
+    out = out.replace(/^Não foi possível destravar motores: (.+)$/, "Could not unlock steppers: $1");
     if (out !== trimmed) return pt.replace(trimmed, out);
     return pt;
   }
 
   var _applyingLang = false;
+  var _langObs = null;
   function applyDashboardLang(lang) {
     if (_applyingLang) return;
     _applyingLang = true;
+    if (_langObs) { try { _langObs.disconnect(); } catch (e) {} }
     try {
-      var isEn = (lang === "en");
-      var btn = $("btnLang");
-      if (btn) btn.textContent = isEn ? "English" : "PT-BR";
+      var isForeign = (lang && lang !== "pt");
+      var isEn = isForeign;
+      var sel = $("langSelect");
+      if (sel && sel.value !== lang) sel.value = lang || "pt";
       var searchIn = $("filesSearchInput");
-      if (searchIn) searchIn.placeholder = isEn ? "Filter files by name..." : "Filtrar arquivos por nome...";
+      if (searchIn) searchIn.placeholder = translateText("Filtrar arquivos por nome...", lang);
       if ($("signinTitle")) $("signinTitle").textContent = isEn ? "Sign in to Anycubic Cloud" : "Conectar conta Anycubic Cloud";
       if ($("btnAutoDetectLogin")) $("btnAutoDetectLogin").textContent = isEn ? "Auto-detect (Anycubic Slicer Next)" : "Detectar automaticamente (Anycubic Slicer Next)";
       if ($("signinSteps")) {
@@ -11853,12 +13276,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         var tag = parent.tagName;
         var cur = node.nodeValue || "";
         if (!cur.trim()) continue;
-        if (tag === "SCRIPT" || tag === "STYLE" || tag === "PRE" || parent.id === "btnLang" || parent.id === "devCn" || parent.id === "printerModel" || (parent.id === "loginState" && cur.indexOf("@") >= 0) || (parent.closest && parent.closest("#signinBlock"))) continue;
+        if (tag === "SCRIPT" || tag === "STYLE" || tag === "PRE" || parent.id === "langSelect" || parent.id === "devCn" || parent.id === "printerModel" || (parent.id === "loginState" && cur.indexOf("@") >= 0) || (parent.closest && parent.closest("#signinBlock"))) continue;
         if (isEn) {
           if (node._i18nLastEn !== cur) {
             node._i18nPt = cur;
           }
-          var en = translateTextToEn(node._i18nPt || cur);
+          var en = translateText(node._i18nPt || cur, lang);
           if (en !== cur) {
             node.nodeValue = en;
             node._i18nLastEn = en;
@@ -11874,7 +13297,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         if (!t.trim()) return;
         if (isEn) {
           if (el._i18nTitleLastEn !== t) el._i18nTitlePt = t;
-          var tEn = translateTextToEn(el._i18nTitlePt || t);
+          var tEn = translateText(el._i18nTitlePt || t, lang);
           if (tEn !== t) {
             el.setAttribute("title", tEn);
             el._i18nTitleLastEn = tEn;
@@ -11886,14 +13309,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       });
     } finally {
       _applyingLang = false;
+      if (_langObs && document.body) {
+        try { _langObs.observe(document.body, { childList: true, characterData: true, subtree: true }); } catch (e) {}
+      }
     }
   }
 
   // Live DOM observer so modals, notices, theme toggles, and spool clicks translate immediately
   if (typeof MutationObserver !== "undefined") {
     var _langRaf = false;
-    var _langObs = new MutationObserver(function () {
-      if (_applyingLang || currentLang !== "en" || _langRaf) return;
+    _langObs = new MutationObserver(function () {
+      if (_applyingLang || currentLang === "pt" || _langRaf) return;
       _langRaf = true;
       requestAnimationFrame(function () {
         _langRaf = false;
@@ -11903,9 +13329,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     _langObs.observe(document.body, { childList: true, characterData: true, subtree: true });
   }
 
-  if ($("btnLang")) {
-    $("btnLang").onclick = function () {
-      currentLang = (currentLang === "en") ? "pt" : "en";
+  if ($("langSelect")) {
+    $("langSelect").onchange = function () {
+      var v = $("langSelect").value || "pt";
+      currentLang = v;
       window._wbLangManualLock = true;
       setTimeout(function () { window._wbLangManualLock = false; }, 3500);
       try { localStorage.setItem("wb_lang", currentLang); } catch (e) {}
@@ -12332,6 +13759,7 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
     <div id="previewStats" class="preview-stats" style="display:none;">
       <div id="statTime" class="stat-line"></div>
       <div id="statMat" class="stat-line"></div>
+      <div id="statPurge" class="stat-line" style="display:none;"></div>
     </div>
   </div>
   <div id="printerWarn" class="printer-warn"></div>
@@ -12440,6 +13868,30 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
   if (PAYLOAD.length_m != null) matParts.push(String(PAYLOAD.length_m).replace(".", ",") + " m");
   if (matParts.length) {
     document.getElementById("statMat").innerHTML = "<span>Filamento:</span> " + matParts.join(" / ");
+    hasStats = true;
+  }
+  if (PAYLOAD.purge_g != null && Number(PAYLOAD.purge_g) > 0) {
+    var lang = (PAYLOAD.prefs && PAYLOAD.prefs.language) || "pt";
+    var PURGE_I18N = {
+      pt: ["Purga est.:", "trocas", "Total:"],
+      en: ["Est. purge:", "swaps", "Total:"],
+      es: ["Purga est.:", "cambios", "Total:"],
+      de: ["Gesch. Spülung:", "Wechsel", "Gesamt:"],
+      fr: ["Purge est. :", "chang.", "Total :"],
+      it: ["Spurgo st.:", "cambi", "Totale:"],
+      zh: ["预估冲刷：", "次换色", "总计："],
+      ru: ["Оцен. продувка:", "смен", "Итого:"],
+      ja: ["推定パージ:", "回切替", "合計:"]
+    };
+    var pi = PURGE_I18N[lang] || PURGE_I18N.en;
+    var pgStr = "+" + String(PAYLOAD.purge_g).replace(".", ",") + " g";
+    var tcStr = PAYLOAD.toolchanges ? (" (" + PAYLOAD.toolchanges + " " + pi[1] + ")") : "";
+    var totStr = (PAYLOAD.weight_g != null)
+      ? (" · " + pi[2] + " " + String((Number(PAYLOAD.weight_g) + Number(PAYLOAD.purge_g)).toFixed(1)).replace(".", ",") + " g")
+      : "";
+    var spEl = document.getElementById("statPurge");
+    spEl.innerHTML = "<span>" + pi[0] + "</span> " + pgStr + tcStr + totStr;
+    spEl.style.display = "";
     hasStats = true;
   }
   if (hasStats) document.getElementById("previewStats").style.display = "flex";
@@ -12560,7 +14012,8 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
   renderForPrinter(activePrinterId);
 
   var prefs = PAYLOAD.prefs || {};
-  var isEn = (prefs.language === "en");
+  var spLang = String(prefs.language || "pt");
+  var isEn = (spLang !== "pt");
   document.getElementById("chkLevel").checked = !!prefs.auto_leveling;
   document.getElementById("chkRes").checked = !!prefs.vibration_compensation;
   document.getElementById("chkTimelapse").checked = !!prefs.camera_timelapse;
@@ -12586,6 +14039,8 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
       "Filamento:": "Filament:",
       "Carretel externo (sem ACE Pro conectado nesta impressora)": "External spool (no ACE Pro connected on this printer)"
     };
+    var spExtra = {"es": {"Tarefa de impressão:": "Tarea de impresión:", "Sem miniatura 3D no G-code": "Sin miniatura 3D en G-code", "Mapeamento de filamentos": "Mapeo de filamentos", "Pré-impressão e calibração": "Preimpresión y calibración", "Nivelamento da mesa": "Nivelación de cama", "Compensação de Ressonância": "Compensación de resonancia", "Calibração de Fluxo": "Calibración de flujo", "Sempre abrir esta tela ao imprimir": "Abrir siempre esta ventana al imprimir", "Manter arquivo na nuvem (cota 2 GB)": "Guardar en la nube (cuota 2 GB)", "Cancelar": "Cancelar", "Iniciar impressão": "Iniciar impresión", "Tempo:": "Tiempo:", "Filamento:": "Filamento:", "Carretel externo (sem ACE Pro conectado nesta impressora)": "Carrete externo (sin ACE Pro conectado)"}, "de": {"Tarefa de impressão:": "Druckauftrag:", "Sem miniatura 3D no G-code": "Kein 3D-Vorschaubild im G-Code", "Mapeamento de filamentos": "Filament-Zuordnung", "Pré-impressão e calibração": "Vorbereitung & Kalibrierung", "Nivelamento da mesa": "Bettnivellierung", "Compensação de Ressonância": "Resonanzkompensation", "Calibração de Fluxo": "Flusskalibrierung", "Sempre abrir esta tela ao imprimir": "Dialog beim Drucken immer öffnen", "Manter arquivo na nuvem (cota 2 GB)": "In der Cloud behalten (2 GB)", "Cancelar": "Abbrechen", "Iniciar impressão": "Druck starten", "Tempo:": "Zeit:", "Filamento:": "Filament:", "Carretel externo (sem ACE Pro conectado nesta impressora)": "Externe Spule (kein ACE Pro verbunden)"}, "fr": {"Tarefa de impressão:": "Tâche d'impression :", "Sem miniatura 3D no G-code": "Pas de miniature 3D dans le G-code", "Mapeamento de filamentos": "Correspondance des filaments", "Pré-impressão e calibração": "Pré-impression et calibration", "Nivelamento da mesa": "Nivellement du plateau", "Compensação de Ressonância": "Compensation de résonance", "Calibração de Fluxo": "Calibration du débit", "Sempre abrir esta tela ao imprimir": "Toujours ouvrir avant d'imprimer", "Manter arquivo na nuvem (cota 2 GB)": "Garder dans le cloud (quota 2 Go)", "Cancelar": "Annuler", "Iniciar impressão": "Démarrer l'impression", "Tempo:": "Temps :", "Filamento:": "Filament :", "Carretel externo (sem ACE Pro conectado nesta impressora)": "Bobine externe (aucun ACE Pro connecté)"}, "it": {"Tarefa de impressão:": "Lavoro di stampa:", "Sem miniatura 3D no G-code": "Nessuna anteprima 3D nel G-code", "Mapeamento de filamentos": "Mappatura filamenti", "Pré-impressão e calibração": "Pre-stampa e calibrazione", "Nivelamento da mesa": "Livellamento piatto", "Compensação de Ressonância": "Compensazione risonanza", "Calibração de Fluxo": "Calibrazione flusso", "Sempre abrir esta tela ao imprimir": "Apri sempre questa finestra", "Manter arquivo na nuvem (cota 2 GB)": "Mantieni nel cloud (quota 2 GB)", "Cancelar": "Annulla", "Iniciar impressão": "Avvia stampa", "Tempo:": "Tempo:", "Filamento:": "Filamento:", "Carretel externo (sem ACE Pro conectado nesta impressora)": "Bobina esterna (nessun ACE Pro connesso)"}, "zh": {"Tarefa de impressão:": "打印任务：", "Sem miniatura 3D no G-code": "G-code 中无 3D 缩略图", "Mapeamento de filamentos": "耗材映射", "Pré-impressão e calibração": "打印前校准", "Nivelamento da mesa": "自动调平", "Compensação de Ressonância": "共振补偿", "Calibração de Fluxo": "流量校准", "Sempre abrir esta tela ao imprimir": "打印时始终打开此窗口", "Manter arquivo na nuvem (cota 2 GB)": "保留在云端（2 GB 额度）", "Cancelar": "取消", "Iniciar impressão": "开始打印", "Tempo:": "时间：", "Filamento:": "耗材：", "Carretel externo (sem ACE Pro conectado nesta impressora)": "外置料盘（未连接 ACE Pro）"}, "ru": {"Tarefa de impressão:": "Задание печати:", "Sem miniatura 3D no G-code": "Нет 3D-превью в G-code", "Mapeamento de filamentos": "Назначение филаментов", "Pré-impressão e calibração": "Подготовка и калибровка", "Nivelamento da mesa": "Автоуровень стола", "Compensação de Ressonância": "Компенсация резонанса", "Calibração de Fluxo": "Калибровка потока", "Sempre abrir esta tela ao imprimir": "Всегда открывать перед печатью", "Manter arquivo na nuvem (cota 2 GB)": "Сохранить в облаке (2 ГБ)", "Cancelar": "Отмена", "Iniciar impressão": "Начать печать", "Tempo:": "Время:", "Filamento:": "Филамент:", "Carretel externo (sem ACE Pro conectado nesta impressora)": "Внешняя катушка (ACE Pro не подключён)"}, "ja": {"Tarefa de impressão:": "印刷タスク:", "Sem miniatura 3D no G-code": "G-codeに3Dサムネイルなし", "Mapeamento de filamentos": "フィラメント割当", "Pré-impressão e calibração": "印刷前キャリブレーション", "Nivelamento da mesa": "ベッドレベリング", "Compensação de Ressonância": "共振補正", "Calibração de Fluxo": "フローキャリブレーション", "Sempre abrir esta tela ao imprimir": "印刷時に常にこの画面を開く", "Manter arquivo na nuvem (cota 2 GB)": "クラウドに保存 (2 GB枠)", "Cancelar": "キャンセル", "Iniciar impressão": "印刷開始", "Tempo:": "時間:", "Filamento:": "フィラメント:", "Carretel externo (sem ACE Pro conectado nesta impressora)": "外部スプール (ACE Pro未接続)"}};
+    if (spExtra[spLang]) { Object.keys(spExtra[spLang]).forEach(function(k){ spMap[k] = spExtra[spLang][k]; }); }
     function applyStartPrintEn() {
       var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null, false);
       var n;
@@ -12594,10 +14049,12 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
         var v = n.nodeValue || "";
         var tr = v.trim();
         if (!tr) continue;
+        var chWord = ({es:"Canal",de:"Kanal",fr:"Canal",it:"Canale",zh:"通道",ru:"Канал",ja:"チャンネル"})[spLang] || "Channel";
+        var emptyWord = ({es:"Vacío",de:"Leer",fr:"Vide",it:"Vuoto",zh:"空",ru:"Пусто",ja:"空"})[spLang] || "Empty";
         if (spMap[tr]) {
           n.nodeValue = v.replace(tr, spMap[tr]);
         } else if (/^Canal\\s+\\d+\\s+—\\s+/.test(tr)) {
-          n.nodeValue = v.replace(tr, tr.replace(/^Canal\\s+/, "Channel ").replace(/—\\s+Vazio$/, "— Empty"));
+          n.nodeValue = v.replace(tr, tr.replace(/^Canal\\s+/, chWord + " ").replace(/—\\s+Vazio$/, "— " + emptyWord));
         } else if (tr.indexOf(" (Imprimindo)") >= 0) {
           n.nodeValue = v.replace(" (Imprimindo)", " (Printing)");
         } else if (tr.indexOf("está offline na Anycubic Cloud") >= 0) {
@@ -12616,7 +14073,9 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
         if (titleMap[t]) {
           el.setAttribute("title", titleMap[t]);
         } else if (/^Canal\\s+\\d+:/.test(t)) {
-          el.setAttribute("title", t.replace(/^Canal\\s+/, "Channel ").replace(/:\\s+Vazio$/, ": Empty"));
+          var chW = ({es:"Canal",de:"Kanal",fr:"Canal",it:"Canale",zh:"通道",ru:"Канал",ja:"チャンネル"})[spLang] || "Channel";
+          var empW = ({es:"Vacío",de:"Leer",fr:"Vide",it:"Vuoto",zh:"空",ru:"Пусто",ja:"空"})[spLang] || "Empty";
+          el.setAttribute("title", t.replace(/^Canal\\s+/, chW + " ").replace(/:\\s+Vazio$/, ": " + empW));
         }
       });
     }
@@ -12919,6 +14378,8 @@ def _show_start_print_dialog(pending, page=None):
         "time_str": meta.get("time_str") or "",
         "weight_g": meta.get("weight_g"),
         "length_m": meta.get("length_m"),
+        "purge_g": meta.get("purge_g"),
+        "toolchanges": meta.get("toolchanges") or 0,
         "filaments": gcode_fils,
         "printer_slots": default_slots,
         "suggested": default_suggested,
@@ -13023,7 +14484,19 @@ def _show_start_print_dialog(pending, page=None):
         threading.Thread(target=worker, name="anycubic-start-print", daemon=True).start()
 
     try:
-        win_title = "Start Print — Anycubic Cloud" if str(prefs.get("language") or "pt") == "en" else "Iniciar impressão — Anycubic Cloud"
+        _lang = str(prefs.get("language") or "pt")
+        _win_titles = {
+            "pt": "Iniciar impressão — Anycubic Cloud",
+            "en": "Start Print — Anycubic Cloud",
+            "es": "Iniciar impresión — Anycubic Cloud",
+            "de": "Druck starten — Anycubic Cloud",
+            "fr": "Démarrer l'impression — Anycubic Cloud",
+            "it": "Avvia stampa — Anycubic Cloud",
+            "zh": "开始打印 — Anycubic Cloud",
+            "ru": "Начать печать — Anycubic Cloud",
+            "ja": "印刷開始 — Anycubic Cloud",
+        }
+        win_title = _win_titles.get(_lang, "Start Print — Anycubic Cloud")
         kwargs = {
             "html": dialog_html,
             "title": win_title,
@@ -13220,7 +14693,7 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
             self._post_status()
             return
 
-        if kind in ("wb_move_axis", "wb_unlock_motors", "wb_set_temp", "wb_set_fan", "wb_set_speed", "wb_set_light", "wb_extruder", "wb_set_slot", "wb_refresh_all", "wb_set_print_prefs", "wb_list_files", "wb_print_saved_file", "wb_delete_saved_file"):
+        if kind in ("wb_move_axis", "wb_unlock_motors", "wb_set_temp", "wb_set_fan", "wb_set_speed", "wb_set_light", "wb_extruder", "wb_set_slot", "wb_refresh_all", "wb_set_print_prefs", "wb_list_files", "wb_print_saved_file", "wb_delete_saved_file", "wb_query_skip_objects", "wb_skip_objects"):
             self._wb_command_async(kind, data)
             return
 
@@ -13296,12 +14769,16 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
                         file_id=data.get("file_id"),
                         filepath=data.get("filepath", ""),
                     )
+                elif kind == "wb_query_skip_objects":
+                    ok, msg = wb_query_skip_objects()
+                elif kind == "wb_skip_objects":
+                    ok, msg = wb_skip_objects(data.get("parts") or [])
                 else:
                     ok, msg = False, "Comando desconhecido."
             except Exception as exc:
                 ok, msg = False, "Erro no comando: %s" % exc
             # Do not flash banner/toast on every routine jog/temp/fan/light/list click unless it fails
-            if (not ok) or kind not in ("wb_move_axis", "wb_set_fan", "wb_set_light", "wb_list_files"):
+            if (not ok) or kind not in ("wb_move_axis", "wb_set_fan", "wb_set_light", "wb_list_files", "wb_query_skip_objects"):
                 STATE.set_notice(msg, error=not ok)
             # Push immediate optimistic update to the UI before any delayed cloud refresh
             try:

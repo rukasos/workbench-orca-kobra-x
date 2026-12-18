@@ -5,10 +5,10 @@ Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-
 
 ---
 
-## [1.6.14] ? 2026-12-18
+## [1.6.14] — 2026-12-18
 
-### Portugu?s (PT-BR)
-- Removidas as divis?rias entre os pain?is do dashboard para uma interface mais limpa nos temas claro e escuro.
+### Português (PT-BR)
+- Removidas as divisórias entre os painéis do dashboard para uma interface mais limpa nos temas claro e escuro.
 
 ### English
 - Removed dashboard panel dividers for a cleaner interface in both light and dark themes.

@@ -1,0 +1,59 @@
+pricing|Precificação|Pricing|Precios|Kalkulation|Tarification|Prezzi|定价|Расчёт цены|価格計算
+back|Voltar|Back|Volver|Zurück|Retour|Indietro|返回|Назад|戻る
+next|Continuar|Continue|Continuar|Weiter|Continuer|Continua|继续|Продолжить|次へ
+settings|Configurações|Settings|Ajustes|Einstellungen|Paramètres|Impostazioni|设置|Настройки|設定
+history|Orçamentos|Quotes|Presupuestos|Angebote|Devis|Preventivi|报价单|Предложения|見積一覧
+product|Produto|Product|Producto|Produkt|Produit|Prodotto|产品|Изделие|製品
+print|Impressão|Printing|Impresión|Druck|Impression|Stampa|打印|Печать|印刷
+work|Mão de obra|Labor|Mano de obra|Arbeit|Main-d’œuvre|Manodopera|人工|Работа|作業費
+price|Preço|Price|Precio|Preis|Prix|Prezzo|价格|Цена|価格
+quote|Proposta|Quote|Presupuesto|Angebot|Devis|Preventivo|报价|Предложение|見積書
+qty|Unidades pedidas|Units ordered|Unidades pedidas|Bestellmenge|Quantité commandée|Unità ordinate|订购数量|Заказано|注文数
+size|Produtos completos por conjunto de placas|Finished products per set of plates|Productos por conjunto de placas|Produkte pro Plattensatz|Produits par jeu de plateaux|Prodotti per serie di piatti|每组打印板的成品数|Изделий на комплект столов|プレート一式の完成品数
+example|12 partes de um boneco = 1 produto|12 parts of one figure = 1 product|12 partes de una figura = 1 producto|12 Teile einer Figur = 1 Produkt|12 pièces d’une figurine = 1 produit|12 parti di una figura = 1 prodotto|一个模型的12个部件 = 1件成品|12 деталей фигурки = 1 изделие|人形の12部品 = 完成品1個
+runs|Repetições do conjunto|Set repetitions|Repeticiones|Wiederholungen|Répétitions|Ripetizioni|重复次数|Повторы|繰り返し
+full|Completar último lote|Print full last batch|Completar último lote|Letzte Charge auffüllen|Compléter le dernier lot|Completa ultimo lotto|末批整批打印|Дополнить партию|最終ロットを満たす
+partial|Último lote parcial|Partial last batch|Último lote parcial|Teilcharge|Dernier lot partiel|Ultimo lotto parziale|末批部分打印|Неполная партия|最終端数ロット
+estimated|Estimativa proporcional|Proportional estimate|Estimación proporcional|Anteilige Schätzung|Estimation proportionnelle|Stima proporzionale|按比例估算|Пропорциональная оценка|比例推定
+stock|Separar custo das sobras para estoque|Allocate extra units to inventory|Separar coste del excedente|Mehrmenge als Lagerbestand|Affecter le surplus au stock|Separa eccedenza per magazzino|多余成本计入库存|Отнести излишки на склад|余剰分を在庫に計上
+extras|Unidades extras|Extra units|Unidades extra|Mehrmenge|Surplus|Unità extra|额外数量|Излишки|余剰数
+assembly|Montagem|Assembly|Montaje|Montage|Assemblage|Montaggio|装配|Сборка|組立
+wrap|Embalagem|Packaging|Embalaje|Verpackung|Emballage|Imballaggio|包装|Упаковка|梱包
+plate|Placa|Plate|Placa|Platte|Plateau|Piatto|打印板|Стол|プレート
+parts|Componentes|Components|Componentes|Bauteile|Composants|Componenti|部件|Детали|部品
+import|Ler placas fatiadas|Read sliced plates|Leer placas laminadas|Geslicte Platten lesen|Lire les plateaux tranchés|Leggi piatti elaborati|读取切片打印板|Загрузить нарезанные столы|スライス済みプレート読込
+check|Confira placa, componentes e purga|Check plate, parts and purge|Revise placa, partes y purga|Platte, Teile und Spülung prüfen|Vérifier plateau, pièces et purge|Verifica piatto, parti e spurgo|核对打印板、部件和冲刷量|Проверьте стол, детали и продувку|プレート、部品、パージを確認
+missing|Fatie novamente ou preencha manualmente|Slice again or enter manually|Lamine otra vez o introduzca manualmente|Neu slicen oder manuell eingeben|Retrancher ou saisir manuellement|Ripeti slicing o inserisci a mano|重新切片或手动输入|Нарежьте снова или введите вручную|再スライスまたは手入力
+material|Filamento|Filament|Filamento|Filament|Filament|Filamento|耗材|Филамент|フィラメント
+purge|Purga adicional|Extra purge|Purga adicional|Zusätzliche Spülung|Purge supplémentaire|Spurgo aggiuntivo|额外冲刷|Доп. продувка|追加パージ
+raw|Material|Material|Material|Material|Matière|Materiale|材料|Материал|材料
+time|Tempo de impressão|Print time|Tiempo de impresión|Druckzeit|Durée d’impression|Tempo di stampa|打印时间|Время печати|印刷時間
+machine|Máquina|Machine|Máquina|Maschine|Machine|Macchina|机器|Принтер|機械
+advanced|Calcular a tarifa|Calculate hourly rate|Calcular tarifa|Stundensatz berechnen|Calculer le tarif|Calcola tariffa|计算费率|Рассчитать тариф|時間単価を計算
+rate|Custo total por hora|Total hourly cost|Coste por hora|Gesamtkosten pro Stunde|Coût horaire total|Costo orario totale|每小时总成本|Стоимость часа|時間当たり総費用
+buy|Valor de aquisição|Purchase price|Precio de compra|Kaufpreis|Prix d’achat|Prezzo di acquisto|购置价|Цена покупки|購入額
+residual|Revenda|Resale|Reventa|Wiederverkauf|Revente|Rivendita|转售价|Перепродажа|再販
+life|Vida útil em meses|Lifetime in months|Vida útil en meses|Lebensdauer in Monaten|Durée en mois|Durata in mesi|寿命月数|Срок службы в месяцах|耐用月数
+usage|Uso mensal|Monthly usage|Uso mensual|Monatliche Nutzung|Utilisation mensuelle|Uso mensile|每月使用|В месяц|月間稼働
+maintenance|Manutenção|Maintenance|Mantenimiento|Wartung|Entretien|Manutenzione|维护|Обслуживание|保守
+power|Potência média|Average power|Potencia media|Mittlere Leistung|Puissance moyenne|Potenza media|平均功率|Средняя мощность|平均電力
+energy|Energia|Electricity|Electricidad|Strom|Électricité|Elettricità|电费|Электричество|電気料金
+reserve|Reserva da máquina|Machine reserve|Reserva de máquina|Maschinenreserve|Réserve machine|Riserva macchina|机器备用金|Резерв принтера|機械予備費
+loss|Perda extra de material|Extra material waste|Pérdida extra|Zusatzverlust|Perte supplémentaire|Perdita extra|额外损耗|Потери материала|材料ロス
+failure|Falhas de impressão|Print failures|Fallos de impresión|Fehldrucke|Échecs d’impression|Stampe fallite|打印失败|Брак|印刷失敗
+file|Preparar e fatiar o arquivo|Prepare and slice file|Preparar y laminar|Datei vorbereiten und slicen|Préparer et trancher|Prepara e seziona|准备文件并切片|Подготовка файла|ファイル準備とスライス
+prep|Limpar mesa e iniciar|Clean bed and start|Limpiar cama e iniciar|Bett reinigen und starten|Nettoyer le plateau et lancer|Pulisci piano e avvia|清洁热床并启动|Очистить стол и начать|ベッド清掃と開始
+remove|Retirada|Removal|Retirada|Entnahme|Retrait|Rimozione|取件|Снятие|取り外し
+finish|Acabamento|Finishing|Acabado|Nacharbeit|Finition|Finitura|后处理|Обработка|仕上げ
+supplies|Insumos|Supplies|Insumos|Verbrauchsmaterial|Fournitures|Materiali extra|辅料|Расходники|副資材
+freight|Frete por pedido|Shipping per order|Envío por pedido|Versand pro Auftrag|Port par commande|Spedizione per ordine|订单运费|Доставка за заказ|注文送料
+cost|Custo do pedido|Order cost|Coste del pedido|Auftragskosten|Coût de commande|Costo ordine|订单成本|Стоимость заказа|注文原価
+unit|Por unidade|Per unit|Por unidad|Pro Stück|Par unité|Per unità|单价|За единицу|単価
+target|Margem desejada|Target margin|Margen objetivo|Zielmarge|Marge cible|Margine desiderato|目标利润率|Целевая маржа|目標利益率
+round|Arredondar o total|Round total up|Redondear total|Gesamt aufrunden|Arrondir le total|Arrotonda totale|总价向上取整|Округлять итог вверх|総額切り上げ
+increment|Incremento|Increment|Incremento|Schritt|Pas|Incremento|步长|Шаг|刻み
+suggested|Preço sugerido|Suggested price|Precio sugerido|Preisvorschlag|Prix conseillé|Prezzo suggerito|建议价格|Рекомендуемая цена|推奨価格
+total|Valor para o cliente|Customer total|Total del cliente|Endpreis|Total client|Totale cliente|客户总价|Итого для клиента|請求額
+profit|Lucro|Profit|Beneficio|Gewinn|Bénéfice|Utile|利润|Прибыль|利益
+margin|Margem efetiva|Actual margin|Margen real|Effektive Marge|Marge réelle|Margine reale|实际利润率|Фактическая маржа|実際の利益率
+low|Abaixo da meta|Below target|Por debajo del objetivo|Unter Ziel|Sous la cible|Sotto obiettivo|低于目标|Ниже цели|目標未達

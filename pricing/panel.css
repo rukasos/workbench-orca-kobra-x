@@ -1,0 +1,94 @@
+:host{display:block;flex:1;min-height:0;overflow:auto;color:var(--fg);background:var(--bg);font:13px/1.45 "Segoe UI",sans-serif;container-type:inline-size}
+:host([hidden]),[hidden]{display:none!important}
+*{box-sizing:border-box;min-width:0}
+header,nav,.row,footer{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+header,nav{background:var(--surface);padding:9px 15px;border-bottom:1px solid var(--border)}
+header strong{margin-right:auto}
+.row,footer{justify-content:space-between;margin:9px 0}
+button,input,textarea,select{background:var(--input-bg);color:var(--fg);font:inherit;border:1px solid var(--border);border-radius:6px;padding:7px 10px}
+button{cursor:pointer;background:var(--surface-2);font-weight:500}
+button:hover,button:focus-visible,input:focus,textarea:focus{border-color:var(--accent-text)}
+button.primary,button[aria-current=true]{background:var(--accent);color:var(--accent-fg);border-color:var(--accent)}
+button:disabled{opacity:.5;cursor:default}
+input:not([type=checkbox]),textarea,select{display:block;width:100%;margin-top:4px}
+input[type=checkbox]{accent-color:var(--accent);margin-right:8px}
+input[type=color]{height:38px}
+input:invalid{border-color:var(--danger-text)}
+label{display:block;margin:9px 0;font-weight:500}
+small{color:var(--fg-secondary);display:block;font-size:12px;font-weight:400;margin:4px 0;overflow-wrap:anywhere}
+.grid{display:grid;grid-template-columns:minmax(0,3fr) minmax(270px,2fr);align-items:start;padding:14px;gap:14px}
+.grid.single{display:block}
+section,aside{background:var(--surface);padding:14px 16px;border-radius:8px}
+aside{position:sticky;top:8px;font-variant-numeric:tabular-nums}
+main{padding-bottom:28px}
+b,strong{color:var(--accent-text)}
+h2{font-size:16px;margin:4px 0 10px}
+h3{font-size:14px;margin:12px 0 6px}
+hr{border:none;border-top:1px solid var(--border);margin:13px 0}
+img{max-width:100%;display:block;margin:auto}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.warn{color:var(--warn-text)}
+.big{font-size:22px}
+.filament-costs{padding:7px 10px;background:var(--bg);border-radius:6px}
+.filament-line{padding:4px 0}
+.filament-line+.filament-line{border-top:1px solid var(--border)}
+.filament-line .row{margin:3px 0}
+.filament-line span{flex:1;overflow-wrap:anywhere}
+.filament-line i{display:inline-block;width:12px;height:12px;border:1px solid var(--fg-muted);border-radius:50%;vertical-align:middle;margin-right:6px}
+#notice{position:sticky;top:0;background:var(--surface-active);padding:8px 15px;z-index:3}
+summary{cursor:pointer;padding:8px 0}
+.sheet{background:white}
+.list{border-bottom:1px solid var(--border);padding:9px 0}
+@container(max-width:685px){.grid{grid-template-columns:1fr}aside{position:static}}
+@container(max-width:405px){.pair{display:block}}
+main{display:flex;flex-direction:column;height:100%;padding:0;background:var(--bg)}
+header,nav{flex:none;padding:7px 15px;gap:6px}
+header strong{font-size:14px;color:var(--fg)}
+nav button{flex:1 1 0;background:transparent;border-color:transparent;white-space:normal}
+nav button:not([aria-current=true]){color:var(--fg-secondary)}
+.grid{min-height:0;flex:1;align-items:stretch;gap:0;padding:0}
+section,aside{min-height:0;overflow:auto;scrollbar-width:thin;scrollbar-color:var(--scroll-thumb) transparent;border-radius:0;padding:16px 20px}
+section{background:var(--bg)}
+.single section{height:100%}
+aside{position:static;border-left:1px solid var(--border-subtle);background:var(--surface)}
+.step{margin:0 0 4px;color:var(--fg-secondary)}
+section h2{font-size:18px;font-weight:600;margin-bottom:16px}
+aside h2{font-size:14px}
+label{font-weight:400;color:var(--fg-secondary);margin:12px 0}
+label input,textarea,select{font-weight:400;color:var(--fg);background:var(--surface);padding:6px 9px}
+label small{margin:5px 0 0;line-height:1.45}
+.pair label,.jobs label{margin:5px 0}
+.jobs{display:grid;grid-template-columns:1fr 1fr;gap:8px 16px;margin-top:10px}
+.filament-edit{display:flex;align-items:center;gap:10px}
+.filament-edit label:first-child{flex:1}
+.filament-edit input[type=color]{width:58px;height:34px;padding:3px}
+.upload{margin:16px 0}
+.upload img{max-height:130px;margin:8px 0}
+section>button{margin:4px 7px 4px 0}
+button{padding:6px 10px;font-weight:500}
+footer{margin:16px 0 0;border-top:1px solid var(--border);padding-top:12px}
+footer button.primary{margin-left:auto}
+aside .row{margin:5px 0;gap:5px}
+aside .row b:not(.big){font-weight:500;color:var(--fg)}
+aside hr{margin:10px 0}
+aside h3{margin:8px 0;font-size:13px}
+aside .big{font-size:22px;font-weight:600}
+.filament-costs{padding:3px 10px}
+.filament-line .row{margin:1px 0}
+.filament-line small{margin:1px 0}
+.hint{background:var(--accent-soft);padding:10px 12px;border-radius:6px;margin:12px 0}
+@container(max-width:685px){
+  main{height:auto}
+  .grid{display:block}
+  section,aside{overflow:visible;padding:12px}
+  nav button{flex:auto}
+  .jobs{grid-template-columns:1fr}
+}
+
+.pdf-view{width:min(980px,96vw);height:94vh;max-height:94vh;padding:0;border:1px solid var(--border);border-radius:10px;color:var(--fg);background:var(--bg)}
+.pdf-view[open]{display:flex;flex-direction:column}
+.pdf-view::backdrop{background:rgba(0,0,0,.62)}
+.pdf-view header{flex:none}
+.pdf-view output{min-width:5ch;text-align:center;font-variant-numeric:tabular-nums}
+.pdf-page{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:14px}
+.pdf-page img{display:block;margin:auto;max-width:none;height:auto;background:white}

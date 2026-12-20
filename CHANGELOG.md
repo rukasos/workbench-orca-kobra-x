@@ -1,9 +1,29 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.6.14** em `2026-12-18`).  
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.6.14** (`2026-12-18`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.0** em `2026-12-19`).
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.0** (`2026-12-19`).
 
 ---
+
+## [1.7.0] — 2026-12-19
+
+### English
+
+- **Print pricing and PDF quotes.** Turn sliced plates into a price per finished product. Review time, material costs by filament, estimated purge, machine costs, labor and packaging.
+- Set batch sizes, account for surplus units and compare target margins with manual prices.
+- Create branded quotes with payment details and material care tips. Export PDF or image files, or copy text for WhatsApp.
+- Reopen quotes and revisions from local history. Automatic backups are stored outside the plugin code folder. New projects start with a clean estimate, with recovery of the previous draft.
+- **ACE Pro.** Added drying controls on supported units and more filament choices. Availability depends on the hardware and firmware.
+- The pricing interface supports nine languages. Check your currency and local rates before quoting. Changing currency does not convert amounts.
+
+### Português (BR)
+
+- **Precificação e orçamentos em PDF.** Calcule o preço por produto pronto a partir das placas fatiadas. Confira o tempo, o custo por filamento, a estimativa de purga, a máquina, a mão de obra e a embalagem.
+- Configure lotes, trate excedentes e compare a margem desejada com a margem de um preço manual.
+- Personalize propostas com sua marca, pagamento e cuidados por material. Exporte em PDF ou imagem e copie o texto para WhatsApp.
+- Consulte orçamentos e revisões no histórico local. Os backups automáticos ficam fora da pasta do código. Novos projetos começam com um orçamento vazio e permitem recuperar o rascunho anterior.
+- **ACE Pro.** Controles de secagem em unidades compatíveis e mais opções de filamento. A disponibilidade depende do equipamento e do firmware.
+- A precificação está disponível em nove idiomas. Confira a moeda e os custos locais antes de emitir a proposta. A troca de moeda não converte valores.
 
 ## [1.6.14] — 2026-12-18
 

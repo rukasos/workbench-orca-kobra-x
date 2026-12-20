@@ -1,0 +1,42 @@
+company|Empresa|Company|Empresa|Firma|Entreprise|Azienda|公司|Компания|会社
+contact|Contato|Contact|Contacto|Kontakt|Contact|Contatto|联系方式|Контакты|連絡先
+client|Cliente|Customer|Cliente|Kunde|Client|Cliente|客户|Клиент|顧客
+deadline|Prazo de fabricação|Production lead time|Plazo de fabricación|Fertigungszeit|Délai de fabrication|Tempi di produzione|生产周期|Срок изготовления|製作期間
+days|Validade em dias|Valid for days|Validez en días|Gültigkeit in Tagen|Validité en jours|Validità in giorni|有效天数|Срок действия в днях|有効日数
+payment|Pagamento|Payment|Pago|Zahlung|Paiement|Pagamento|付款|Оплата|支払
+care|Recomendações e cuidados|Care instructions|Cuidados|Pflegehinweise|Conseils d’entretien|Istruzioni per la cura|保养说明|Рекомендации по уходу|お手入れ
+foot|Rodapé|Footer|Pie de página|Fußzeile|Pied de page|Piè di pagina|页脚|Нижний колонтитул|フッター
+currency|Moeda|Currency|Moneda|Währung|Devise|Valuta|货币|Валюта|通貨
+image|Imagem|Image|Imagen|Bild|Image|Immagine|图片|Изображение|画像
+color|Cor|Color|Color|Farbe|Couleur|Colore|颜色|Цвет|色
+save|Salvar orçamento|Save quote|Guardar presupuesto|Angebot speichern|Enregistrer le devis|Salva preventivo|保存报价|Сохранить предложение|見積保存
+prefs|Salvar configurações|Save settings|Guardar ajustes|Einstellungen speichern|Enregistrer les paramètres|Salva impostazioni|保存设置|Сохранить настройки|設定保存
+saved|Salvo|Saved|Guardado|Gespeichert|Enregistré|Salvato|已保存|Сохранено|保存済み
+download|Baixar PDF|Download PDF|Descargar PDF|PDF herunterladen|Télécharger PDF|Scarica PDF|下载PDF|Скачать PDF|PDFダウンロード
+new|Novo orçamento|New quote|Nuevo presupuesto|Neues Angebot|Nouveau devis|Nuovo preventivo|新报价|Новое предложение|新規見積
+revision|Criar revisão|New revision|Nueva revisión|Neue Revision|Nouvelle révision|Nuova revisione|新修订版|Новая редакция|改訂版を作成
+replace|Substituir original|Replace original|Reemplazar original|Original ersetzen|Remplacer l’original|Sostituisci originale|替换原件|Заменить оригинал|元の見積を上書き
+edit|Editar|Edit|Editar|Bearbeiten|Modifier|Modifica|编辑|Изменить|編集
+open|Abrir orçamento|Open quote|Abrir presupuesto|Angebot öffnen|Ouvrir le devis|Apri preventivo|打开报价|Открыть предложение|見積を開く
+duplicate|Duplicar|Duplicate|Duplicar|Duplizieren|Dupliquer|Duplica|复制|Дублировать|複製
+refresh|Atualizar custos|Refresh costs|Actualizar costes|Kosten aktualisieren|Actualiser les coûts|Aggiorna costi|更新成本|Обновить стоимость|原価更新
+search|Buscar|Search|Buscar|Suchen|Rechercher|Cerca|搜索|Поиск|検索
+backup|Backup|Backup|Copia de seguridad|Sicherung|Sauvegarde|Backup|备份|Резервная копия|バックアップ
+restore|Restaurar backup|Restore backup|Restaurar copia|Sicherung wiederherstellen|Restaurer|Ripristina|恢复备份|Восстановить|復元
+interval|Intervalo em dias|Interval in days|Intervalo en días|Intervall in Tagen|Intervalle en jours|Intervallo in giorni|间隔天数|Интервал в днях|間隔（日）
+keep|Cópias mantidas|Copies to keep|Copias guardadas|Anzahl Sicherungen|Copies à conserver|Copie da tenere|保留份数|Число копий|保存数
+error|Não foi possível concluir. Confira os dados e permissões.|Unable to complete. Check data and permissions.|Revise los datos y permisos.|Daten und Berechtigungen prüfen.|Vérifiez les données et autorisations.|Verifica dati e permessi.|请检查数据和权限。|Проверьте данные и разрешения.|データと権限を確認してください。
+confirm|Confirmar alteração?|Confirm change?|¿Confirmar cambio?|Änderung bestätigen?|Confirmer la modification ?|Confermare modifica?|确认更改？|Подтвердить изменение?|変更を確定しますか？
+detail|De onde vem o custo?|Cost breakdown|Desglose de costes|Kostenübersicht|Détail des coûts|Dettaglio costi|成本明细|Состав затрат|原価内訳
+hint|Use o preço pago por 1 kg. Ajustes aqui não alteram o perfil.|Use the price per kg. Changes here leave the profile intact.|Precio por kg. No cambia el perfil.|Preis pro kg. Profil bleibt unverändert.|Prix au kg. Profil inchangé.|Prezzo al kg. Profilo invariato.|每公斤价格，不修改配置。|Цена за кг. Профиль не меняется.|1kgの価格。プロファイルは変更されません。
+manual|Conte só o tempo de trabalho manual.|Count hands-on time only.|Solo trabajo manual.|Nur aktive Arbeitszeit.|Uniquement le travail manuel.|Solo tempo di lavoro manuale.|仅计算人工时间。|Только ручная работа.|手作業の時間のみ。
+rateHint|Inclua energia, manutenção e desgaste uma vez.|Include electricity, maintenance and wear once.|Incluya energía, mantenimiento y desgaste una vez.|Strom, Wartung und Verschleiß einmal einrechnen.|Inclure une fois énergie, entretien et usure.|Includere una volta energia, manutenzione e usura.|电费、维护和折旧只计一次。|Энергия, обслуживание и износ учитываются один раз.|電気・保守・消耗は一度だけ計上。
+lossHint|Sobras fora do G-code. Não some purga já contabilizada.|Waste outside G-code. Exclude purge already counted.|Pérdidas fuera del G-code. No repita la purga.|Abfall außerhalb des G-Codes. Spülung nicht doppelt zählen.|Pertes hors G-code. Ne pas doubler la purge.|Scarti fuori G-code. Non duplicare lo spurgo.|仅计G-code外损耗，勿重复冲刷。|Потери вне G-кода. Не дублируйте продувку.|Gコード外のロス。パージの重複に注意。
+auto|Automático|Automatic|Automático|Automatisch|Automatique|Automatico|自动|Авто|自動
+order|Pedido|Order|Pedido|Auftrag|Commande|Ordine|订单|Заказ|注文
+logo|Logotipo|Logo|Logotipo|Logo|Logo|Logo|标志|Логотип|ロゴ
+summary|Resumo do pedido|Order summary|Resumen del pedido|Bestellübersicht|Résumé de commande|Riepilogo ordine|订单摘要|Сводка заказа|注文概要
+pending|Alterações não salvas|Unsaved changes|Cambios sin guardar|Ungespeichert|Modifications non enregistrées|Modifiche non salvate|未保存更改|Не сохранено|未保存の変更
+empty|Nenhum orçamento encontrado|No quotes found|Sin presupuestos|Keine Angebote|Aucun devis|Nessun preventivo|没有报价|Нет предложений|見積なし
+copy|Copiar|Copy|Copiar|Kopieren|Copier|Copia|复制|Копировать|コピー
+profile|Perfil|Profile|Perfil|Profil|Profil|Profilo|配置|Профиль|プロファイル

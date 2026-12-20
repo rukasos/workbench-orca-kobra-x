@@ -1,6 +1,6 @@
 {
-    "version":  "1.6.14",
-    "sha256":  "b8684ed0c8f4edec30ed8632e23e43a5868f4637a13c443870e045cb5cfdfe05",
-    "updated_at":  "2026-12-18T01:36:19Z",
-    "notes":  "Dashboard dividers removed in light and dark themes"
+    "version":  "1.7.0",
+    "sha256":  "fd0650787292095adbab57807d52a2054f9807bc1d5fd936d71717f852317407",
+    "updated_at":  "2026-12-20T03:32:17Z",
+    "notes":  "Print pricing, PDF quotes, local quote history and ACE Pro controls"
 }

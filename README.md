@@ -1,11 +1,13 @@
 # Anycubic Cloud Workbench for OrcaSlicer 2.5+ (Kobra X)
 
 [![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20this%20project-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/rukasus)
-[![Version](https://img.shields.io/badge/Version-v1.6.14-009688?style=for-the-badge)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v1.7.0-009688?style=for-the-badge)](./CHANGELOG.md)
 [![OrcaSlicer](https://img.shields.io/badge/OrcaSlicer-2.5.0%2B-2563EB?style=for-the-badge)](https://github.com/SoftFever/OrcaSlicer)
 [![License: MIT](https://img.shields.io/badge/License-MIT-475569?style=for-the-badge)](./CHANGELOG.md)
 
 **Language / Idioma:** [English](#english) · [Português (BR)](#português-br)
+
+**1.7.0** — [Pricing module / Módulo de precificação](pricing/README.md)
 
 ---
 
@@ -30,6 +32,7 @@ Local plugin for **OrcaSlicer 2.5.0+** that integrates **Anycubic Kobra X** (and
 > Based on the open-source (MIT) backend `Bob-41/anycubic-plugin`, redesigned with a full workbench UI and multi-color workflow.
 
 ### Key Features
+- **Print pricing & PDF quotes** — [Pricing](pricing/README.md) reads sliced plates, calculates costs per finished product and shows profit at your chosen price. Export branded quotes and reopen them from local history.
 - **Live Telemetry & 29 Official Print Stages (MQTT):** Real-time nozzle/bed temperatures, progress, layers, remaining time, and continuous stage trail (heating, bed leveling, filament cut/retract/feed, purging, printing).
 - **Cloud Camera (WebRTC — Agora & AWS KVS):** Watch your printer remotely with live light toggle and fullscreen mode, without interfering with active prints.
 - **4-Channel ACE Pro Material Management:** Live color & material slots, active/in-job channel indicator, and quick channel editor.
@@ -87,6 +90,7 @@ Plugin local para **OrcaSlicer 2.5.0+** que integra a **Anycubic Kobra X** pela 
 > Baseado no backend open-source (MIT) `Bob-41/anycubic-plugin` v1.0.0, com camada de interface redesenhada em Português do Brasil.
 
 ### Principais Recursos
+- **Precificação e orçamentos em PDF** — O [precificador](pricing/README.md) lê as placas fatiadas, calcula o custo por produto pronto e mostra o lucro para o preço escolhido. Exporte propostas com sua marca e consulte o histórico local.
 - **Telemetria ao vivo e 29 etapas oficiais (MQTT):** temperaturas de bocal/mesa, progresso, camadas, tempo restante e trilha contínua das etapas (aquecendo, nivelamento, corte/retração/alimentação, purga, imprimindo).
 - **Câmera ao vivo (WebRTC — Agora e AWS KVS):** acompanhe a impressão remotamente com controle de luz e tela cheia, sem interferir na impressão.
 - **Gestão dos 4 canais ACE Pro:** cores e materiais em tempo real, destaque do canal em uso / na tarefa e editor rápido de cor/material.

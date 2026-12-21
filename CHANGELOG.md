@@ -1,7 +1,21 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.1** em `2026-12-21`).
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.1** (`2026-12-21`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.2** em `2026-12-21`).
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.2** (`2026-12-21`).
+
+---
+
+## [1.7.2] — 2026-12-21
+
+### English
+- **English default & first-run language picker:** New installs now default to English with automatic browser-language detection and a compact first-run 9-language picker modal. Existing users keep their saved language.
+- **Cloud Region selector (Global / China Mainland):** Added a region selector in the sign-in panel switching REST and MQTT endpoints between `cloud-universe.anycubic.com` / `mqtt-universe.anycubic.com` (`IS_CN=0`) and `cloud-universe.anycubic.cn` / `mqtt-universe.anycubic.cn` (`IS_CN=1`).
+- **Complete 9-language translation audit:** Added `[placeholder]` translation loop, translated the full sign-in panel (`#signinBlock`, including Region label and token guide), filled 109 missing `I18N_EXTRA` keys, replaced all hardcoded `Skip Objects` ternaries, translated all 37 static backend status/error messages across all 9 languages and updated `showNotice` + `localStorage` initialization for all 9 languages.
+
+### Português (BR)
+- **Inglês padrão e seletor inicial de idioma:** Novas instalações agora iniciam em inglês com detecção automática do idioma do sistema e um popup compacto na 1ª abertura com os 9 idiomas. Usuários antigos mantêm o idioma salvo.
+- **Seletor de Região da Nuvem (Global / China Mainland):** Adicionado seletor no painel de login alternando os endpoints REST e MQTT entre `cloud-universe.anycubic.com` / `mqtt-universe.anycubic.com` (`IS_CN=0`) e `cloud-universe.anycubic.cn` / `mqtt-universe.anycubic.cn` (`IS_CN=1`).
+- **Auditoria completa de traduções nos 9 idiomas:** Adicionado loop de tradução para `[placeholder]`, traduzido todo o painel de login (`#signinBlock`, incluindo label Região e ajuda manual), preenchidas 109 chaves faltantes em `I18N_EXTRA`, substituídos todos os ternários fixos do *Pular peças*, traduzidas todas as 37 mensagens estáticas de erro/status do backend nos 9 idiomas e ajustados `showNotice` e `localStorage` para todos os 9 idiomas.
 
 ---
 

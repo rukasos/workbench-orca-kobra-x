@@ -1,6 +1,6 @@
 {
-    "version":  "1.7.1",
-    "sha256":  "33a56528b263222309d0c3c4267ae1887a93a87b11e4a5ed1c09245fa58873fa",
-    "updated_at":  "2026-12-21T04:08:15Z",
-    "notes":  "v1.7.1: Fix SSL CERTIFICATE_VERIFY_FAILED on Windows 10 and macOS, plus ACE Pro / ACE 2 Pro detection, humidity display and 9-language dryer translations"
+    "version":  "1.7.2",
+    "sha256":  "7ced031c6413255df409b22de077a16e5369e8da4b0a57d931045f64dcc6878e",
+    "updated_at":  "2026-12-21T14:34:19Z",
+    "notes":  "v1.7.2: English default with first-run language picker, Global / China Mainland cloud region selector, and full 9-language translation audit across placeholders, sign-in panel, Skip Objects and backend messages"
 }

@@ -1,15 +1,27 @@
 (()=>{
 const main=document.querySelector('.main'),workspace=main.querySelector('.workspace-grid')
-const strip=document.createElement('div'),host=document.createElement('div')
-strip.style.cssText='display:flex;justify-content:flex-end;padding:5px 14px;background:var(--surface)'
+const host=document.createElement('div')
 const button=document.createElement('button')
+button.id='btnOpenPricing'
+button.type='button'
+const filesBtn=document.getElementById('btnOpenFiles')
+const devCards=filesBtn?filesBtn.closest('.dev-cards'):document.querySelector('.dev-cards')
 button.className='btn-sm primary'
-strip.append(button)
-main.insertBefore(strip,workspace);workspace.after(host)
+if(devCards){
+  button.style.cssText='width:100%;margin-top:6px;justify-content:center;display:flex;align-items:center;gap:6px;'
+  if(filesBtn&&filesBtn.parentElement===devCards)filesBtn.after(button)
+  else devCards.append(button)
+}else{
+  const strip=document.createElement('div')
+  strip.style.cssText='display:flex;justify-content:flex-end;padding:5px 14px;background:var(--surface)'
+  strip.append(button)
+  main.insertBefore(strip,workspace)
+}
+workspace.after(host)
 host.hidden=true
-const lang=()=>document.getElementById('langSelect').value||'pt'
+const lang=()=>document.getElementById('langSelect').value||(typeof currentLang==='string'&&currentLang)||'en'
 const dictionary=__DICTIONARY__
-const t=k=>(dictionary[lang()]||dictionary.pt)[k]||dictionary.pt[k]||k
+const t=k=>(dictionary[lang()]||dictionary.en||dictionary.pt)[k]||dictionary.pt[k]||k
 const css=__CSS__
 let seq=0
 const pending=new Map()
@@ -26,9 +38,24 @@ window.addEventListener('wb-pricing',e=>{
   if(m.event){host.priceEvent?.(m.session);return}
   pending.get(m.request)?.(m);pending.delete(m.request)
 })
-function title(){button.textContent=host.hidden?'▦ '+t('pricing'):'‹ '+t('back')}
+function title(){
+  const next=host.hidden?'▦ '+t('pricing'):'‹ '+t('back')
+  if(button.textContent!==next)button.textContent=next
+  const nextTitle=t('pricing')
+  if(button.title!==nextTitle)button.title=nextTitle
+}
 title()
-document.getElementById('langSelect').addEventListener('change',()=>{title();host.priceLang?.()})
+// The dashboard reapplies translations after every status update. Only redraw
+// the pricing form when the selected language actually changes.
+let lastPricingLang=lang()
+window._wbSyncPricingLang=()=>{
+  title()
+  const nextLang=lang()
+  if(nextLang===lastPricingLang)return
+  lastPricingLang=nextLang
+  host.priceLang?.()
+}
+document.getElementById('langSelect').addEventListener('change',window._wbSyncPricingLang)
 button.onclick=()=>{
   if(!host.hidden&&host.priceLeave?.()===false)return
   host.hidden=!host.hidden

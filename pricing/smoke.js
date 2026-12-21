@@ -15,13 +15,20 @@ window.orca={onMessage(fn){handler=fn},postMessage(m){
 window.addEventListener('load',async()=>{
  const wait=()=>new Promise(resolve=>setTimeout(resolve,300))
  try{
- const button=document.querySelector('.workspace-grid').previousElementSibling.querySelector('button')
+ const button=document.getElementById('btnOpenPricing')
+ if(!button||button.previousElementSibling?.id!=='btnOpenFiles')throw Error('sidebar placement')
  button.click();await wait()
  const root=document.querySelector('.workspace-grid').nextElementSibling.shadowRoot
  const click=(selector,i=0)=>root.querySelectorAll(selector)[i].click()
  const set=(e,val)=>{e.value=val;e.dispatchEvent(new Event('input',{bubbles:true}))}
  if(root.querySelector('section input').value)throw Error('old session')
- set(root.querySelector('section input'),'Old product')
+ const productInput=root.querySelector('section input')
+ set(productInput,'Old product')
+ productInput.focus();productInput.setSelectionRange(3,3)
+ for(let i=0;i<4;i++)window._wbSyncPricingLang()
+ if(root.activeElement!==productInput||!productInput.isConnected||productInput.selectionStart!==3||productInput.value!=='Old product')throw Error('same language sync drops input focus or caret')
+ await wait()
+ if(root.activeElement!==productInput||!productInput.isConnected)throw Error('async redraw drops input focus')
  handler(JSON.stringify({type:'pricing',event:'slice',session}));await wait()
  if(root.querySelector('section input').value!=='Old product')throw Error('same project')
  session='projectB';handler(JSON.stringify({type:'pricing',event:'slice',session}));await wait()

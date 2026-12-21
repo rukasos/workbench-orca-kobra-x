@@ -1,9 +1,14 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.2** em `2026-12-21`).
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.2** (`2026-12-21`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.3** em `2026-12-21`).
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.3** (`2026-12-21`).
 
 ---
+
+## [1.7.3] — 2026-12-21
+
+- PT-BR — Acesso ao precificador abaixo de Arquivos salvos, barra lateral compacta em janelas baixas e sincronização do idioma sem interromper a digitação.
+- EN — Pricing access below Saved Files, compact sidebar on short windows, and language synchronization without interrupting typing.
 
 ## [1.7.2] — 2026-12-21
 

@@ -1,6 +1,6 @@
 {
-    "version":  "1.7.4",
-    "sha256":  "ef9809ab01c0d4aee19d53ce537e45da72326a8c7b0aba716665fe353e3d0840",
-    "updated_at":  "2026-12-21T20:05:26Z",
-    "notes":  "v1.7.4: Fix ACE Pro / ACE 2 Pro start and stop drying via MQTT multiColorBox/setDry, fix live drying status refresh on MQTT reports without slots, and complete 9-language translation coverage for all 57 dynamic backend status/error messages and Start Print dialog"
+    "version":  "1.7.5",
+    "sha256":  "ec51e7e57994dc9c20d2f3d7c7d214912b3f07eeec2eb6ba0de03216b4ddc7b4",
+    "updated_at":  "2026-12-21T23:41:27Z",
+    "notes":  "v1.7.5: Remove legacy Desktop and Documents folder read permissions so the plugin only requests Downloads and AnycubicSlicerNext log access"
 }

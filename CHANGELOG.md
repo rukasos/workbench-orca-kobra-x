@@ -1,7 +1,17 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.4** em `2026-12-21`).
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.4** (`2026-12-21`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.5** em `2026-12-21`).
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.5** (`2026-12-21`).
+
+---
+
+## [1.7.5] — 2026-12-21
+
+### English
+- **Minimal filesystem permissions:** Removed legacy `~/Desktop` and `~/Documents` read permissions from `WATCH_ROOTS`. The plugin now requests read access only for `~/Downloads` (legacy `.gcode` fallback) and `AnycubicSlicerNext\log` (RS256 token auto-detection). All pricing data and PDF quotes continue stored inside OrcaSlicer's isolated plugin storage directory.
+
+### Português (BR)
+- **Permissões mínimas de sistema de arquivos:** Removidas as permissões legadas de leitura em `~/Desktop` e `~/Documents` de `WATCH_ROOTS`. O plugin agora solicita leitura apenas em `~/Downloads` (fallback legado de `.gcode`) e `AnycubicSlicerNext\log` (detecção automática de token RS256). Os dados e PDFs do precificador continuam salvos apenas no storage isolado do plugin no OrcaSlicer.
 
 ---
 

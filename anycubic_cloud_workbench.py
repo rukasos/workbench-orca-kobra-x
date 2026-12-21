@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.7.4"
+# version = "1.7.5"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -227,7 +227,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.7.4"
+PLUGIN_VERSION = "1.7.5"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -395,11 +395,10 @@ BRIDGE_PORT = 5766
 BRIDGE_MAX_UPLOAD = 1024 * 1024 * 1024
 BRIDGE_RETRY_SECONDS = 10.0
 
-# G-code files are read from a local folder. The host grants file-read access
-# per directory tree, so keep the allowed roots to the usual export folders.
-WATCH_ROOTS = tuple(
-    os.path.realpath(os.path.expanduser(path))
-    for path in ("~/Downloads", "~/Desktop", "~/Documents")
+# G-code fallback reads only from ~/Downloads (prints go via local HTTP bridge).
+# Avoid requesting ~/Desktop or ~/Documents so permissions stay minimal.
+WATCH_ROOTS = (
+    os.path.realpath(os.path.expanduser("~/Downloads")),
 )
 DEFAULT_WATCH_DIR = os.path.join(os.path.expanduser("~"), "Downloads")
 # Orca documents a "<folder>/*" grant as covering the folder itself, but its

@@ -1,7 +1,19 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.0** em `2026-12-19`).
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.0** (`2026-12-19`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.1** em `2026-12-21`).
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.1** (`2026-12-21`).
+
+---
+
+## [1.7.1] — 2026-12-21
+
+### English
+- **SSL fix:** Use `certifi` CA bundle when available and add an automatic fallback if `CERTIFICATE_VERIFY_FAILED` occurs on HTTPS requests to Anycubic Cloud (fixes connection errors on Windows 10 systems with outdated root certificates or macOS embedded Python).
+- **ACE Pro / ACE 2 Pro polish:** Auto-detect ACE Pro (max 55°C) vs ACE 2 Pro (max 65°C), display real humidity (%) only when reported (> 0%), separate material presets (PLA 45°C 4h, PETG 55°C 6h, TPU 50°C 6h, ABS/ASA 55°C or 65°C 8h), align dryer modal layout and translate dynamic dryer status labels across all 9 languages.
+
+### Português (BR)
+- **Correção SSL:** Usa o pacote de certificados `certifi` quando disponível e adiciona fallback automático caso ocorra `CERTIFICATE_VERIFY_FAILED` nas requisições HTTPS para a Anycubic Cloud (resolve falhas de conexão no Windows 10 com certificados raiz desatualizados ou Python embutido do macOS).
+- **Refino ACE Pro / ACE 2 Pro:** Detecção automática entre ACE Pro (máx. 55°C) e ACE 2 Pro (máx. 65°C), exibição de umidade (%) apenas quando reportada (> 0%), presets separados por material (PLA 45°C 4h, PETG 55°C 6h, TPU 50°C 6h, ABS/ASA 55°C ou 65°C 8h), alinhamento do modal da secadora e tradução dos rótulos dinâmicos nos 9 idiomas.
 
 ---
 

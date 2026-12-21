@@ -1,6 +1,6 @@
 {
-    "version":  "1.7.0",
-    "sha256":  "fd0650787292095adbab57807d52a2054f9807bc1d5fd936d71717f852317407",
-    "updated_at":  "2026-12-20T03:32:17Z",
-    "notes":  "Print pricing, PDF quotes, local quote history and ACE Pro controls"
+    "version":  "1.7.1",
+    "sha256":  "33a56528b263222309d0c3c4267ae1887a93a87b11e4a5ed1c09245fa58873fa",
+    "updated_at":  "2026-12-21T04:08:15Z",
+    "notes":  "v1.7.1: Fix SSL CERTIFICATE_VERIFY_FAILED on Windows 10 and macOS, plus ACE Pro / ACE 2 Pro detection, humidity display and 9-language dryer translations"
 }

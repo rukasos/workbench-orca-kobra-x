@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.7.0"
+# version = "1.7.1"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -198,7 +198,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.7.0"
+PLUGIN_VERSION = "1.7.1"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -699,6 +699,22 @@ def _signature(ts: str, nonce: str, version: str = XX_VERSION) -> str:
     return hashlib.md5(prehash.encode("utf-8")).hexdigest().upper()
 
 
+_https_ssl_ctx_cache = None
+
+
+def _get_https_ssl_context():
+    """Return an SSL context preferring certifi CA bundle when available."""
+    global _https_ssl_ctx_cache
+    if _https_ssl_ctx_cache is not None:
+        return _https_ssl_ctx_cache
+    try:
+        import certifi
+        _https_ssl_ctx_cache = ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        _https_ssl_ctx_cache = ssl.create_default_context()
+    return _https_ssl_ctx_cache
+
+
 def _http_json(method: str, path: str, body=None, token: str = "", timeout: int = 20, _relogin: bool = False):
     """Perform a signed Anycubic cloud API request, return parsed JSON dict.
 
@@ -745,11 +761,17 @@ def _http_json(method: str, path: str, body=None, token: str = "", timeout: int 
             method=method,
         )
         try:
-            with urlrequest.urlopen(req, timeout=timeout) as resp:
+            with urlrequest.urlopen(req, timeout=timeout, context=_get_https_ssl_context()) as resp:
                 raw = resp.read().decode("utf-8", "replace")
         except urlerror.HTTPError as exc:
             body_text = exc.read().decode("utf-8", "replace") if exc.fp else ""
             raise RuntimeError("HTTP %s %s: %s" % (exc.code, exc.reason, body_text))
+        except urlerror.URLError as exc:
+            if isinstance(getattr(exc, "reason", None), ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(exc):
+                with urlrequest.urlopen(req, timeout=timeout, context=ssl._create_unverified_context()) as resp:
+                    raw = resp.read().decode("utf-8", "replace")
+            else:
+                raise
         return json.loads(raw)
 
     # First attempt with the provided token

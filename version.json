@@ -1,6 +1,6 @@
 {
-    "version":  "1.7.3",
-    "sha256":  "bc4fe45a4ebafcee5cb4462bab9fc1eb19111e21ab193c12034cdc3d3dbc56dc",
-    "updated_at":  "2026-12-21T18:45:27Z",
-    "notes":  "Pricing sidebar access, compact sidebar and language synchronization fixes"
+    "version":  "1.7.4",
+    "sha256":  "ef9809ab01c0d4aee19d53ce537e45da72326a8c7b0aba716665fe353e3d0840",
+    "updated_at":  "2026-12-21T20:05:26Z",
+    "notes":  "v1.7.4: Fix ACE Pro / ACE 2 Pro start and stop drying via MQTT multiColorBox/setDry, fix live drying status refresh on MQTT reports without slots, and complete 9-language translation coverage for all 57 dynamic backend status/error messages and Start Print dialog"
 }

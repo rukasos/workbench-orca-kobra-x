@@ -1,7 +1,19 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.3** em `2026-12-21`).
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.3** (`2026-12-21`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.4** em `2026-12-21`).
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.4** (`2026-12-21`).
+
+---
+
+## [1.7.4] — 2026-12-21
+
+### English
+- **ACE Pro / ACE 2 Pro drying & live status fixes:** Publishes the official `multiColorBox/setDry` MQTT command (`status`, `target_temp`, `duration`, `remain_time: null`) via `STATE.mqtt_service` with REST fallback and triggers an immediate status refresh. Fixed MQTT `multiColorBox/report` merging so live drying status, temperature and humidity always update even when reports omit `slots`.
+- **Full dynamic 9-language translation coverage:** Added 61 dynamic regex rules covering all 57 backend `%s`/`%d` status and error pop-ups (dryer, channels, homing, motion, temperatures, speed, camera light, build plate/nozzle, calibration, AI/assistance, login and cloud errors) plus 9-language window title and printer status warnings in the `Start Print` dialog.
+
+### Português (BR)
+- **Correções da secadora ACE Pro / ACE 2 Pro e atualização ao vivo:** Passa a enviar o comando oficial MQTT `multiColorBox/setDry` (`status`, `target_temp`, `duration`, `remain_time: null`) via `STATE.mqtt_service` com fallback REST e atualização imediata de status. Corrigido o merge de `multiColorBox/report` para que status de secagem, temperatura e umidade atualizem em tempo real mesmo quando o evento MQTT não traz `slots`.
+- **Cobertura total de traduções dinâmicas nos 9 idiomas:** Adicionadas 61 regras dinâmicas cobrindo todas as 57 mensagens com `%s`/`%d` do backend (secadora, canais, movimento, temperaturas, velocidade, luz da câmera, placa/bico, calibração, IA/assistência, login e erros da nuvem) além de título e avisos de status de impressora nos 9 idiomas na janela `Iniciar impressão`.
 
 ---
 

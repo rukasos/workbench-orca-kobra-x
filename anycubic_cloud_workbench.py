@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.7.3"
+# version = "1.7.4"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -123,6 +123,7 @@ MQTT_PORT = 8883
 MQTT_SUB_TEMPLATE = "anycubic/anycubicCloud/v1/+/public/{machine_type}/{unionid}/#"
 MQTT_VIDEO_TEMPLATE = "anycubic/anycubicCloud/v1/web/printer/{machine_type}/{unionid}/video"
 MQTT_SKIP_TEMPLATE = "anycubic/anycubicCloud/v1/web/printer/{machine_type}/{unionid}/skip"
+MQTT_MCB_TEMPLATE = "anycubic/anycubicCloud/v1/web/printer/{machine_type}/{unionid}/multiColorBox"
 # paho-mqtt passes source_address=("", 0) to socket.create_connection even when
 # no bind address is configured, so the host's audit hook sees socket.bind.
 # A first connect can be blocked while the permission prompt is open; retry
@@ -226,7 +227,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.7.3"
+PLUGIN_VERSION = "1.7.4"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -3154,6 +3155,48 @@ class MqttService:
         rc = getattr(info, "rc", 0)
         if rc != 0:
             return False, "Could not publish skip query (rc=%s)." % rc
+        return True, msgid
+
+    def publish_mcb_dry(self, box_id, active=True, temp=45, duration=240):
+        """Send ACE Pro / ACE 2 Pro start/stop drying command via MQTT multiColorBox/setDry."""
+        with STATE.lock:
+            printer = dict(STATE.printer or {})
+            connected = STATE.mqtt_connected
+        client = self.client
+        if not self.running or not connected or client is None:
+            return False, "MQTT is not connected."
+        key = printer.get("key") or ""
+        if not key:
+            return False, "Select a printer first."
+        topic = MQTT_MCB_TEMPLATE.format(
+            machine_type=printer.get("machine_type", 20021), unionid=key)
+        msgid = str(uuid.uuid4())
+        payload = {
+            "type": "multiColorBox",
+            "action": "setDry",
+            "timestamp": int(_now() * 1000),
+            "msgid": msgid,
+            "data": {
+                "multi_color_box": [
+                    {
+                        "id": int(box_id),
+                        "drying_status": {
+                            "status": 1 if active else 0,
+                            "target_temp": int(temp) if active else 0,
+                            "duration": int(duration) if active else 0,
+                            "remain_time": None,
+                        },
+                    }
+                ]
+            },
+        }
+        try:
+            info = client.publish(topic, json.dumps(payload), qos=1)
+        except Exception as exc:
+            return False, "Could not publish drying command: %s" % exc
+        rc = getattr(info, "rc", 0)
+        if rc != 0:
+            return False, "Could not publish drying command (rc=%s)." % rc
         return True, msgid
 
     # ---- lifecycle ---------------------------------------------------------
@@ -6360,15 +6403,44 @@ def _extract_filaments(printer, slice_param, mqtt_mcb=None, print_payload=None,
         if str(_wb_last_started_slots.get("printer_id")) == str(printer.get("id")):
             printing_slots = list(_wb_last_started_slots.get("slots") or [])
 
-    # Check if live MQTT multiColorBox/report carries fresher box/slot entries WITH slots
-    mqtt_boxes = None
-    if isinstance(mqtt_mcb, dict):
-        cand_boxes = _find([mqtt_mcb], ["multi_color_box"])
-        if isinstance(cand_boxes, list) and cand_boxes:
-            if isinstance(cand_boxes[0], dict) and cand_boxes[0].get("slots"):
-                mqtt_boxes = cand_boxes
-
-    boxes = mqtt_boxes or printer.get("multi_color_box")
+    # Merge live MQTT multiColorBox/report over REST printer["multi_color_box"]
+    # so drying_status, temp, and humidity ALWAYS refresh in real time even when
+    # the MQTT report omits the slots array.
+    rest_boxes = printer.get("multi_color_box")
+    rest_boxes = list(rest_boxes) if isinstance(rest_boxes, list) else []
+    cand_boxes = _find([mqtt_mcb], ["multi_color_box"]) if isinstance(mqtt_mcb, dict) else None
+    mqtt_boxes_list = cand_boxes if isinstance(cand_boxes, list) and cand_boxes else []
+    if mqtt_boxes_list:
+        merged_boxes = [dict(b) if isinstance(b, dict) else {} for b in rest_boxes]
+        for m_idx, mb in enumerate(mqtt_boxes_list[:2]):
+            if not isinstance(mb, dict):
+                continue
+            mb_id = _as_int(mb.get("id"))
+            target_idx = None
+            if mb_id is not None:
+                for ri, rb in enumerate(merged_boxes):
+                    if _as_int(rb.get("id")) == mb_id:
+                        target_idx = ri
+                        break
+            if target_idx is None:
+                target_idx = m_idx
+            while len(merged_boxes) <= target_idx:
+                merged_boxes.append({})
+            cur_b = dict(merged_boxes[target_idx])
+            for mk, mv in mb.items():
+                if mk == "slots" and not mv:
+                    continue
+                if mk == "drying_status" and isinstance(mv, dict):
+                    old_ds = cur_b.get("drying_status") if isinstance(cur_b.get("drying_status"), dict) else {}
+                    merged_ds = dict(old_ds)
+                    merged_ds.update(mv)
+                    cur_b["drying_status"] = merged_ds
+                elif mv is not None:
+                    cur_b[mk] = mv
+            merged_boxes[target_idx] = cur_b
+        boxes = merged_boxes
+    else:
+        boxes = rest_boxes
     if isinstance(boxes, list) and boxes:
         raw_slots = []
         for b_idx, b_item in enumerate(boxes[:2]):
@@ -6923,6 +6995,7 @@ def wb_set_drying(box_index=0, active=True, temp=45, duration=240):
                 "status": 1,
                 "target_temp": temp_i,
                 "duration": dur_i,
+                "remain_time": None,
             }
         }
         ok_msg = "Secadora ACE Pro %d iniciada (%d°C, %d min)." % (box_index + 1, temp_i, dur_i)
@@ -6932,28 +7005,45 @@ def wb_set_drying(box_index=0, active=True, temp=45, duration=240):
                 "status": 0,
                 "target_temp": 0,
                 "duration": 0,
+                "remain_time": None,
             }
         }
         ok_msg = "Secadora ACE Pro %d desligada." % (box_index + 1)
 
-    # Try standard Anycubic Cloud drying order IDs for ACE Pro / ACE 2 Pro
-    last_err = "Comando de secagem rejeitado."
+    box_id = _get_box_id(box_index)
+    if box_id is None or box_id < 0:
+        box_id = box_index
+
+    sent_mqtt = False
+    mqtt_err = ""
+    with STATE.lock:
+        monitor = STATE.mqtt_service if STATE.mqtt_connected else None
+    if monitor is not None:
+        m_ok, m_res = monitor.publish_mcb_dry(box_id, active=active, temp=temp_i, duration=dur_i)
+        if m_ok:
+            sent_mqtt = True
+        else:
+            mqtt_err = str(m_res or "")
+
+    # Also attempt REST sendOrder (some firmwares listen on order_id 1210/1212;
+    # sending remain_time=None matches the official Anycubic multiColorBox/setDry schema).
+    sent_rest = False
+    rest_err = ""
     for oid in (1210, 1212):
         ok, msg = _send_box_order(oid, dry_payload, box_index=box_index)
         if ok:
-            with STATE.lock:
-                if isinstance(STATE.printer, dict):
-                    boxes = STATE.printer.get("multi_color_box")
-                    if isinstance(boxes, list) and box_index < len(boxes) and isinstance(boxes[box_index], dict):
-                        boxes[box_index]["drying_status"] = {
-                            "status": 1 if active else 0,
-                            "target_temp": temp_i if active else 0,
-                            "duration": dur_i if active else 0,
-                            "remain_time": dur_i if active else 0,
-                        }
-            return True, ok_msg
-        last_err = msg
-    return False, last_err
+            sent_rest = True
+            break
+        rest_err = str(msg or "")
+
+    if sent_mqtt or sent_rest:
+        # Request a fresh status snapshot from the printer shortly after
+        try:
+            _send_wb_order(1206, use_project=False)
+        except Exception:
+            pass
+        return True, ok_msg
+    return False, mqtt_err or rest_err or "Comando de secagem rejeitado."
 
 
 # ============================================================================
@@ -13756,6 +13846,628 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     if (_t0 && lang && lang !== "en" && I18N_EN_MSGS[_t0] && I18N_EN_MSGS[_t0][lang]) {
       return pt.replace(_t0, I18N_EN_MSGS[_t0][lang]);
     }
+    if (_t0 && lang) {
+    var _dynRules = [
+      [/^Secadora ACE Pro (\\d+) iniciada \\((\\d+)°C, (\\d+) min\\)\\.$/, {
+        en: "ACE Pro $1 dryer started ($2°C, $3 min).",
+        es: "Secador ACE Pro $1 iniciado ($2°C, $3 min).",
+        de: "ACE Pro $1 Trockner gestartet ($2°C, $3 Min.).",
+        fr: "Séchoir ACE Pro $1 démarré ($2°C, $3 min).",
+        it: "Essiccatore ACE Pro $1 avviato ($2°C, $3 min).",
+        zh: "ACE Pro $1 烘干已启动（$2°C，$3 分钟）。",
+        ru: "Сушилка ACE Pro $1 запущена ($2°C, $3 мин).",
+        ja: "ACE Pro $1 乾燥を開始しました（$2°C、$3 分）。"
+      }],
+      [/^Secadora ACE Pro (\\d+) desligada\\.$/, {
+        en: "ACE Pro $1 dryer stopped.",
+        es: "Secador ACE Pro $1 detenido.",
+        de: "ACE Pro $1 Trockner gestoppt.",
+        fr: "Séchoir ACE Pro $1 arrêté.",
+        it: "Essiccatore ACE Pro $1 fermato.",
+        zh: "ACE Pro $1 烘干已停止。",
+        ru: "Сушилка ACE Pro $1 остановлена.",
+        ja: "ACE Pro $1 乾燥を停止しました。"
+      }],
+      [/^Canal (\\d+) atualizado \\((.+)\\)\\.$/, {
+        en: "Channel $1 updated ($2).",
+        es: "Canal $1 actualizado ($2).",
+        de: "Kanal $1 aktualisiert ($2).",
+        fr: "Canal $1 mis à jour ($2).",
+        it: "Canale $1 aggiornato ($2).",
+        zh: "通道 $1 已更新（$2）。",
+        ru: "Канал $1 обновлён ($2).",
+        ja: "チャンネル $1 を更新しました（$2）。"
+      }],
+      [/^Home de (.+) enviado\\.$/, {
+        en: "Homing $1 sent.",
+        es: "Home de $1 enviado.",
+        de: "Homing $1 gesendet.",
+        fr: "Mise à l'origine $1 envoyée.",
+        it: "Home $1 inviato.",
+        zh: "已发送 $1 归零指令。",
+        ru: "Отправлен Home для $1.",
+        ja: "$1 のホーム復帰を送信しました。"
+      }],
+      [/^Movendo (.+?) ([+-]?\\d+) mm\\.$/, {
+        en: "Moving $1 $2 mm.",
+        es: "Moviendo $1 $2 mm.",
+        de: "Bewege $1 um $2 mm.",
+        fr: "Déplacement $1 de $2 mm.",
+        it: "Spostamento $1 di $2 mm.",
+        zh: "正在移动 $1 $2 mm。",
+        ru: "Перемещение $1 на $2 мм.",
+        ja: "$1 を $2 mm 移動中。"
+      }],
+      [/^Temperatura definida: (.+)\\.$/, {
+        en: "Temperature set: $1.",
+        es: "Temperatura ajustada: $1.",
+        de: "Temperatur gesetzt: $1.",
+        fr: "Température réglée : $1.",
+        it: "Temperatura impostata: $1.",
+        zh: "温度已设置：$1。",
+        ru: "Температура задана: $1.",
+        ja: "温度を設定しました: $1。"
+      }],
+      [/^Modo de velocidade: (.+)\\.$/, {
+        en: "Speed mode: $1.",
+        es: "Modo de velocidad: $1.",
+        de: "Geschwindigkeitsmodus: $1.",
+        fr: "Mode de vitesse : $1.",
+        it: "Modalità velocità: $1.",
+        zh: "速度模式：$1。",
+        ru: "Режим скорости: $1.",
+        ja: "速度モード: $1。"
+      }],
+      [/^Luz da câmera ligada\\.$/, {
+        en: "Camera light ON.",
+        es: "Luz de cámara encendida.",
+        de: "Kameralicht EIN.",
+        fr: "Lumière caméra ALLUMÉE.",
+        it: "Luce fotocamera ACCESA.",
+        zh: "摄像头灯光已开启。",
+        ru: "Подсветка камеры ВКЛ.",
+        ja: "カメラライト ON。"
+      }],
+      [/^Luz da câmera desligada\\.$/, {
+        en: "Camera light OFF.",
+        es: "Luz de cámara apagada.",
+        de: "Kameralicht AUS.",
+        fr: "Lumière caméra ÉTEINTE.",
+        it: "Luce fotocamera SPENTA.",
+        zh: "摄像头灯光已关闭。",
+        ru: "Подсветка камеры ВЫКЛ.",
+        ja: "カメラライト OFF。"
+      }],
+      [/^Comando rejeitado \\(código (.+)\\)$/, {
+        en: "Command rejected (code $1)",
+        es: "Comando rechazado (código $1)",
+        de: "Befehl abgelehnt (Code $1)",
+        fr: "Commande rejetée (code $1)",
+        it: "Comando rifiutato (codice $1)",
+        zh: "指令被拒绝（代码 $1）",
+        ru: "Команда отклонена (код $1)",
+        ja: "コマンドが拒否されました（コード $1）"
+      }],
+      [/^Erro ao enviar comando: (.+)$/, {
+        en: "Error sending command: $1",
+        es: "Error al enviar comando: $1",
+        de: "Fehler beim Senden des Befehls: $1",
+        fr: "Erreur d'envoi de commande : $1",
+        it: "Errore invio comando: $1",
+        zh: "发送指令失败：$1",
+        ru: "Ошибка отправки команды: $1",
+        ja: "コマンド送信エラー: $1"
+      }],
+      [/^Não foi possível destravar motores: (.+)$/, {
+        en: "Could not unlock steppers: $1",
+        es: "No se pudieron desbloquear los motores: $1",
+        de: "Motoren konnten nicht entsperrt werden: $1",
+        fr: "Impossible de déverrouiller les moteurs : $1",
+        it: "Impossibile sbloccare i motori: $1",
+        zh: "无法解锁电机：$1",
+        ru: "Не удалось разблокировать моторы: $1",
+        ja: "モーターのロックを解除できませんでした: $1"
+      }],
+      [/^Erro ao iniciar calibração: (.+)$/, {
+        en: "Failed to start calibration: $1",
+        es: "Error al iniciar calibración: $1",
+        de: "Kalibrierung konnte nicht gestartet werden: $1",
+        fr: "Échec du démarrage de la calibration : $1",
+        it: "Errore avvio calibrazione: $1",
+        zh: "启动校准失败：$1",
+        ru: "Ошибка запуска калибровки: $1",
+        ja: "キャリブレーション開始エラー: $1"
+      }],
+      [/^Calibração iniciada na Kobra X \\((\\d+) rotina\\(s\\)\\)\\.$/, {
+        en: "Calibration started ($1 routine(s)).",
+        es: "Calibración iniciada ($1 rutina(s)).",
+        de: "Kalibrierung gestartet ($1 Routine(n)).",
+        fr: "Calibration démarrée ($1 routine(s)).",
+        it: "Calibrazione avviata ($1 routine).",
+        zh: "校准已启动（$1 项）。",
+        ru: "Калибровка запущена ($1 процедур).",
+        ja: "キャリブレーションを開始しました（$1 項目）。"
+      }],
+      [/^Assistência salva localmente \\(nuvem: (.+)\\)\\.$/, {
+        en: "Print assistance saved locally (cloud: $1).",
+        es: "Asistencia guardada localmente (nube: $1).",
+        de: "Druckassistenz lokal gespeichert (Cloud: $1).",
+        fr: "Assistance enregistrée localement (cloud : $1).",
+        it: "Assistenza salvata in locale (cloud: $1).",
+        zh: "打印辅助已本地保存（云端：$1）。",
+        ru: "Помощник печати сохранён локально (облако: $1).",
+        ja: "印刷アシストをローカルに保存しました（クラウド: $1）。"
+      }],
+      [/^Detecção de IA salva para a próxima impressão \\(nuvem: (.+)\\)\\.$/, {
+        en: "AI detection saved for next print (cloud: $1).",
+        es: "Detección IA guardada para la próxima impresión (nube: $1).",
+        de: "KI-Erkennung für den nächsten Druck gespeichert (Cloud: $1).",
+        fr: "Détection IA enregistrée pour la prochaine impression (cloud : $1).",
+        it: "Rilevamento IA salvato per la prossima stampa (cloud: $1).",
+        zh: "AI 检测已保存至下次打印（云端：$1）。",
+        ru: "ИИ-детекция сохранена для следующей печати (облако: $1).",
+        ja: "AI 検出を次回の印刷用に保存しました（クラウド: $1）。"
+      }],
+      [/^Impressão iniciada em (.+)\\.$/, {
+        en: "Print started on $1.",
+        es: "Impresión iniciada en $1.",
+        de: "Druck gestartet auf $1.",
+        fr: "Impression démarrée sur $1.",
+        it: "Stampa avviata su $1.",
+        zh: "已在 $1 上开始打印。",
+        ru: "Печать запущена на $1.",
+        ja: "$1 で印刷を開始しました。"
+      }],
+      [/^A print is already in progress on (.+)\\. This plugin will not interrupt it\\.$/, {
+        pt: "Já existe uma impressão em andamento em $1. O plugin não vai interrompê-la.",
+        es: "Ya hay una impresión en curso en $1. El plugin no la interrumpirá.",
+        de: "Auf $1 läuft bereits ein Druck. Das Plugin unterbricht ihn nicht.",
+        fr: "Une impression est déjà en cours sur $1. Le plugin ne l'interrompra pas.",
+        it: "Una stampa è già in corso su $1. Il plugin non la interromperà.",
+        zh: "$1 上已有打印任务进行中，插件不会中断它。",
+        ru: "На $1 уже идёт печать. Плагин не будет её прерывать.",
+        ja: "$1 で印刷が進行中です。プラグインは中断しません。"
+      }],
+      [/^Start print request failed: (.+)$/, {
+        pt: "Falha ao iniciar impressão: $1",
+        es: "Error al iniciar la impresión: $1",
+        de: "Druckstart fehlgeschlagen: $1",
+        fr: "Échec du démarrage de l'impression : $1",
+        it: "Avvio stampa fallito: $1",
+        zh: "开始打印请求失败：$1",
+        ru: "Ошибка запуска печати: $1",
+        ja: "印刷開始リクエストに失敗しました: $1"
+      }],
+      [/^The printer rejected the print request: (.+)$/, {
+        pt: "A impressora rejeitou a solicitação de impressão: $1",
+        es: "La impresora rechazó la solicitud de impresión: $1",
+        de: "Der Drucker hat die Druckanfrage abgelehnt: $1",
+        fr: "L'imprimante a rejeté la demande d'impression : $1",
+        it: "La stampante ha rifiutato la richiesta di stampa: $1",
+        zh: "打印机拒绝了打印请求：$1",
+        ru: "Принтер отклонил запрос на печать: $1",
+        ja: "プリンターが印刷リクエストを拒否しました: $1"
+      }],
+      [/^Login request failed: (.+)$/, {
+        pt: "Falha na requisição de login: $1",
+        es: "Error en la solicitud de inicio de sesión: $1",
+        de: "Anmeldeanfrage fehlgeschlagen: $1",
+        fr: "Échec de la requête de connexion : $1",
+        it: "Richiesta di accesso fallita: $1",
+        zh: "登录请求失败：$1",
+        ru: "Ошибка запроса входа: $1",
+        ja: "ログインリクエストに失敗しました: $1"
+      }],
+      [/^Login rejected \\(code (.+)\\): (.+)$/, {
+        pt: "Login rejeitado (código $1): $2",
+        es: "Inicio de sesión rechazado (código $1): $2",
+        de: "Anmeldung abgelehnt (Code $1): $2",
+        fr: "Connexion rejetée (code $1) : $2",
+        it: "Accesso rifiutato (codice $1): $2",
+        zh: "登录被拒绝（代码 $1）：$2",
+        ru: "Вход отклонён (код $1): $2",
+        ja: "ログインが拒否されました（コード $1）: $2"
+      }],
+      [/^Signed in as (.+)$/, {
+        pt: "Conectado como $1",
+        es: "Conectado como $1",
+        de: "Angemeldet als $1",
+        fr: "Connecté en tant que $1",
+        it: "Connesso come $1",
+        zh: "已登录为 $1",
+        ru: "Вход выполнен как $1",
+        ja: "$1 としてサインインしました"
+      }],
+      [/^Could not check the printer: (.+)$/, {
+        pt: "Não foi possível verificar a impressora: $1",
+        es: "No se pudo comprobar la impresora: $1",
+        de: "Drucker konnte nicht geprüft werden: $1",
+        fr: "Impossible de vérifier l'imprimante : $1",
+        it: "Impossibile verificare la stampante: $1",
+        zh: "无法检查打印机：$1",
+        ru: "Не удалось проверить принтер: $1",
+        ja: "プリンターを確認できませんでした: $1"
+      }],
+      [/^Could not check printers: (.+)$/, {
+        pt: "Não foi possível verificar as impressoras: $1",
+        es: "No se pudieron comprobar las impresoras: $1",
+        de: "Drucker konnten nicht geprüft werden: $1",
+        fr: "Impossible de vérifier les imprimantes : $1",
+        it: "Impossibile verificare le stampanti: $1",
+        zh: "无法检查打印机列表：$1",
+        ru: "Не удалось проверить список принтеров: $1",
+        ja: "プリンター一覧を確認できませんでした: $1"
+      }],
+      [/^Could not check the current job: (.+)$/, {
+        pt: "Não foi possível verificar o trabalho atual: $1",
+        es: "No se pudo comprobar el trabajo actual: $1",
+        de: "Aktueller Druckauftrag konnte nicht geprüft werden: $1",
+        fr: "Impossible de vérifier la tâche en cours : $1",
+        it: "Impossibile verificare il lavoro corrente: $1",
+        zh: "无法检查当前任务：$1",
+        ru: "Не удалось проверить текущее задание: $1",
+        ja: "現在のジョブを確認できませんでした: $1"
+      }],
+      [/^(\\d+) arquivo\\(s\\) encontrado\\(s\\) \\((.+)\\)\\.$/, {
+        en: "$1 file(s) found ($2).",
+        es: "$1 archivo(s) encontrado(s) ($2).",
+        de: "$1 Datei(en) gefunden ($2).",
+        fr: "$1 fichier(s) trouvé(s) ($2).",
+        it: "$1 file trovato/i ($2).",
+        zh: "找到 $1 个文件（$2）。",
+        ru: "Найдено файлов: $1 ($2).",
+        ja: "$1 件のファイルが見つかりました（$2）。"
+      }],
+      [/^(\\d+) arquivo\\(s\\) na Nuvem Anycubic\\.$/, {
+        en: "$1 file(s) in Anycubic Cloud.",
+        es: "$1 archivo(s) en Anycubic Cloud.",
+        de: "$1 Datei(en) in Anycubic Cloud.",
+        fr: "$1 fichier(s) dans Anycubic Cloud.",
+        it: "$1 file su Anycubic Cloud.",
+        zh: "Anycubic 云端共有 $1 个文件。",
+        ru: "Файлов в Anycubic Cloud: $1.",
+        ja: "Anycubic Cloud に $1 件のファイルがあります。"
+      }],
+      [/^Arquivo excluído: (.+)$/, {
+        en: "File deleted: $1",
+        es: "Archivo eliminado: $1",
+        de: "Datei gelöscht: $1",
+        fr: "Fichier supprimé : $1",
+        it: "File eliminato: $1",
+        zh: "已删除文件：$1",
+        ru: "Файл удалён: $1",
+        ja: "ファイルを削除しました: $1"
+      }],
+      [/^Arquivo removido da Nuvem Anycubic: (.+)$/, {
+        en: "File removed from Anycubic Cloud: $1",
+        es: "Archivo eliminado de Anycubic Cloud: $1",
+        de: "Datei aus Anycubic Cloud entfernt: $1",
+        fr: "Fichier supprimé d'Anycubic Cloud : $1",
+        it: "File rimosso da Anycubic Cloud: $1",
+        zh: "已从 Anycubic 云端删除：$1",
+        ru: "Файл удалён из Anycubic Cloud: $1",
+        ja: "Anycubic Cloud から削除しました: $1"
+      }],
+      [/^Já existe uma impressão em andamento em (.+)\\.$/, {
+        en: "A print is already running on $1.",
+        es: "Ya hay una impresión en curso en $1.",
+        de: "Auf $1 läuft bereits ein Druck.",
+        fr: "Une impression est déjà en cours sur $1.",
+        it: "Una stampa è già in corso su $1.",
+        zh: "$1 上已有打印任务正在进行。",
+        ru: "На $1 уже идёт печать.",
+        ja: "$1 で印刷が進行中です。"
+      }],
+      [/^Impressão iniciada em (.+?): (.+)$/, {
+        en: "Print started on $1: $2",
+        es: "Impresión iniciada en $1: $2",
+        de: "Druck gestartet auf $1: $2",
+        fr: "Impression démarrée sur $1 : $2",
+        it: "Stampa avviata su $1: $2",
+        zh: "已在 $1 上开始打印：$2",
+        ru: "Печать запущена на $1: $2",
+        ja: "$1 で印刷を開始しました: $2"
+      }],
+      [/^A Anycubic Cloud recusou a impressão: (.+)$/, {
+        en: "Anycubic Cloud rejected the print: $1",
+        es: "Anycubic Cloud rechazó la impresión: $1",
+        de: "Anycubic Cloud hat den Druck abgelehnt: $1",
+        fr: "Anycubic Cloud a refusé l'impression : $1",
+        it: "Anycubic Cloud ha rifiutato la stampa: $1",
+        zh: "Anycubic 云端拒绝了打印：$1",
+        ru: "Anycubic Cloud отклонило печать: $1",
+        ja: "Anycubic Cloud が印刷を拒否しました: $1"
+      }],
+      [/^A impressora rejeitou o comando \\((.+?)\\): (.+)$/, {
+        en: "Printer rejected command ($1): $2",
+        es: "La impresora rechazó el comando ($1): $2",
+        de: "Drucker lehnte Befehl ab ($1): $2",
+        fr: "L'imprimante a rejeté la commande ($1) : $2",
+        it: "La stampante ha rifiutato il comando ($1): $2",
+        zh: "打印机拒绝了指令（$1）：$2",
+        ru: "Принтер отклонил команду ($1): $2",
+        ja: "プリンターがコマンドを拒否しました（$1）: $2"
+      }],
+      [/^Anycubic Cloud recusou o comando: (.+)$/, {
+        en: "Anycubic Cloud rejected the command: $1",
+        es: "Anycubic Cloud rechazó el comando: $1",
+        de: "Anycubic Cloud hat den Befehl abgelehnt: $1",
+        fr: "Anycubic Cloud a refusé la commande : $1",
+        it: "Anycubic Cloud ha rifiutato il comando: $1",
+        zh: "Anycubic 云端拒绝了指令：$1",
+        ru: "Anycubic Cloud отклонило команду: $1",
+        ja: "Anycubic Cloud がコマンドを拒否しました: $1"
+      }],
+      [/^Erro ao excluir da nuvem: (.+)$/, {
+        en: "Error deleting from cloud: $1",
+        es: "Error al eliminar de la nube: $1",
+        de: "Fehler beim Löschen aus der Cloud: $1",
+        fr: "Erreur de suppression du cloud : $1",
+        it: "Errore eliminazione dal cloud: $1",
+        zh: "从云端删除出错：$1",
+        ru: "Ошибка удаления из облака: $1",
+        ja: "クラウドからの削除エラー: $1"
+      }],
+      [/^Falha ao excluir da nuvem: (.+)$/, {
+        en: "Failed to delete from cloud: $1",
+        es: "Error al eliminar de la nube: $1",
+        de: "Löschen aus der Cloud fehlgeschlagen: $1",
+        fr: "Échec de suppression du cloud : $1",
+        it: "Eliminazione dal cloud fallita: $1",
+        zh: "从云端删除失败：$1",
+        ru: "Не удалось удалить из облака: $1",
+        ja: "クラウドからの削除に失敗しました: $1"
+      }],
+      [/^Erro ao listar arquivos da nuvem: (.+)$/, {
+        en: "Error listing cloud files: $1",
+        es: "Error al listar archivos de la nube: $1",
+        de: "Fehler beim Auflisten der Cloud-Dateien: $1",
+        fr: "Erreur lors du listage des fichiers cloud : $1",
+        it: "Errore elenco file cloud: $1",
+        zh: "获取云端文件列表出错：$1",
+        ru: "Ошибка получения списка облачных файлов: $1",
+        ja: "クラウドファイルの一覧取得エラー: $1"
+      }],
+      [/^Falha ao enviar comando de impressão: (.+)$/, {
+        en: "Failed to send print command: $1",
+        es: "Error al enviar comando de impresión: $1",
+        de: "Druckbefehl konnte nicht gesendet werden: $1",
+        fr: "Échec d'envoi de la commande d'impression : $1",
+        it: "Invio comando di stampa fallito: $1",
+        zh: "发送打印指令失败：$1",
+        ru: "Не удалось отправить команду печати: $1",
+        ja: "印刷コマンドの送信に失敗しました: $1"
+      }],
+      [/^Falha ao enviar comando para pular peças: (.+)$/, {
+        en: "Failed to send skip-objects command: $1",
+        es: "Error al enviar comando para omitir piezas: $1",
+        de: "Befehl zum Überspringen fehlgeschlagen: $1",
+        fr: "Échec d'envoi de la commande d'omission : $1",
+        it: "Invio comando salta pezzi fallito: $1",
+        zh: "发送跳过模型指令失败：$1",
+        ru: "Не удалось отправить команду пропуска деталей: $1",
+        ja: "オブジェクトスキップコマンドの送信に失敗しました: $1"
+      }],
+      [/^Não foi possível verificar a impressora: (.+)$/, {
+        en: "Could not check the printer: $1",
+        es: "No se pudo comprobar la impresora: $1",
+        de: "Drucker konnte nicht geprüft werden: $1",
+        fr: "Impossible de vérifier l'imprimante : $1",
+        it: "Impossibile verificare la stampante: $1",
+        zh: "无法检查打印机：$1",
+        ru: "Не удалось проверить принтер: $1",
+        ja: "プリンターを確認できませんでした: $1"
+      }],
+      [/^Placa (.+?) aplicada na Kobra X — Auto Leveling marcado para a próxima impressão\\.$/, {
+        en: "Build plate $1 applied — Auto Leveling enabled for next print.",
+        es: "Placa $1 aplicada — Auto Leveling activado para la próxima impresión.",
+        de: "Bauplatte $1 angewendet — Auto-Leveling für nächsten Druck aktiviert.",
+        fr: "Plateau $1 appliqué — Auto Leveling activé pour la prochaine impression.",
+        it: "Piatto $1 applicato — Auto Leveling attivo per la prossima stampa.",
+        zh: "已应用打印板 $1 —— 已预约下次打印自动调平。",
+        ru: "Пластина $1 применена — автоуровень включён для следующей печати.",
+        ja: "プレート $1 を適用しました — 次回印刷時に自動レベリングを実行します。"
+      }],
+      [/^Placa (.+?) aplicada na Kobra X\\.$/, {
+        en: "Build plate $1 applied.",
+        es: "Placa $1 aplicada.",
+        de: "Bauplatte $1 angewendet.",
+        fr: "Plateau $1 appliqué.",
+        it: "Piatto $1 applicato.",
+        zh: "已应用打印板 $1。",
+        ru: "Пластина $1 применена.",
+        ja: "プレート $1 を適用しました。"
+      }],
+      [/^Placa alterada para (.+?) e Auto Leveling iniciado na Kobra X!$/, {
+        en: "Build plate changed to $1 and Auto Leveling started!",
+        es: "¡Placa cambiada a $1 y Auto Leveling iniciado!",
+        de: "Bauplatte auf $1 geändert und Auto-Leveling gestartet!",
+        fr: "Plateau changé en $1 et Auto Leveling démarré !",
+        it: "Piatto cambiato in $1 e Auto Leveling avviato!",
+        zh: "打印板已更改为 $1 并已启动自动调平！",
+        ru: "Пластина изменена на $1, автоуровень запущен!",
+        ja: "プレートを $1 に変更し、自動レベリングを開始しました！"
+      }],
+      [/^Placa alterada para (.+?) — Auto Leveling ativado para a próxima impressão\\.$/, {
+        en: "Build plate changed to $1 — Auto Leveling enabled for next print.",
+        es: "Placa cambiada a $1 — Auto Leveling activado para la próxima impresión.",
+        de: "Bauplatte auf $1 geändert — Auto-Leveling für nächsten Druck aktiviert.",
+        fr: "Plateau changé en $1 — Auto Leveling activé pour la prochaine impression.",
+        it: "Piatto cambiato in $1 — Auto Leveling attivo per la prossima stampa.",
+        zh: "打印板已更改为 $1 —— 下次打印将自动调平。",
+        ru: "Пластина изменена на $1 — автоуровень включён для следующей печати.",
+        ja: "プレートを $1 に変更しました — 次回印刷時に自動レベリングを有効化します。"
+      }],
+      [/^Placa salva localmente: (.+?) \\(nuvem: (.+)\\)\\.$/, {
+        en: "Build plate saved locally: $1 (cloud: $2).",
+        es: "Placa guardada localmente: $1 (nube: $2).",
+        de: "Bauplatte lokal gespeichert: $1 (Cloud: $2).",
+        fr: "Plateau enregistré localement : $1 (cloud : $2).",
+        it: "Piatto salvato in locale: $1 (cloud: $2).",
+        zh: "打印板已本地保存：$1（云端：$2）。",
+        ru: "Пластина сохранена локально: $1 (облако: $2).",
+        ja: "プレートをローカルに保存しました: $1（クラウド: $2）。"
+      }],
+      [/^Bico atualizado na Kobra X: (.+)\\.$/, {
+        en: "Nozzle updated: $1.",
+        es: "Boquilla actualizada: $1.",
+        de: "Düse aktualisiert: $1.",
+        fr: "Buse mise à jour : $1.",
+        it: "Ugello aggiornato: $1.",
+        zh: "喷嘴已更新：$1。",
+        ru: "Сопло обновлено: $1.",
+        ja: "ノズルを更新しました: $1。"
+      }],
+      [/^Bico salvo localmente: (.+?) \\(nuvem: (.+)\\)\\.$/, {
+        en: "Nozzle saved locally: $1 (cloud: $2).",
+        es: "Boquilla guardada localmente: $1 (nube: $2).",
+        de: "Düse lokal gespeichert: $1 (Cloud: $2).",
+        fr: "Buse enregistrée localement : $1 (cloud : $2).",
+        it: "Ugello salvato in locale: $1 (cloud: $2).",
+        zh: "喷嘴已本地保存：$1（云端：$2）。",
+        ru: "Сопло сохранено локально: $1 (облако: $2).",
+        ja: "ノズルをローカルに保存しました: $1（クラウド: $2）。"
+      }],
+      [/^Ventoinha ajustada para (\\d+)%\\.$/, {
+        en: "Fan set to $1%.",
+        es: "Ventilador ajustado al $1%.",
+        de: "Lüfter auf $1% gesetzt.",
+        fr: "Ventilateur réglé sur $1%.",
+        it: "Ventola impostata al $1%.",
+        zh: "风扇转速已设为 $1%。",
+        ru: "Вентилятор установлен на $1%.",
+        ja: "ファンを $1% に設定しました。"
+      }],
+      [/^Peça\\(s\\) pulada\\(s\\): (\\d+)$/, {
+        en: "Skipped object(s): $1",
+        es: "Pieza(s) omitida(s): $1",
+        de: "Übersprungene Objekt(e): $1",
+        fr: "Pièce(s) ignorée(s) : $1",
+        it: "Pezzo/i saltato/i: $1",
+        zh: "已跳过模型：$1 个",
+        ru: "Пропущено деталей: $1",
+        ja: "スキップしたオブジェクト: $1"
+      }],
+      [/^(.+?) falhou: (.+)$/, {
+        en: "$1 failed: $2",
+        es: "$1 falló: $2",
+        de: "$1 fehlgeschlagen: $2",
+        fr: "$1 a échoué : $2",
+        it: "$1 fallito: $2",
+        zh: "$1 失败：$2",
+        ru: "Ошибка ($1): $2",
+        ja: "$1 に失敗しました: $2"
+      }],
+      [/^Could not close the camera: (.+)$/, {
+        pt: "Não foi possível fechar a câmera: $1",
+        es: "No se pudo cerrar la cámara: $1",
+        de: "Kamera konnte nicht geschlossen werden: $1",
+        fr: "Impossible de fermer la caméra : $1",
+        it: "Impossibile chiudere la fotocamera: $1",
+        zh: "无法关闭摄像头：$1",
+        ru: "Не удалось закрыть камеру: $1",
+        ja: "カメラを閉じられませんでした: $1"
+      }],
+      [/^Could not load printers: (.+)$/, {
+        pt: "Não foi possível carregar impressoras: $1",
+        es: "No se pudieron cargar las impresoras: $1",
+        de: "Drucker konnten nicht geladen werden: $1",
+        fr: "Impossible de charger les imprimantes : $1",
+        it: "Impossibile caricare le stampanti: $1",
+        zh: "无法加载打印机：$1",
+        ru: "Не удалось загрузить принтеры: $1",
+        ja: "プリンターを読み込めませんでした: $1"
+      }],
+      [/^Could not publish drying command \\(rc=(.+)\\)\\.$/, {
+        pt: "Não foi possível enviar comando de secagem (rc=$1).",
+        es: "No se pudo enviar el comando de secado (rc=$1).",
+        de: "Trocknungsbefehl konnte nicht gesendet werden (rc=$1).",
+        fr: "Impossible d'envoyer la commande de séchage (rc=$1).",
+        it: "Impossibile inviare il comando di essiccazione (rc=$1).",
+        zh: "无法发送烘干指令（rc=$1）。",
+        ru: "Не удалось отправить команду сушки (rc=$1).",
+        ja: "乾燥コマンドを送信できませんでした（rc=$1）。"
+      }],
+      [/^Could not publish drying command: (.+)$/, {
+        pt: "Não foi possível enviar comando de secagem: $1",
+        es: "No se pudo enviar el comando de secado: $1",
+        de: "Trocknungsbefehl konnte nicht gesendet werden: $1",
+        fr: "Impossible d'envoyer la commande de séchage : $1",
+        it: "Impossibile inviare il comando di essiccazione: $1",
+        zh: "无法发送烘干指令：$1",
+        ru: "Не удалось отправить команду сушки: $1",
+        ja: "乾燥コマンドを送信できませんでした: $1"
+      }],
+      [/^Could not publish skip query \\(rc=(.+)\\)\\.$/, {
+        pt: "Não foi possível consultar peças puladas (rc=$1).",
+        es: "No se pudo consultar piezas omitidas (rc=$1).",
+        de: "Übersprungene Objekte konnten nicht abgefragt werden (rc=$1).",
+        fr: "Impossible d'interroger les pièces ignorées (rc=$1).",
+        it: "Impossibile interrogare i pezzi saltati (rc=$1).",
+        zh: "无法查询跳过的模型（rc=$1）。",
+        ru: "Не удалось запросить пропущенные детали (rc=$1).",
+        ja: "スキップ対象を照会できませんでした（rc=$1）。"
+      }],
+      [/^Could not publish skip query: (.+)$/, {
+        pt: "Não foi possível consultar peças puladas: $1",
+        es: "No se pudo consultar piezas omitidas: $1",
+        de: "Übersprungene Objekte konnten nicht abgefragt werden: $1",
+        fr: "Impossible d'interroger les pièces ignorées : $1",
+        it: "Impossibile interrogare i pezzi saltati: $1",
+        zh: "无法查询跳过的模型：$1",
+        ru: "Не удалось запросить пропущенные детали: $1",
+        ja: "スキップ対象を照会できませんでした: $1"
+      }],
+      [/^Could not publish (.+?) \\(rc=(.+)\\)\\.$/, {
+        pt: "Não foi possível enviar $1 (rc=$2).",
+        es: "No se pudo enviar $1 (rc=$2).",
+        de: "$1 konnte nicht gesendet werden (rc=$2).",
+        fr: "Impossible d'envoyer $1 (rc=$2).",
+        it: "Impossibile inviare $1 (rc=$2).",
+        zh: "无法发送 $1（rc=$2）。",
+        ru: "Не удалось отправить $1 (rc=$2).",
+        ja: "$1 を送信できませんでした（rc=$2）。"
+      }],
+      [/^Could not publish (.+?): (.+)$/, {
+        pt: "Não foi possível enviar $1: $2",
+        es: "No se pudo enviar $1: $2",
+        de: "$1 konnte nicht gesendet werden: $2",
+        fr: "Impossible d'envoyer $1 : $2",
+        it: "Impossibile inviare $1: $2",
+        zh: "无法发送 $1：$2",
+        ru: "Не удалось отправить $1: $2",
+        ja: "$1 を送信できませんでした: $2"
+      }],
+      [/^Unknown camera action: (.+)$/, {
+        pt: "Ação de câmera desconhecida: $1",
+        es: "Acción de cámara desconocida: $1",
+        de: "Unbekannte Kameraaktion: $1",
+        fr: "Action caméra inconnue : $1",
+        it: "Azione fotocamera sconosciuta: $1",
+        zh: "未知摄像头操作：$1",
+        ru: "Неизвестное действие камеры: $1",
+        ja: "不明なカメラ操作: $1"
+      }],
+      [/^Unknown print control: (.+)$/, {
+        pt: "Controle de impressão desconhecido: $1",
+        es: "Control de impresión desconocido: $1",
+        de: "Unbekannter Druckbefehl: $1",
+        fr: "Commande d'impression inconnue : $1",
+        it: "Comando di stampa sconosciuto: $1",
+        zh: "未知打印控制指令：$1",
+        ru: "Неизвестная команда печати: $1",
+        ja: "不明な印刷操作: $1"
+      }]
+    ];
+    for (var _di = 0; _di < _dynRules.length; _di++) {
+      var _dr = _dynRules[_di];
+      if (_dr[0].test(_t0)) {
+        var _tpl = _dr[1][lang];
+        if (_tpl) return pt.replace(_t0, _t0.replace(_dr[0], _tpl));
+        break;
+      }
+    }
+    }
     if (!lang || lang === "pt") return pt;
     var trimmed = pt.trim();
     if (!trimmed) return pt;
@@ -14786,7 +15498,17 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
   if (document.getElementById("chkSaveCloud")) document.getElementById("chkSaveCloud").checked = !!prefs.save_to_cloud;
 
   if (isEn) {
-    document.title = "Start Print — Anycubic Cloud";
+    var spTitles = {
+      en: "Start Print — Anycubic Cloud",
+      es: "Iniciar impresión — Anycubic Cloud",
+      de: "Druck starten — Anycubic Cloud",
+      fr: "Démarrer l'impression — Anycubic Cloud",
+      it: "Avvia stampa — Anycubic Cloud",
+      zh: "开始打印 — Anycubic Cloud",
+      ru: "Начать печать — Anycubic Cloud",
+      ja: "印刷開始 — Anycubic Cloud"
+    };
+    document.title = spTitles[spLang] || spTitles.en;
     var spMap = {
       "Tarefa de impressão:": "Print task:",
       "Sem miniatura 3D no G-code": "No 3D thumbnail in G-code",
@@ -14820,11 +15542,30 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
         } else if (/^Canal\\s+\\d+\\s+—\\s+/.test(tr)) {
           n.nodeValue = v.replace(tr, tr.replace(/^Canal\\s+/, chWord + " ").replace(/—\\s+Vazio$/, "— " + emptyWord));
         } else if (tr.indexOf(" (Imprimindo)") >= 0) {
-          n.nodeValue = v.replace(" (Imprimindo)", " (Printing)");
+          var prTag = ({es:" (Imprimiendo)",de:" (Druckt)",fr:" (Impression)",it:" (In stampa)",zh:" (打印中)",ru:" (Печать)",ja:" (印刷中)"})[spLang] || " (Printing)";
+          n.nodeValue = v.replace(" (Imprimindo)", prTag);
         } else if (tr.indexOf("está offline na Anycubic Cloud") >= 0) {
-          n.nodeValue = "This printer is offline on Anycubic Cloud. Select another available printer.";
+          var offMsg = ({
+            es: "Esta impresora está sin conexión en Anycubic Cloud. Selecciona otra impresora disponible.",
+            de: "Dieser Drucker ist in Anycubic Cloud offline. Wähle einen anderen verfügbaren Drucker.",
+            fr: "Cette imprimante est hors ligne sur Anycubic Cloud. Sélectionnez une autre imprimante disponible.",
+            it: "Questa stampante è offline su Anycubic Cloud. Seleziona un'altra stampante disponibile.",
+            zh: "此打印机在 Anycubic 云端离线，请选择其他可用打印机。",
+            ru: "Этот принтер оффлайн в Anycubic Cloud. Выберите другой доступный принтер.",
+            ja: "このプリンターは Anycubic Cloud 上でオフラインです。別の利用可能なプリンターを選択してください。"
+          })[spLang] || "This printer is offline on Anycubic Cloud. Select another available printer.";
+          n.nodeValue = offMsg;
         } else if (tr.indexOf("já está com uma impressão em andamento") >= 0) {
-          n.nodeValue = "This printer already has a print in progress. Select another idle printer.";
+          var busyMsg = ({
+            es: "Esta impresora ya tiene una impresión en curso. Selecciona otra impresora libre.",
+            de: "Auf diesem Drucker läuft bereits ein Druck. Wähle einen anderen freien Drucker.",
+            fr: "Cette imprimante a déjà une impression en cours. Sélectionnez une autre imprimante libre.",
+            it: "Questa stampante ha già una stampa in corso. Seleziona un'altra stampante libera.",
+            zh: "此打印机已有打印任务在进行中，请选择其他空闲打印机。",
+            ru: "На этом принтере уже идёт печать. Выберите другой свободный принтер.",
+            ja: "このプリンターではすでに印刷が進行中です。別の待機中プリンターを選択してください。"
+          })[spLang] || "This printer already has a print in progress. Select another idle printer.";
+          n.nodeValue = busyMsg;
         }
       }
       var titleMap = {

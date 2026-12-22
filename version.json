@@ -1,6 +1,6 @@
 {
-    "version":  "1.7.5",
-    "sha256":  "ec51e7e57994dc9c20d2f3d7c7d214912b3f07eeec2eb6ba0de03216b4ddc7b4",
-    "updated_at":  "2026-12-21T23:41:27Z",
-    "notes":  "v1.7.5: Remove legacy Desktop and Documents folder read permissions so the plugin only requests Downloads and AnycubicSlicerNext log access"
+    "version":  "1.7.6",
+    "sha256":  "90f39af5fd368d86116a21a6798f2374bfd2af300e00551c06bb78e3ac852272",
+    "updated_at":  "2026-12-22T12:54:47Z",
+    "notes":  "v1.7.6: ACE Pro MQTT getInfo refresh, smart auto-refresh (25s active / 3m background / focus return), post-slice sync, custom drying presets, and optional NTC 100K series-resistor compensation for modded ACE Pro units across all 9 languages"
 }

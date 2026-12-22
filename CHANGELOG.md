@@ -1,7 +1,21 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.5** em `2026-12-21`).
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.5** (`2026-12-21`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.6** em `2026-12-22`).
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.6** (`2026-12-22`).
+
+---
+
+## [1.7.6] — 2026-12-22
+
+### English
+- **ACE Pro refresh, smart auto-refresh & post-slice sync:** Manual refresh now sends `multiColorBox/getInfo` over MQTT alongside `order_id 1206` before reloading printer and project state. Added silent auto-refresh (25 s when focused, 3 min in background, immediate on focus/tab return with debounce) and automatic background refresh right after slicing finishes (`GCodeExportFinished`).
+- **Custom drying presets:** Added saved custom drying presets (name, temperature, duration) stored in `wb_prefs.json` directly inside the dryer modal, with quick click-to-fill and remove controls.
+- **NTC 100K thermistor compensation (modded ACE Pro):** Added collapsible series resistor (`kΩ`, default `0`) and Beta (`K`, default `3950`) settings for modded ACE Pro units, converting temperatures bidirectionally between real and firmware values (displaying both when active). Zero impact on stock ACE Pro units. All new labels, placeholders, dynamic hints and backend messages are translated across all 9 languages.
+
+### Português (BR)
+- **Refresh do ACE Pro, auto-refresh inteligente e sincronização pós-slice:** O botão de atualizar agora envia `multiColorBox/getInfo` via MQTT junto com `order_id 1206` antes de recarregar impressora e projeto. Adicionado auto-refresh silencioso (25 s com a janela ativa, 3 min em segundo plano e imediato ao voltar para a aba) e atualização automática logo após concluir o fatiamento (`GCodeExportFinished`).
+- **Presets personalizados de secagem:** Adicionado suporte a presets próprios salvos em `wb_prefs.json` (nome, temperatura e duração) direto no modal da secadora, com aplicação em 1 clique e botão para remover.
+- **Compensação NTC 100K (ACE Pro modificado):** Adicionada seção recolhível com resistor em série (`kΩ`, padrão `0`) e coeficiente Beta (`K`, padrão `3950`) para conversão bidirecional exata entre temperatura real e temperatura do firmware (exibindo ambas quando ativo). Impacto zero em ACE Pro original. Todos os novos rótulos, placeholders, dicas dinâmicas e mensagens do backend estão traduzidos nos 9 idiomas.
 
 ---
 

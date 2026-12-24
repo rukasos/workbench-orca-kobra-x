@@ -91,13 +91,13 @@ def build_hub_plugin() -> str:
 
     # 6. Remove auto-update calls in poll, wb_check_update, and on_load
     code, n6 = re.subn(
-        r'^\s*if not getattr\(self, "_auto_update_started", False\):\n[\s\S]*?pass\n',
+        r'^\s*if not _auto_update_started:\n[\s\S]*?pass\n',
         "",
         code,
         count=1,
         flags=re.MULTILINE,
     )
-    assert n6 == 1, "Falha ao remover trigger de auto-update no poll"
+    assert n6 == 1, "Falha ao remover trigger de auto-update no _wb_poll_background"
 
     code, n7 = re.subn(
         r'^\s*if kind == "wb_check_update":\n\s*check_for_updates_async[^\n]*\n\s*return\n',

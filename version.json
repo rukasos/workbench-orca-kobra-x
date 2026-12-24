@@ -1,6 +1,6 @@
 {
-    "version":  "1.7.6",
-    "sha256":  "90f39af5fd368d86116a21a6798f2374bfd2af300e00551c06bb78e3ac852272",
-    "updated_at":  "2026-12-22T12:54:47Z",
-    "notes":  "v1.7.6: ACE Pro MQTT getInfo refresh, smart auto-refresh (25s active / 3m background / focus return), post-slice sync, custom drying presets, and optional NTC 100K series-resistor compensation for modded ACE Pro units across all 9 languages"
+    "version":  "1.7.7",
+    "sha256":  "8d357dc3fb97f10f7a59ce2af038930bd0aad8f41609c280c84bba3294c14804",
+    "updated_at":  "2026-12-24T14:17:37Z",
+    "notes":  "v1.7.7: Device tab dashboard with Pricing, ACE Pro refresh and UX upgrades, active-bridge post-slice filter, China Mainland server and login fixes"
 }

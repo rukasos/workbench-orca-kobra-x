@@ -6,6 +6,20 @@ _price_jobs = {}
 _price_guard = threading.RLock()
 
 
+def _emit_pricing_event(payload):
+    if _active_page_ref:
+        try:
+            _active_page_ref.post_message(payload)
+        except Exception:
+            pass
+    bridge_obj = globals().get('BRIDGE')
+    if bridge_obj is not None:
+        try:
+            bridge_obj.push_device_event(payload)
+        except Exception:
+            pass
+
+
 def _price_scan(idx, path, token):
     try:
         with open(path,'rb') as stream:
@@ -19,11 +33,7 @@ def _price_scan(idx, path, token):
         if plate:
             plate['slicedAt'] = str(time.time_ns())
             _price_cache[idx] = plate
-    if _active_page_ref:
-        try:
-            _active_page_ref.post_message({'type':'pricing','event':'slice','session':_price_session})
-        except Exception:
-            pass
+    _emit_pricing_event({'type':'pricing','event':'slice','session':_price_session})
 
 _price_slicing = None
 _price_generation = 0
@@ -78,8 +88,7 @@ def price_event(event, ctx):
         return
     else:
         return
-    if _active_page_ref:
-        _active_page_ref.post_message({'type':'pricing','event':'slice','session':_price_session,'generation':_price_generation})
+    _emit_pricing_event({'type':'pricing','event':'slice','session':_price_session,'generation':_price_generation})
 
 
 def price_plate(idx, raw):

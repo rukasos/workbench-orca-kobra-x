@@ -1,7 +1,25 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.6** em `2026-12-22`).
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.6** (`2026-12-22`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.7** em `2026-12-24`).
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.7** (`2026-12-24`).
+
+---
+
+## [1.7.7] — 2026-12-24
+
+### English
+- **Device tab dashboard + Pricing:** `http://127.0.0.1:5766/` now serves the full dashboard (including Pricing and all 9 languages) inside OrcaSlicer's native `Device` tab via a per-session `X-WB-Token` shim with local `Host`/`Origin` checks, syncing slice/project events to both tabs.
+- **ACE Pro refresh & polling fixes:** Fixed an early return in `renderFilaments()` blocking dryer/temp/humidity updates when slots were unchanged, merged partial MQTT `multiColorBox/report` packets preserving `slots`, lowered `REFRESH_INTERVAL` to `10 s` and focused auto-refresh to `12 s`, and cleared stale slot overrides on manual refresh.
+- **Active-bridge post-slice filter:** Post-slice refresh now checks `print_host` via `orca.host.preset_bundle()` and refreshes only when targeting the local Workbench bridge (`127.0.0.1:5766` / `localhost:5766`). Pricing still tracks all printers.
+- **ACE Pro dryer UX & NTC row:** Duration in hours (`0.5`–`24 h`), rounded integer NTC real temps without `(fw XX°C)`, continuous/unlimited drying (`60 min`, auto-renew every `30 min`), unified editable presets with **Restore defaults**, and dedicated **NTC Thermistor → Configure** sidebar row (zero scroll at `1280×720`).
+- **China Mainland (`cn`) fixes:** Updated `cn` endpoints/permissions to `https://cloud-platform.anycubicloud.com` and `mqtt.anycubicloud.com:8883`, added direct `ProxyHandler({})` bypass for `cn`, phone fallback from `/user/profile/userInfo` for MQTT when `user_email` is empty, and manual `HS512` session JWT support (no memory reading).
+
+### Português (BR)
+- **Dashboard na aba Device + Precificação:** `http://127.0.0.1:5766/` agora serve o painel completo (com Precificador e 9 idiomas) na aba nativa **`Device`**, com token por sessão `X-WB-Token`, checagem de `Host`/`Origin` e sincronização de eventos nas duas abas.
+- **ACE Pro sem Ctrl+R e polling mais rápido:** Corrigido early return em `renderFilaments()` que travava temperatura/umidade/secadora, merge de pacotes parciais `multiColorBox/report` preservando `slots`, `REFRESH_INTERVAL` em `10 s`, auto-refresh ativo em `12 s` e limpeza de overrides no refresh manual.
+- **Filtro pós-fatiamento por ponte ativa:** Só atualiza após fatiar quando `print_host` da impressora ativa (`orca.host.preset_bundle()`) aponta para `127.0.0.1:5766` / `localhost:5766`. O precificador segue lendo qualquer impressora.
+- **Secadora ACE Pro e linha NTC:** Duração em horas (`0.5`–`24 h`), temperaturas reais NTC inteiras sem `(fw XX°C)`, secagem contínua/ilimitada (`60 min`, renovação a cada `30 min`), presets unificados com **Restaurar padrões** e linha própria **Termistor NTC → Configurar** (sem rolagem em `1280×720`).
+- **Correções China Mainland (`cn`):** Endpoints e permissões `cn` atualizados para `https://cloud-platform.anycubicloud.com` e `mqtt.anycubicloud.com:8883`, bypass de proxy com `ProxyHandler({})` em `cn`, fallback de telefone via `/user/profile/userInfo` no MQTT e suporte a JWT `HS512` colado manualmente (sem leitura de memória).
 
 ---
 

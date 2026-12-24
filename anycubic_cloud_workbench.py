@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.7.6"
+# version = "1.7.7"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -58,6 +58,7 @@ startCapture and stopCapture.
 """
 
 import base64
+from collections import deque
 import hashlib
 import hmac
 import io
@@ -65,6 +66,7 @@ import json
 import os
 import queue
 import re
+import secrets
 import socketserver
 import ssl
 import threading
@@ -92,8 +94,8 @@ CLOUD_REGIONS = {
         "lang": "US",
     },
     "cn": {
-        "base": "https://cloud-universe.anycubic.cn",
-        "mqtt": "mqtt-universe.anycubic.cn",
+        "base": "https://cloud-platform.anycubicloud.com",
+        "mqtt": "mqtt.anycubicloud.com",
         "is_cn": "1",
         "lang": "CN",
     },
@@ -227,7 +229,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.7.6"
+PLUGIN_VERSION = "1.7.7"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -569,6 +571,16 @@ def _fmt_size(num: float) -> str:
     return "%.1f GB" % num
 
 
+def _jwt_header(token: str) -> dict:
+    """Decode (without verifying) the header of a JWT."""
+    try:
+        part = token.split(".")[0]
+        part += "=" * (-len(part) % 4)
+        return json.loads(base64.urlsafe_b64decode(part.encode("ascii")))
+    except Exception:
+        return {}
+
+
 def _jwt_payload(token: str) -> dict:
     """Decode (without verifying) the payload of a JWT."""
     try:
@@ -743,6 +755,18 @@ def _get_https_ssl_context():
     return _https_ssl_ctx_cache
 
 
+def _urlopen_cloud(req, timeout: int, ssl_ctx):
+    """Open an Anycubic Cloud HTTPS request; bypass system proxy for China Mainland."""
+    from urllib import request as urlrequest
+    if IS_CN == "1":
+        opener = urlrequest.build_opener(
+            urlrequest.ProxyHandler({}),
+            urlrequest.HTTPSHandler(context=ssl_ctx),
+        )
+        return opener.open(req, timeout=timeout)
+    return urlrequest.urlopen(req, timeout=timeout, context=ssl_ctx)
+
+
 def _http_json(method: str, path: str, body=None, token: str = "", timeout: int = 20, _relogin: bool = False):
     """Perform a signed Anycubic cloud API request, return parsed JSON dict.
 
@@ -789,14 +813,14 @@ def _http_json(method: str, path: str, body=None, token: str = "", timeout: int 
             method=method,
         )
         try:
-            with urlrequest.urlopen(req, timeout=timeout, context=_get_https_ssl_context()) as resp:
+            with _urlopen_cloud(req, timeout, _get_https_ssl_context()) as resp:
                 raw = resp.read().decode("utf-8", "replace")
         except urlerror.HTTPError as exc:
             body_text = exc.read().decode("utf-8", "replace") if exc.fp else ""
             raise RuntimeError("HTTP %s %s: %s" % (exc.code, exc.reason, body_text))
         except urlerror.URLError as exc:
             if isinstance(getattr(exc, "reason", None), ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(exc):
-                with urlrequest.urlopen(req, timeout=timeout, context=ssl._create_unverified_context()) as resp:
+                with _urlopen_cloud(req, timeout, ssl._create_unverified_context()) as resp:
                     raw = resp.read().decode("utf-8", "replace")
             else:
                 raise
@@ -826,8 +850,8 @@ def _http_json(method: str, path: str, body=None, token: str = "", timeout: int 
     if path == LOGIN_PATH and not _relogin:
         return payload
 
-    # Cooldown: only one re-login attempt per 60 seconds.
-    if rs256 and (_now() - last_attempt) >= 60.0:
+    # Cooldown: only one re-login attempt per 60 seconds (never try RS256 exchange on HS512).
+    if rs256 and str(_jwt_header(rs256).get("alg") or "").upper() != "HS512" and (_now() - last_attempt) >= 60.0:
         with STATE.lock:
             STATE._last_relogin_attempt = _now()
         try:
@@ -2455,13 +2479,72 @@ STATE = PluginState()
 # Auth / cloud API
 # ============================================================================
 
+def _extract_account_identity(obj: dict) -> str:
+    """Extract email or phone identifier (CN accounts often register by phone with empty email)."""
+    if not isinstance(obj, dict):
+        return ""
+    nested = obj.get("user") if isinstance(obj.get("user"), dict) else {}
+    for src in (obj, nested):
+        for key in ("user_email", "email", "phone", "mobile", "phone_number", "user_phone"):
+            val = str(src.get(key) or "").strip()
+            if val:
+                return val
+    return ""
+
+
+def _fetch_user_account_id(token: str) -> tuple:
+    """Query /user/profile/userInfo and return (resp_dict, account_identity)."""
+    resp = _http_json("GET", "/user/profile/userInfo", None, token=token, _relogin=True)
+    data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+    return resp, _extract_account_identity(data)
+
+
 def login_with_rs256(rs256_token: str):
-    """Exchange an RS256 access token for a workbench token. Returns (ok, message)."""
-    global _projects_ts
+    """Exchange an RS256 access token (or accept a pasted HS512 session JWT). Returns (ok, message)."""
+    global _projects_ts, _wb_prefs_dirty_for_config, _wb_print_prefs
 
     token = _extract_access_token(rs256_token)
     if not token or token.count(".") != 2:
         return False, "That does not look like a JWT. Paste the RS256 access token from the Anycubic Slicer Next logs."
+
+    alg = str(_jwt_header(token).get("alg") or "").upper()
+    claims = _jwt_payload(token)
+
+    # Support manually pasted HS512 session token (XX-Token), commonly needed for CN accounts.
+    if alg == "HS512":
+        if claims.get("isCN") in (1, "1", True) or claims.get("is_cn") in (1, "1", True):
+            _apply_cloud_region("cn")
+            try:
+                with _wb_prefs_lock:
+                    if _wb_print_prefs is None:
+                        _wb_print_prefs = _default_wb_print_prefs()
+                        _wb_print_prefs["per_printer"] = {}
+                    _wb_print_prefs["cloud_region"] = "cn"
+                    _save_wb_print_prefs_locked()
+            except Exception:
+                pass
+        try:
+            resp, account_id = _fetch_user_account_id(token)
+        except Exception as exc:
+            return False, "Login request failed: %s" % exc
+        if resp.get("code") != 1:
+            return False, "Login rejected (code %s): %s" % (resp.get("code"), resp.get("msg") or "")
+        if not account_id:
+            account_id = _extract_account_identity(claims)
+        with STATE.lock:
+            STATE.workbench_token = token
+            STATE.token_exp = _jwt_exp(token) or int(_now() + 86400)
+            STATE.email = account_id or STATE.email
+            STATE.rs256_token = ""
+            STATE.failed_token_sha = ""
+            STATE.project = None
+            STATE.project_ts = 0.0
+            STATE.project_error = ""
+        with _projects_lock:
+            _projects_ts = 0.0
+        _wb_prefs_dirty_for_config = True
+        STATE.save()
+        return True, "Signed in as %s" % (STATE.email or "your Anycubic account")
 
     try:
         resp = _http_json(
@@ -2487,12 +2570,14 @@ def login_with_rs256(rs256_token: str):
     if not workbench:
         return False, "Login succeeded but no token was returned."
 
-    email = ""
-    user = data.get("user") or {}
-    if isinstance(user, dict):
-        email = user.get("user_email") or ""
+    email = _extract_account_identity(data) or _extract_account_identity(claims)
     if not email:
-        email = _jwt_payload(token).get("email") or ""
+        try:
+            u_resp, u_id = _fetch_user_account_id(workbench)
+            if u_resp.get("code") == 1 and u_id:
+                email = u_id
+        except Exception:
+            pass
 
     with STATE.lock:
         STATE.workbench_token = workbench
@@ -2505,7 +2590,6 @@ def login_with_rs256(rs256_token: str):
         STATE.project_error = ""
     with _projects_lock:
         _projects_ts = 0.0
-    global _wb_prefs_dirty_for_config
     _wb_prefs_dirty_for_config = True
     STATE.save()
     return True, "Signed in as %s" % (STATE.email or "your Anycubic account")
@@ -2630,6 +2714,7 @@ def select_printer(printer: dict):
             _wb_mqtt_fan = None
             _wb_mqtt_light = None
             _wb_mqtt_mcb = None
+            _wb_mqtt_mcb_ts = 0.0
             _wb_last_started_name = ""
             _wb_slot_overrides.clear()
             _clear_wb_stages()
@@ -2646,7 +2731,7 @@ def select_printer(printer: dict):
 # and it is a snapshot: cached at login it would keep saying "offline" forever
 # after the printer comes back. Re-fetch it in the background, at most every
 # two minutes, so the dashboard and the MQTT badge agree.
-REFRESH_INTERVAL = 15.0
+REFRESH_INTERVAL = 10.0
 _refresh_lock = threading.Lock()
 _refresh_ts = 0.0
 _refresh_thread = None
@@ -3259,12 +3344,25 @@ class MqttService:
         try:
             with STATE.lock:
                 token = STATE.workbench_token
-                email = STATE.email or "user@example.com"
+                email = STATE.email or ""
                 printer = dict(STATE.printer or {})
             self._printer_id = printer.get("id")
 
             if not token or not printer or not printer.get("key"):
                 raise RuntimeError("Sign in and select a printer before monitoring.")
+
+            if not email or email == "user@example.com":
+                try:
+                    u_resp, u_id = _fetch_user_account_id(token)
+                    if u_resp.get("code") == 1 and u_id:
+                        email = u_id
+                        with STATE.lock:
+                            STATE.email = u_id
+                        STATE.save()
+                except Exception:
+                    pass
+            if not email:
+                email = "user@example.com"
 
             import paho.mqtt.client as mqtt
 
@@ -3402,7 +3500,7 @@ class MqttService:
                     "ts": round(_now(), 1),
                 })
                 del STATE.recent_messages[:-10]
-                global _wb_mqtt_temp, _wb_mqtt_temp_ts, _wb_mqtt_fan, _wb_mqtt_light, _wb_mqtt_mcb, _wb_light_on, _wb_light_type, _wb_fan_pct
+                global _wb_mqtt_temp, _wb_mqtt_temp_ts, _wb_mqtt_fan, _wb_mqtt_light, _wb_mqtt_mcb, _wb_mqtt_mcb_ts, _wb_light_on, _wb_light_type, _wb_fan_pct
                 global _wb_last_layer_seen, _wb_last_progress_seen, _wb_stage_current
                 _stop_words = {"stop", "stopped", "stoped", "cancel", "cancelled", "canceled"}
                 _idle_words = {"free", "idle", "ready"}
@@ -3570,7 +3668,8 @@ class MqttService:
                     if lt_rep is not None and lt_rep in (1, 2, 3):
                         _wb_light_type = lt_rep
                 elif "multiColorBox/report" in topic:
-                    _wb_mqtt_mcb = payload
+                    _wb_mqtt_mcb = _merge_mcb_payload(_wb_mqtt_mcb, payload)
+                    _wb_mqtt_mcb_ts = _now()
                     mcb_stage = _extract_mcb_feed_stage(payload)
                     if mcb_stage is not None:
                         _record_wb_stage(mcb_stage, source="mcb")
@@ -5417,6 +5516,85 @@ def _bridge_bind_error(exc, port):
     return "The local bridge could not start: %s" % (str(exc) or "unknown error")
 
 
+_DEVICE_BRIDGE_TOKEN = secrets.token_urlsafe(24)
+_DEVICE_LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1", "[::1]")
+_DEVICE_CMD_MAX_BYTES = 32 * 1024 * 1024
+_auto_update_started = False
+
+
+def _build_full_dashboard_html():
+    """Return DASHBOARD_HTML with pricing i18n and UI injected (shared by both tabs)."""
+    try:
+        html = DASHBOARD_HTML.replace(
+            "  function applyDashboardLang(lang)",
+            _PRICE_I18N + "\n  function applyDashboardLang(lang)",
+            1,
+        )
+        return html.replace("</body>", "<script>" + _PRICE_JS + "</script>\n</body>", 1)
+    except Exception:
+        return DASHBOARD_HTML
+
+
+def _build_device_dashboard_html():
+    """Serve full dashboard (including pricing + 9-lang i18n) with window.orca shim for Device tab."""
+    tok_json = json.dumps(_DEVICE_BRIDGE_TOKEN)
+    shim = (
+        "<script>\n"
+        "(function(){\n"
+        "  if (window.orca && window.orca.postMessage) return;\n"
+        "  var _tok = " + tok_json + ";\n"
+        "  var _handlers = [];\n"
+        "  var _polling = false;\n"
+        "  function _emit(msg){\n"
+        "    if (!msg) return;\n"
+        "    for (var i = 0; i < _handlers.length; i++){\n"
+        "      try { _handlers[i](msg); } catch (e) {}\n"
+        "    }\n"
+        "  }\n"
+        "  function _fetchStatus(){\n"
+        "    if (_polling) return;\n"
+        "    _polling = true;\n"
+        "    fetch('/wb/status', { headers: { 'X-WB-Token': _tok }, cache: 'no-store' })\n"
+        "      .then(function(r){ return r.ok ? r.json() : null; })\n"
+        "      .then(function(d){\n"
+        "        if (!d) return;\n"
+        "        if (Array.isArray(d.events)) d.events.forEach(_emit);\n"
+        "        if (d.status) _emit(d.status);\n"
+        "      })\n"
+        "      .catch(function(){})\n"
+        "      .then(function(){ _polling = false; });\n"
+        "  }\n"
+        "  window._wbIsDeviceTab = true;\n"
+        "  window.orca = {\n"
+        "    onMessage: function(fn){ if (typeof fn === 'function') _handlers.push(fn); },\n"
+        "    postMessage: function(msg){\n"
+        "      if (typeof msg === 'string') { try { msg = JSON.parse(msg); } catch (e) { return; } }\n"
+        "      if (!msg || typeof msg !== 'object') return;\n"
+        "      if (msg.type === 'poll') { _fetchStatus(); return; }\n"
+        "      fetch('/wb/cmd', {\n"
+        "        method: 'POST',\n"
+        "        headers: { 'Content-Type': 'application/json', 'X-WB-Token': _tok },\n"
+        "        body: JSON.stringify(msg)\n"
+        "      }).then(function(r){ return r.ok ? r.json() : null; })\n"
+        "        .then(function(d){\n"
+        "          if (d && Array.isArray(d.events) && d.events.length) {\n"
+        "            d.events.forEach(_emit);\n"
+        "          } else if (msg.type !== 'webcam_agora_frame') {\n"
+        "            setTimeout(_fetchStatus, 220);\n"
+        "          }\n"
+        "        })\n"
+        "        .catch(function(){});\n"
+        "    }\n"
+        "  };\n"
+        "})();\n"
+        "</script>\n"
+    )
+    base_html = _build_full_dashboard_html()
+    if "</head>" in base_html:
+        return base_html.replace("</head>", shim + "</head>", 1)
+    return shim + base_html
+
+
 class _BridgeHandler(BaseHTTPRequestHandler):
     """Minimal OctoPrint REST surface used by OrcaSlicer's print-host upload."""
 
@@ -5487,6 +5665,48 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
+    def _is_local_request(self, require_token=False):
+        sec_site = str(self.headers.get("Sec-Fetch-Site", "") or "").strip().lower()
+        if sec_site == "cross-site":
+            return False
+        raw_host = str(self.headers.get("Host", "") or "").strip().lower()
+        if raw_host:
+            host_only = raw_host.split("]:", 1)[0] + "]" if raw_host.startswith("[") and "]:" in raw_host else raw_host.split(":", 1)[0]
+            if host_only not in _DEVICE_LOCAL_HOSTS:
+                return False
+        origin = str(self.headers.get("Origin", "") or "").strip()
+        if origin:
+            if origin.lower() == "null":
+                return False
+            try:
+                oh = (urlparse(origin).hostname or "").strip().lower()
+            except Exception:
+                return False
+            if oh not in ("127.0.0.1", "localhost", "::1"):
+                return False
+        if require_token:
+            provided = str(self.headers.get("X-WB-Token", "") or "").strip()
+            try:
+                return bool(provided) and hmac.compare_digest(provided, _DEVICE_BRIDGE_TOKEN)
+            except TypeError:
+                return False
+        return True
+
+    def _send_html(self, status, html_text):
+        body = html_text.encode("utf-8")
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        except Exception:
+            pass
+
     def _require_auth(self):
         if self._authorized():
             return True
@@ -5501,6 +5721,21 @@ class _BridgeHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path.rstrip("/") or "/"
+        accept = str(self.headers.get("Accept", "") or "").lower()
+        if path in ("/", "/index.html") and "text/html" in accept and self._is_local_request(require_token=False):
+            self._send_html(200, _build_device_dashboard_html())
+            return
+        if path == "/wb/status":
+            if not self._is_local_request(require_token=True):
+                self._error(403, "Forbidden.")
+                return
+            try:
+                _wb_poll_background()
+            except Exception:
+                pass
+            events = BRIDGE.drain_device_events()
+            self._send_json(200, {"status": build_status(), "events": events})
+            return
         if not self._require_auth():
             return
         if path == "/api/version":
@@ -5514,6 +5749,62 @@ class _BridgeHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path.rstrip("/") or "/"
+        if path == "/wb/cmd":
+            if not self._is_local_request(require_token=True):
+                self._error(403, "Forbidden.")
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                self._error(400, "Invalid Content-Length.")
+                return
+            if length <= 0 or length > _DEVICE_CMD_MAX_BYTES:
+                self._error(413 if length > _DEVICE_CMD_MAX_BYTES else 400, "Invalid command payload size.")
+                return
+            try:
+                raw = self.rfile.read(length)
+                msg = json.loads(raw.decode("utf-8"))
+            except Exception:
+                self._error(400, "Invalid JSON payload.")
+                return
+            if not isinstance(msg, dict) or not msg.get("type"):
+                self._error(400, "Missing command type.")
+                return
+            if msg.get("type") == "pricing":
+                done_ev = threading.Event()
+                reply_box = []
+                lock_ev = threading.Lock()
+                timed_out = [False]
+
+                class _SyncPricingPage:
+                    def post_message(self, payload):
+                        with lock_ev:
+                            if timed_out[0]:
+                                BRIDGE.push_device_event(payload)
+                            else:
+                                reply_box.append(payload)
+                                done_ev.set()
+
+                try:
+                    price_dispatch(_SyncPricingPage(), msg)
+                except Exception:
+                    self._send_json(200, {
+                        "ok": True,
+                        "events": [{"type": "pricing", "request": msg.get("request"), "error": "StorageError"}],
+                    })
+                    return
+                if not done_ev.wait(timeout=15.0):
+                    with lock_ev:
+                        timed_out[0] = True
+                self._send_json(200, {"ok": True, "events": reply_box})
+                return
+            try:
+                _dispatch_device_tab_message(msg)
+            except Exception as exc:
+                self._error(500, str(exc))
+                return
+            self._send_json(200, {"ok": True})
+            return
         if not self._require_auth():
             return
         if path == "/api/files/local":
@@ -5715,6 +6006,22 @@ class BridgeService:
         self.stopping = False
         self.last_job = ""
         self.last_error = ""
+        self._device_events = deque(maxlen=150)
+        self._device_events_lock = threading.Lock()
+
+    def push_device_event(self, msg):
+        if not isinstance(msg, dict):
+            return
+        with self._device_events_lock:
+            self._device_events.append(msg)
+
+    def drain_device_events(self):
+        with self._device_events_lock:
+            if not self._device_events:
+                return []
+            items = list(self._device_events)
+            self._device_events.clear()
+            return items
 
     def start(self, port=None):
         wanted = BRIDGE_PORT if port is None else int(port)
@@ -5967,7 +6274,57 @@ _wb_mqtt_temp_ts = 0.0
 _wb_mqtt_fan = None
 _wb_mqtt_light = None
 _wb_mqtt_mcb = None
+_wb_mqtt_mcb_ts = 0.0
 _wb_slot_overrides = {}  # slot_index -> {"rgb": [r,g,b], "material": str, "ts": float}
+
+
+def _merge_mcb_payload(existing, incoming):
+    """Merge partial MQTT multiColorBox/report packets without losing cached slots."""
+    if not isinstance(incoming, dict):
+        return incoming
+    if not isinstance(existing, dict):
+        return incoming
+    inc_boxes = _find([incoming], ["multi_color_box"])
+    if not (isinstance(inc_boxes, list) and inc_boxes):
+        return incoming
+    ext_boxes = _find([existing], ["multi_color_box"])
+    if not (isinstance(ext_boxes, list) and ext_boxes):
+        return incoming
+    merged_boxes = [dict(b) if isinstance(b, dict) else {} for b in ext_boxes]
+    for m_idx, mb in enumerate(inc_boxes[:2]):
+        if not isinstance(mb, dict):
+            continue
+        mb_id = _as_int(mb.get("id"))
+        target_idx = None
+        if mb_id is not None:
+            for ri, rb in enumerate(merged_boxes):
+                if _as_int(rb.get("id")) == mb_id:
+                    target_idx = ri
+                    break
+        if target_idx is None:
+            target_idx = m_idx
+        while len(merged_boxes) <= target_idx:
+            merged_boxes.append({})
+        cur_b = dict(merged_boxes[target_idx])
+        for mk, mv in mb.items():
+            if mk == "slots" and not mv:
+                continue
+            if mk == "drying_status" and isinstance(mv, dict):
+                old_ds = cur_b.get("drying_status") if isinstance(cur_b.get("drying_status"), dict) else {}
+                new_ds = dict(old_ds)
+                new_ds.update(mv)
+                cur_b["drying_status"] = new_ds
+            elif mv is not None:
+                cur_b[mk] = mv
+        merged_boxes[target_idx] = cur_b
+    out = dict(incoming)
+    if isinstance(out.get("data"), dict) and "multi_color_box" in out["data"]:
+        ndata = dict(out["data"])
+        ndata["multi_color_box"] = merged_boxes
+        out["data"] = ndata
+    else:
+        out["multi_color_box"] = merged_boxes
+    return out
 _wb_print_started_ts = 0.0
 _wb_print_started_by_printer = {}  # str(printer_id) -> float
 _wb_last_started_name = ""
@@ -6049,7 +6406,44 @@ def _default_wb_print_prefs():
         "ace_ntc_series_kohm": 0.0,
         "ace_ntc_beta": 3950,
         "drying_presets": [],
+        "drying_presets_initialized": False,
     }
+
+
+def _detect_active_ace_max_fw(printer_obj=None):
+    if printer_obj is None:
+        with STATE.lock:
+            printer_obj = STATE.printer or {}
+    boxes = printer_obj.get("multi_color_box") if isinstance(printer_obj, dict) else None
+    if isinstance(boxes, list):
+        for b_item in boxes[:2]:
+            if not isinstance(b_item, dict):
+                continue
+            ds = b_item.get("drying_status") if isinstance(b_item.get("drying_status"), dict) else {}
+            b_name = str(b_item.get("name") or b_item.get("model") or "")
+            b_max = _as_int(ds.get("max_temp")) or _as_int(b_item.get("max_temp"))
+            if ("2" in b_name and "ace" in b_name.lower()) or (b_max is not None and b_max >= 60):
+                return 65
+    return 55
+
+
+def _default_drying_presets(abs_temp=55):
+    return [
+        {"id": "def_pla", "name": "PLA", "temp": 45, "duration": 240, "unlimited": False},
+        {"id": "def_petg", "name": "PETG", "temp": 55, "duration": 360, "unlimited": False},
+        {"id": "def_tpu", "name": "TPU", "temp": 50, "duration": 360, "unlimited": False},
+        {"id": "def_abs", "name": "ABS/ASA", "temp": int(abs_temp), "duration": 480, "unlimited": False},
+    ]
+
+
+def _fmt_dry_duration_pt(mins):
+    m = max(0, int(round(float(mins or 0))))
+    if m < 60:
+        return "%d min" % m
+    h = m / 60.0
+    if abs(h - round(h)) < 1e-6:
+        return "%dh" % int(round(h))
+    return ("%.1fh" % h).replace(".0h", "h")
 
 
 def _ace_ntc_r_from_temp(temp_c, beta=3950.0, r0=100.0, t0_k=298.15):
@@ -6103,7 +6497,7 @@ def _sanitize_drying_presets(raw):
     out = []
     if not isinstance(raw, list):
         return out
-    for idx, item in enumerate(raw[:12]):
+    for idx, item in enumerate(raw[:16]):
         if not isinstance(item, dict):
             continue
         name = str(item.get("name") or "").strip()[:28]
@@ -6117,14 +6511,16 @@ def _sanitize_drying_presets(raw):
             dur = max(30, min(1440, int(round(float(item.get("duration") or 240)))))
         except Exception:
             dur = 240
+        unlimited = bool(item.get("unlimited", False))
         pid = str(item.get("id") or ("p%d" % (idx + 1))).strip()[:32]
-        out.append({"id": pid, "name": name, "temp": temp, "duration": dur})
+        out.append({"id": pid, "name": name, "temp": temp, "duration": dur, "unlimited": unlimited})
     return out
 
 
 def _build_ace_boxes(boxes):
     """Build normalized ACE Pro / ACE 2 Pro box snapshots with optional NTC mod compensation."""
     prefs = _get_wb_print_prefs()
+    pid = _current_printer_id()
     try:
         rs = max(0.0, min(100.0, float(prefs.get("ace_ntc_series_kohm") or 0.0)))
     except Exception:
@@ -6153,7 +6549,9 @@ def _build_ace_boxes(boxes):
         max_real = int(round(_ace_fw_to_real_temp(max_fw, rs, beta))) if rs > 0.0 else max_fw
         raw_target = _as_int((ds or {}).get("target_temp")) or 45
         real_temp = _ace_fw_to_real_temp(b_temp, rs, beta) if b_temp is not None else None
-        real_target = int(round(_ace_fw_to_real_temp(raw_target, rs, beta))) if rs > 0.0 else raw_target
+        real_target = int(round(_ace_fw_to_real_temp(raw_target, rs, beta))) if rs > 0.0 else int(round(raw_target))
+        with _wb_dry_unlimited_lock:
+            is_unlim = bool((pid, b_idx) in _wb_dry_unlimited) and (d_st == 1)
         ace_boxes.append({
             "index": b_idx,
             "id": _as_int(b_item.get("id")) if _as_int(b_item.get("id")) is not None else b_idx,
@@ -6162,16 +6560,17 @@ def _build_ace_boxes(boxes):
             "max_real_temp": max_real,
             "ntc_series_kohm": rs,
             "ntc_beta": int(round(beta)),
-            "temp": round(real_temp, 1) if real_temp is not None else None,
-            "raw_temp": round(b_temp, 1) if b_temp is not None else None,
+            "temp": int(round(real_temp)) if real_temp is not None else None,
+            "raw_temp": int(round(b_temp)) if b_temp is not None else None,
             "humidity": int(round(b_humidity)) if b_humidity is not None else None,
             "has_dryer": True,
             "drying": {
                 "active": d_st == 1,
                 "target_temp": real_target,
-                "raw_target_temp": raw_target,
+                "raw_target_temp": int(round(raw_target)),
                 "duration": _as_int((ds or {}).get("duration")) or 240,
                 "remain_time": _as_int((ds or {}).get("remain_time")),
+                "unlimited": is_unlim,
             },
         })
     return ace_boxes
@@ -6233,6 +6632,17 @@ def _get_wb_print_prefs():
                 for k in _PRINTER_HW_KEYS:
                     if k in entry:
                         out[k] = entry[k]
+    if not out.get("drying_presets_initialized"):
+        abs_t = 65 if _detect_active_ace_max_fw() >= 65 else 55
+        defaults = _default_drying_presets(abs_t)
+        seen = {p["name"].lower() for p in defaults}
+        for p in _sanitize_drying_presets(out.get("drying_presets")):
+            if p["name"].lower() not in seen:
+                defaults.append(p)
+                seen.add(p["name"].lower())
+        out["drying_presets"] = defaults
+    else:
+        out["drying_presets"] = _sanitize_drying_presets(out.get("drying_presets"))
     out["plate_label"] = PLATE_LABELS.get(out.get("plate_type"), out.get("plate_type") or "PEI Texturizada")
     out["plate_changed"] = out.get("plate_type") != out.get("last_calibrated_plate")
     return out
@@ -6326,8 +6736,13 @@ def wb_set_print_prefs(payload):
                 _wb_print_prefs["ace_ntc_beta"] = int(round(max(2000.0, min(6000.0, float(payload["ace_ntc_beta"])))))
             except Exception:
                 pass
-        if payload.get("drying_presets") is not None:
+        if section == "restore_drying_presets":
+            abs_t = 65 if _detect_active_ace_max_fw() >= 65 else 55
+            _wb_print_prefs["drying_presets"] = _default_drying_presets(abs_t)
+            _wb_print_prefs["drying_presets_initialized"] = True
+        elif payload.get("drying_presets") is not None:
             _wb_print_prefs["drying_presets"] = _sanitize_drying_presets(payload["drying_presets"])
+            _wb_print_prefs["drying_presets_initialized"] = True
         bool_keys = (
             "auto_leveling", "vibration_compensation", "flow_calibration",
             "confirm_before_print", "save_to_cloud",
@@ -6372,6 +6787,8 @@ def wb_set_print_prefs(payload):
         return True, ""
     if section == "ace_ntc":
         return True, "Compensação do termistor NTC salva."
+    if section == "restore_drying_presets":
+        return True, "Presets padrão restaurados."
     if section == "drying_presets":
         return True, "Presets de secagem atualizados."
 
@@ -7094,6 +7511,69 @@ def wb_extruder(action, slot_index=0):
 _wb_refresh_all_lock = threading.Lock()
 _wb_last_refresh_all_ts = 0.0
 
+ACE_UNLIMITED_DURATION_MIN = 60
+ACE_UNLIMITED_RENEW_SEC = 1800
+_wb_dry_unlimited_lock = threading.Lock()
+_wb_dry_unlimited = {}  # (printer_id, box_index) -> dict
+_wb_dry_unlimited_thread = None
+
+
+def _ace_unlimited_worker():
+    global _wb_dry_unlimited_thread
+    while True:
+        time.sleep(30.0)
+        with _wb_dry_unlimited_lock:
+            items = list(_wb_dry_unlimited.items())
+            if not items:
+                _wb_dry_unlimited_thread = None
+                return
+        now_ts = _now()
+        cur_pid = _current_printer_id()
+        with STATE.lock:
+            logged_in = STATE.is_logged_in()
+            pr_obj = dict(STATE.printer or {})
+            mcb_snap = _wb_mqtt_mcb
+        if not logged_in:
+            continue
+        for key, entry in items:
+            ep_id, b_idx = key
+            if cur_pid != ep_id:
+                continue
+            # If user stopped drying on the printer touchscreen after grace window, stop auto-renewing
+            if (now_ts - float(entry.get("started_ts") or 0.0)) > 120.0 and (now_ts - float(entry.get("last_renew_ts") or 0.0)) > 120.0:
+                boxes = _find([mcb_snap], ["multi_color_box"]) if isinstance(mcb_snap, dict) else None
+                if not (isinstance(boxes, list) and boxes):
+                    boxes = pr_obj.get("multi_color_box")
+                if isinstance(boxes, list) and b_idx < len(boxes) and isinstance(boxes[b_idx], dict):
+                    ds = boxes[b_idx].get("drying_status")
+                    if isinstance(ds, dict) and _as_int(ds.get("status")) == 0:
+                        with _wb_dry_unlimited_lock:
+                            _wb_dry_unlimited.pop(key, None)
+                        continue
+            if (now_ts - float(entry.get("last_renew_ts") or 0.0)) >= ACE_UNLIMITED_RENEW_SEC:
+                ok, _ = wb_set_drying(
+                    b_idx,
+                    active=True,
+                    temp=entry.get("temp_real", 45),
+                    duration=ACE_UNLIMITED_DURATION_MIN,
+                    unlimited=True,
+                    _is_renew=True,
+                )
+                if ok:
+                    with _wb_dry_unlimited_lock:
+                        if key in _wb_dry_unlimited:
+                            _wb_dry_unlimited[key]["last_renew_ts"] = _now()
+
+
+def _ensure_dry_unlimited_thread():
+    global _wb_dry_unlimited_thread
+    with _wb_dry_unlimited_lock:
+        if _wb_dry_unlimited_thread is not None and _wb_dry_unlimited_thread.is_alive():
+            return
+        t = threading.Thread(target=_ace_unlimited_worker, name="wb-ace-unlimited-dry", daemon=True)
+        _wb_dry_unlimited_thread = t
+    t.start()
+
 
 def wb_refresh_snapshot(silent=False, reason="manual"):
     """Refresh printer, active project, and ACE Pro / multiColorBox data from Cloud + MQTT."""
@@ -7115,6 +7595,9 @@ def wb_refresh_snapshot(silent=False, reason="manual"):
         if cooldown > 0.0 and (now_ts - _wb_last_refresh_all_ts) < cooldown:
             return True, ""
         _wb_last_refresh_all_ts = now_ts
+        if reason == "manual":
+            _wb_slot_overrides.clear()
+        t0 = _now()
         # Ask the ACE Pro / multiColorBox directly for a fresh MQTT report
         if mqtt_svc is not None:
             try:
@@ -7125,8 +7608,13 @@ def wb_refresh_snapshot(silent=False, reason="manual"):
             _send_wb_order(1206, use_project=False)
         except Exception:
             pass
-        # Brief wait so the printer's MQTT multiColorBox/report arrives before pushing status
-        time.sleep(0.6 if reason == "manual" else 0.35)
+        # Wait briefly (up to 1.0s manual / 0.5s auto) for a fresh multiColorBox/report packet
+        max_wait = 1.0 if reason == "manual" else 0.5
+        deadline = _now() + max_wait
+        while _now() < deadline:
+            if _wb_mqtt_mcb_ts > t0:
+                break
+            time.sleep(0.1)
         try:
             for item in get_printers():
                 if item.get("id") is not None and wanted is not None and str(item.get("id")) == str(wanted):
@@ -7155,10 +7643,12 @@ def wb_refresh_snapshot(silent=False, reason="manual"):
         _wb_refresh_all_lock.release()
 
 
-def wb_set_drying(box_index=0, active=True, temp=45, duration=240):
-    """Start or stop ACE Pro / ACE 2 Pro filament drying via Anycubic Cloud (supports NTC mod compensation)."""
+def wb_set_drying(box_index=0, active=True, temp=45, duration=240, unlimited=False, _is_renew=False):
+    """Start or stop ACE Pro / ACE 2 Pro filament drying via Anycubic Cloud (supports NTC mod & unlimited)."""
     box_index = max(0, min(1, int(box_index or 0)))
     active = bool(active)
+    unlimited = bool(unlimited)
+    pid = _current_printer_id()
     prefs = _get_wb_print_prefs()
     try:
         rs = max(0.0, min(100.0, float(prefs.get("ace_ntc_series_kohm") or 0.0)))
@@ -7187,10 +7677,13 @@ def wb_set_drying(box_index=0, active=True, temp=45, duration=240):
     except Exception:
         temp_real = 45
     temp_fw = max(35, min(max_fw, _ace_real_to_fw_temp(temp_real, rs, beta))) if rs > 0.0 else max(35, min(max_fw, temp_real))
-    try:
-        dur_i = max(30, min(1440, int(duration or 240)))
-    except Exception:
-        dur_i = 240
+    if unlimited:
+        dur_i = ACE_UNLIMITED_DURATION_MIN
+    else:
+        try:
+            dur_i = max(30, min(1440, int(duration or 240)))
+        except Exception:
+            dur_i = 240
 
     if active:
         dry_payload = {
@@ -7201,7 +7694,10 @@ def wb_set_drying(box_index=0, active=True, temp=45, duration=240):
                 "remain_time": None,
             }
         }
-        ok_msg = "Secadora ACE Pro %d iniciada (%d°C, %d min)." % (box_index + 1, temp_real, dur_i)
+        if unlimited:
+            ok_msg = "Secadora ACE Pro %d iniciada (%d°C, contínua)." % (box_index + 1, temp_real)
+        else:
+            ok_msg = "Secadora ACE Pro %d iniciada (%d°C, %s)." % (box_index + 1, temp_real, _fmt_dry_duration_pt(dur_i))
     else:
         dry_payload = {
             "drying_status": {
@@ -7240,6 +7736,21 @@ def wb_set_drying(box_index=0, active=True, temp=45, duration=240):
         rest_err = str(msg or "")
 
     if sent_mqtt or sent_rest:
+        with _wb_dry_unlimited_lock:
+            if active and unlimited:
+                now_ts = _now()
+                prev = _wb_dry_unlimited.get((pid, box_index))
+                _wb_dry_unlimited[(pid, box_index)] = {
+                    "printer_id": pid,
+                    "box_index": box_index,
+                    "temp_real": temp_real,
+                    "started_ts": prev["started_ts"] if (_is_renew and prev) else now_ts,
+                    "last_renew_ts": now_ts,
+                }
+            else:
+                _wb_dry_unlimited.pop((pid, box_index), None)
+        if active and unlimited:
+            _ensure_dry_unlimited_thread()
         if monitor is not None:
             try:
                 monitor.publish_mcb_query()
@@ -10980,6 +11491,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <button id="btnSaveCloud" type="button" class="btn-sm ghost" title="Define se os G-codes enviados ficam salvos na nuvem Anycubic (2 GB) ou se são apagados após uso">Não salvar</button>
       </div>
       <div class="row-between">
+        <span class="muted">Termistor NTC</span>
+        <button id="btnOpenNtc" type="button" class="btn-sm ghost" title="Compensação NTC 100K (hardware modificado)">Configurar</button>
+      </div>
+      <div class="row-between">
         <span class="muted">Diagnóstico</span>
         <button id="btnOpenDiag" type="button" class="btn-sm ghost">MQTT</button>
       </div>
@@ -11611,44 +12126,29 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
       <div class="muted" id="aceDryStatusLine" style="font-size:12px; margin-bottom:10px;">-</div>
       <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
-        <div class="modal-field">
-          <label for="aceDryTemp">Temperatura (°C)</label>
-          <input id="aceDryTemp" type="number" min="35" max="100" step="1" value="45" aria-label="Temperatura de secagem">
+        <div class="modal-field" style="min-width:0;">
+          <label for="aceDryTemp">Temperatura (°C) <span id="aceDryMaxHint" class="muted" style="font-weight:400; font-size:10.5px;"></span></label>
+          <input id="aceDryTemp" type="number" min="35" max="100" step="1" value="45" aria-label="Temperatura de secagem" style="width:100%; box-sizing:border-box;">
         </div>
-        <div class="modal-field">
-          <label for="aceDryDuration">Duração (min)</label>
-          <input id="aceDryDuration" type="number" min="30" max="1440" step="30" value="240" aria-label="Duração da secagem em minutos">
+        <div class="modal-field" style="min-width:0;">
+          <label for="aceDryHours">Duração (h)</label>
+          <input id="aceDryHours" type="number" min="0.5" max="24" step="0.5" value="4" aria-label="Duração da secagem em horas" style="width:100%; box-sizing:border-box;">
         </div>
       </div>
-      <div class="row" style="gap:6px; margin-top:4px; flex-wrap:wrap;">
-        <button type="button" class="btn-sm ghost ace-dry-preset" data-temp="45" data-dur="240">PLA 45°C · 4h</button>
-        <button type="button" class="btn-sm ghost ace-dry-preset" data-temp="55" data-dur="360">PETG 55°C · 6h</button>
-        <button type="button" class="btn-sm ghost ace-dry-preset" data-temp="50" data-dur="360">TPU 50°C · 6h</button>
-        <button type="button" id="aceDryPresetAbs" class="btn-sm ghost ace-dry-preset" data-temp="55" data-dur="480">ABS/ASA 55°C · 8h</button>
+      <label class="toggle-row" id="aceDryUnlimitedRow" style="margin-top:6px; padding:7px 10px; font-size:12px; cursor:pointer; justify-content:flex-start; gap:10px;" title="Envia 1h e renova automaticamente a cada 30 min até você parar">
+        <input id="aceDryUnlimited" type="checkbox" style="width:auto; margin:0; flex-shrink:0;">
+        <span>Secagem contínua (ilimitada)</span>
+      </label>
+      <div id="aceDryPresetsList" class="row" style="gap:6px; margin-top:8px; flex-wrap:wrap;"></div>
+      <div id="aceDryPresetsEmpty" class="muted" style="display:none; font-size:11px; margin-top:6px;">Nenhum preset salvo.</div>
+      <div class="row-between" style="margin-top:10px; gap:8px; align-items:center;">
+        <span class="muted" style="font-size:11.5px; font-weight:600;">Salvar / substituir preset</span>
+        <button id="btnAceDryRestorePresets" type="button" class="btn-sm ghost" style="font-size:11px;">Restaurar padrões</button>
       </div>
-      <div id="aceDryCustomPresets" class="row" style="gap:6px; margin-top:6px; flex-wrap:wrap; display:none;"></div>
-      <details id="aceDryAddPresetBox" style="margin-top:8px; font-size:11.5px; color:var(--fg-muted);">
-        <summary style="cursor:pointer;">Salvar preset personalizado</summary>
-        <div style="display:flex; gap:6px; margin-top:6px; align-items:center;">
-          <input id="aceDryPresetName" type="text" maxlength="28" placeholder="Nome do preset (ex.: PA-CF)" class="field-input" style="flex:1 1 auto;">
-          <button id="btnAceDrySavePreset" type="button" class="btn-sm">Salvar preset</button>
-        </div>
-      </details>
-      <details id="aceDryNtcBox" style="margin-top:8px; font-size:11.5px; color:var(--fg-muted);">
-        <summary style="cursor:pointer;">Compensação NTC 100K (hardware modificado)</summary>
-        <div style="display:grid; grid-template-columns:1fr 1fr auto; gap:8px; margin-top:6px; align-items:end;">
-          <div class="modal-field" style="margin:0;">
-            <label for="aceNtcSeries" style="font-size:11px;">Resistor em série (kΩ)</label>
-            <input id="aceNtcSeries" type="number" min="0" max="100" step="0.1" value="0" aria-label="Resistor em série em kΩ">
-          </div>
-          <div class="modal-field" style="margin:0;">
-            <label for="aceNtcBeta" style="font-size:11px;">Beta NTC (K)</label>
-            <input id="aceNtcBeta" type="number" min="2000" max="6000" step="10" value="3950" aria-label="Coeficiente Beta do termistor NTC">
-          </div>
-          <button id="btnAceNtcSave" type="button" class="btn-sm" style="height:30px;">Aplicar</button>
-        </div>
-        <div id="aceNtcHint" class="muted" style="font-size:11px; margin-top:5px;">Deixe 0 kΩ para ACE Pro original.</div>
-      </details>
+      <div style="display:flex; gap:6px; margin-top:6px; align-items:center;">
+        <input id="aceDryPresetName" type="text" maxlength="28" placeholder="Nome do preset (ex.: PA-CF)" class="field-input" style="flex:1 1 auto;">
+        <button id="btnAceDrySavePreset" type="button" class="btn-sm">Salvar preset</button>
+      </div>
     </div>
     <div class="modal-foot" style="justify-content:space-between;">
       <button id="btnAceDryStop" type="button" class="btn-sm danger">Parar secagem</button>
@@ -11656,6 +12156,33 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <button id="aceDryModalCancel" type="button" class="btn-sm">Cancelar</button>
         <button id="btnAceDryStart" type="button" class="btn-sm primary">Iniciar secagem</button>
       </div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: COMPENSAÇÃO NTC 100K (HARDWARE MODIFICADO) -->
+<div id="aceNtcModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="aceNtcModalTitle">
+  <div class="modal-card" style="max-width:400px;">
+    <div class="modal-head">
+      <h3 id="aceNtcModalTitle">Compensação NTC 100K (hardware modificado)</h3>
+      <button id="aceNtcModalClose" type="button" class="btn-sm ghost" aria-label="Fechar"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+    </div>
+    <div class="modal-body">
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+        <div class="modal-field" style="margin:0; min-width:0;">
+          <label for="aceNtcSeries" style="font-size:11.5px;">Resistor em série (kΩ)</label>
+          <input id="aceNtcSeries" type="number" min="0" max="100" step="0.1" value="0" aria-label="Resistor em série em kΩ" style="width:100%; box-sizing:border-box;">
+        </div>
+        <div class="modal-field" style="margin:0; min-width:0;">
+          <label for="aceNtcBeta" style="font-size:11.5px;">Beta NTC (K)</label>
+          <input id="aceNtcBeta" type="number" min="2000" max="6000" step="10" value="3950" aria-label="Coeficiente Beta do termistor NTC" style="width:100%; box-sizing:border-box;">
+        </div>
+      </div>
+      <div id="aceNtcHint" class="muted" style="font-size:11.5px; margin-top:8px;">Deixe 0 kΩ para ACE Pro original.</div>
+    </div>
+    <div class="modal-foot" style="justify-content:flex-end; gap:6px;">
+      <button id="aceNtcModalCancel" type="button" class="btn-sm">Cancelar</button>
+      <button id="btnAceNtcSave" type="button" class="btn-sm primary">Aplicar</button>
     </div>
   </div>
 </div>
@@ -12000,7 +12527,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   function openModal(id) { $(id).classList.add("open"); }
   function closeModal(id) { $(id).classList.remove("open"); }
   function closeAllModals() {
-    ["slotModal", "diagModal", "assistModal", "aiModal", "calibModal", "plateModal", "nozzleModal", "filesModal", "skipObjectsModal"].forEach(closeModal);
+    ["slotModal", "diagModal", "assistModal", "aiModal", "calibModal", "plateModal", "nozzleModal", "filesModal", "skipObjectsModal", "aceDryModal", "aceNtcModal"].forEach(closeModal);
   }
   function openDiagModal() { openModal("diagModal"); }
   function closeDiagModal() { closeModal("diagModal"); }
@@ -12051,10 +12578,49 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         hint.textContent = "Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.";
       }
     }
+    if (typeof _refreshAceDryStatus === "function" && $("aceDryModal") && $("aceDryModal").classList.contains("open")) {
+      _refreshAceDryStatus(false);
+    }
   }
 
   function renderFilaments(fil) {
     fil = fil || {};
+    var dryEl = $("aceDryInfo");
+    var dryRow = $("aceDryRow");
+    if (dryEl) {
+      var boxes = Array.isArray(fil.ace_boxes) ? fil.ace_boxes : [];
+      window._lastAceBoxes = boxes;
+      if (!boxes.length) {
+        if (dryRow) dryRow.style.display = "none";
+        dryEl.textContent = "";
+      } else {
+        var _lang = (typeof currentLang === "string" && currentLang) || ($("langSelect") && $("langSelect").value) || "pt";
+        var _tOff = typeof translateText === "function" ? translateText("desligada", _lang) : "desligada";
+        var _tDry = typeof translateText === "function" ? translateText("secando", _lang) : "secando";
+        var _tRem = typeof translateText === "function" ? translateText("restam", _lang) : "restam";
+        var _tCont = typeof translateText === "function" ? translateText("contínua", _lang) : "contínua";
+        dryEl.textContent = boxes.map(function (b) {
+          var bName = b.name || "ACE Pro";
+          var txt = bName + " " + (b.index + 1) + ": ";
+          if (b.drying && b.drying.active) {
+            var tVal = b.drying.target_temp != null ? Math.round(b.drying.target_temp) : "--";
+            txt += _tDry + " " + tVal + "°C";
+            if (b.drying.unlimited) txt += " · ∞";
+            else if (b.drying.remain_time != null) txt += " · " + _tRem + " " + _fmtRemainDry(b.drying.remain_time);
+          } else {
+            txt += _tOff;
+          }
+          if (b.temp != null) txt += " · " + Math.round(b.temp) + "°C";
+          if (b.humidity != null && b.humidity > 0) txt += " · " + Math.round(b.humidity) + "%";
+          return txt;
+        }).join("  |  ");
+        if (dryRow) dryRow.style.display = "flex";
+        if (typeof _refreshAceDryStatus === "function" && $("aceDryModal") && $("aceDryModal").classList.contains("open")) {
+          _refreshAceDryStatus(false);
+        }
+      }
+    }
+
     var slots = fil.slots || [];
     if (!slots.length) {
       slots = [0, 1, 2, 3].map(function (i) {
@@ -12107,43 +12673,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       $("activeSlotLabel").textContent = (jobNums.length === 1 ? "Canal " : "Canais ") + jobNums.join(", ") + " na tarefa";
     } else {
       $("activeSlotLabel").textContent = slots.length + " canais";
-    }
-    var dryEl = $("aceDryInfo");
-    var dryRow = $("aceDryRow");
-    if (dryEl) {
-      var boxes = Array.isArray(fil.ace_boxes) ? fil.ace_boxes : [];
-      window._lastAceBoxes = boxes;
-      if (!boxes.length) {
-        if (dryRow) dryRow.style.display = "none";
-        dryEl.textContent = "";
-      } else {
-        var _lang = (typeof currentLang === "string" && currentLang) || ($("langSelect") && $("langSelect").value) || "pt";
-        var _tOff = typeof translateText === "function" ? translateText("desligada", _lang) : "desligada";
-        var _tDry = typeof translateText === "function" ? translateText("secando", _lang) : "secando";
-        var _tRem = typeof translateText === "function" ? translateText("restam", _lang) : "restam";
-        dryEl.textContent = boxes.map(function (b) {
-          var bName = b.name || "ACE Pro";
-          var txt = bName + " " + (b.index + 1) + ": ";
-          var hasMod = (b.ntc_series_kohm || 0) > 0;
-          if (b.drying && b.drying.active) {
-            txt += _tDry + " " + (b.drying.target_temp || "--") + "°C";
-            if (hasMod && b.drying.raw_target_temp != null) txt += " (fw " + b.drying.raw_target_temp + "°C)";
-            if (b.drying.remain_time != null) txt += " · " + _tRem + " " + b.drying.remain_time + " min";
-          } else {
-            txt += _tOff;
-          }
-          if (b.temp != null) {
-            txt += " · " + b.temp + "°C";
-            if (hasMod && b.raw_temp != null) txt += " (fw " + b.raw_temp + "°C)";
-          }
-          if (b.humidity != null && b.humidity > 0) txt += " · " + b.humidity + "%";
-          return txt;
-        }).join("  |  ");
-        if (dryRow) dryRow.style.display = "flex";
-        if (typeof _refreshAceDryStatus === "function" && $("aceDryModal") && $("aceDryModal").classList.contains("open")) {
-          _refreshAceDryStatus(false);
-        }
-      }
     }
   }
 
@@ -12511,6 +13040,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     if (!d || d.type !== "status") { if (d && d.type === "notice") showNotice(d.text, !!d.error); return; }
 
     lastStatus = d;
+    if (d.print_prefs && d.print_prefs.language && !window._wbLangManualLock) {
+      var _plEarly = d.print_prefs.language;
+      if (["pt","en","es","de","fr","it","zh","ru","ja"].indexOf(_plEarly) >= 0) {
+        currentLang = _plEarly;
+      }
+    }
     renderBridge(d.bridge || {});
     renderUpload(d.upload || null);
     renderFilaments(d.filaments || {});
@@ -12881,14 +13416,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     closeSlotModal();
   };
 
-  // Smart auto-refresh for printer & ACE Pro (25s when focused, 3 min in background, immediate on focus/tab return)
+  // Smart auto-refresh for printer & ACE Pro (12s when focused, 3 min in background, immediate on focus/tab return)
   var _lastAutoRefreshTs = 0;
   var _autoRefreshTimer = null;
   function _triggerAutoRefresh(forceNow) {
     var d = lastStatus || {};
     if (!d.login || !d.printer || !d.printer.id || !d.printer.online) return;
     var nowMs = Date.now();
-    var minGap = forceNow ? 10000 : 14000;
+    var minGap = forceNow ? 8000 : 10000;
     if ((nowMs - _lastAutoRefreshTs) < minGap) return;
     _lastAutoRefreshTs = nowMs;
     B.postMessage({ type: "wb_refresh_all", silent: true, reason: forceNow ? "focus" : "auto" });
@@ -12896,7 +13431,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   function _scheduleAutoRefresh() {
     if (_autoRefreshTimer) { clearTimeout(_autoRefreshTimer); _autoRefreshTimer = null; }
     var isActive = (document.visibilityState === "visible") && (typeof document.hasFocus === "function" ? document.hasFocus() : true);
-    var interval = isActive ? 25000 : 180000;
+    var interval = isActive ? 12000 : 180000;
     _autoRefreshTimer = setTimeout(function () {
       _triggerAutoRefresh(false);
       _scheduleAutoRefresh();
@@ -12910,54 +13445,100 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   });
   _scheduleAutoRefresh();
 
-  // Modal: Secadora ACE Pro
-  function _fmtDurShort(mins) {
-    var m = parseInt(mins || 0, 10);
-    if (m >= 60 && m % 60 === 0) return (m / 60) + "h";
-    return m + " min";
+  // Modal: Secadora ACE Pro & NTC 100K
+  function _fmtDurShort(mins, unlimited) {
+    if (unlimited) return "∞";
+    var m = Math.max(0, parseInt(mins || 0, 10));
+    if (m < 60) return m + " min";
+    var h = Math.round((m / 60) * 10) / 10;
+    return (h % 1 === 0 ? String(Math.round(h)) : h.toFixed(1)) + "h";
+  }
+  function _fmtRemainDry(mins) {
+    var m = Math.max(0, parseInt(mins || 0, 10));
+    if (m < 60) return m + " min";
+    var h = Math.floor(m / 60);
+    var r = m % 60;
+    return r ? (h + "h " + r + "m") : (h + "h");
+  }
+  function _minsToHoursStr(mins) {
+    var m = Math.max(30, Math.min(1440, parseInt(mins || 240, 10) || 240));
+    var h = Math.round((m / 60) * 2) / 2;
+    return h % 1 === 0 ? String(Math.round(h)) : h.toFixed(1);
+  }
+  function _hoursInputToMins() {
+    var raw = parseFloat(($("aceDryHours") && $("aceDryHours").value) || "4");
+    if (isNaN(raw) || raw < 0.5) raw = 0.5;
+    if (raw > 24) raw = 24;
+    return Math.max(30, Math.min(1440, Math.round(raw * 60)));
   }
   function _calcNtcMaxReal(maxFw, rs, beta) {
-    if (!rs || rs <= 0) return maxFw;
+    if (!rs || rs <= 0) return Math.round(maxFw);
     var r0 = 100.0, t0 = 298.15;
     var rTot = r0 * Math.exp(beta * ((1.0 / (maxFw + 273.15)) - (1.0 / t0)));
     var rReal = rTot - rs;
-    if (rReal <= 0.2) return maxFw;
+    if (rReal <= 0.2) return Math.round(maxFw);
     var invT = (1.0 / t0) + (Math.log(rReal / r0) / beta);
     return Math.round((1.0 / invT) - 273.15);
   }
-  function _renderAceCustomPresets() {
-    var wrap = $("aceDryCustomPresets");
+  function _syncAceUnlimitedInput() {
+    var chk = $("aceDryUnlimited");
+    var hr = $("aceDryHours");
+    if (hr && chk) hr.disabled = !!chk.checked;
+  }
+  function _getDefaultAcePresets() {
+    var boxes = Array.isArray(window._lastAceBoxes) ? window._lastAceBoxes : [];
+    var maxFw = boxes.length ? (boxes[0].max_temp || 55) : 55;
+    var absT = maxFw >= 65 ? 65 : 55;
+    return [
+      { id: "def_pla", name: "PLA", temp: 45, duration: 240, unlimited: false },
+      { id: "def_petg", name: "PETG", temp: 55, duration: 360, unlimited: false },
+      { id: "def_tpu", name: "TPU", temp: 50, duration: 360, unlimited: false },
+      { id: "def_abs", name: "ABS/ASA", temp: absT, duration: 480, unlimited: false }
+    ];
+  }
+  function _renderAcePresets() {
+    var wrap = $("aceDryPresetsList");
+    var emptyEl = $("aceDryPresetsEmpty");
     if (!wrap) return;
-    var presets = Array.isArray(lastPrefs && lastPrefs.drying_presets) ? lastPrefs.drying_presets : [];
+    var presets = (lastPrefs && Array.isArray(lastPrefs.drying_presets))
+      ? lastPrefs.drying_presets
+      : _getDefaultAcePresets();
     wrap.innerHTML = "";
     if (!presets.length) {
       wrap.style.display = "none";
+      if (emptyEl) emptyEl.style.display = "block";
       return;
     }
+    if (emptyEl) emptyEl.style.display = "none";
     var _lang = (typeof currentLang === "string" && currentLang) || ($("langSelect") && $("langSelect").value) || "en";
     var _delTitle = typeof translateText === "function" ? translateText("Remover preset", _lang) : "Remover preset";
     presets.forEach(function (p, i) {
       var chip = document.createElement("span");
-      chip.style.cssText = "display:inline-flex; align-items:center; gap:2px;";
+      chip.style.cssText = "display:inline-flex; align-items:center; gap:1px; background:var(--surface-2); border:1px solid var(--border); border-radius:var(--r-sm); padding-left:2px;";
       var btn = document.createElement("button");
       btn.type = "button";
       btn.className = "btn-sm ghost";
-      btn.textContent = p.name + " " + p.temp + "°C · " + _fmtDurShort(p.duration);
+      btn.style.cssText = "border:0; padding:3px 6px;";
+      btn.textContent = p.name + " " + Math.round(p.temp) + "°C · " + _fmtDurShort(p.duration, !!p.unlimited);
       btn.onclick = function () {
-        $("aceDryTemp").value = String(p.temp);
-        $("aceDryDuration").value = String(p.duration);
+        $("aceDryTemp").value = String(Math.round(p.temp));
+        if ($("aceDryHours")) $("aceDryHours").value = _minsToHoursStr(p.duration);
+        if ($("aceDryUnlimited")) $("aceDryUnlimited").checked = !!p.unlimited;
+        _syncAceUnlimitedInput();
       };
       var del = document.createElement("button");
       del.type = "button";
       del.className = "btn-sm ghost";
       del.textContent = "×";
       del.title = _delTitle;
-      del.style.cssText = "padding:2px 6px; min-width:auto; color:var(--fg-muted);";
+      del.setAttribute("aria-label", _delTitle);
+      del.style.cssText = "border:0; padding:2px 5px; min-width:auto; color:var(--fg-muted);";
       del.onclick = function () {
         var next = presets.slice();
         next.splice(i, 1);
         lastPrefs.drying_presets = next;
-        _renderAceCustomPresets();
+        lastPrefs.drying_presets_initialized = true;
+        _renderAcePresets();
         B.postMessage({ type: "wb_set_print_prefs", _section: "drying_presets", drying_presets: next });
       };
       chip.appendChild(btn);
@@ -12988,48 +13569,45 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     var idx = sel && sel.value ? parseInt(sel.value, 10) : 0;
     var b = boxes.filter(function (x) { return x.index === idx; })[0] || boxes[0];
     var stEl = $("aceDryStatusLine");
+    var maxHintEl = $("aceDryMaxHint");
+    var _lang = (typeof currentLang === "string" && currentLang) || ($("langSelect") && $("langSelect").value) || "en";
     if (!b) {
       if (stEl) stEl.textContent = "-";
+      if (maxHintEl) maxHintEl.textContent = "";
+      _renderAcePresets();
       return;
     }
     var bName = b.name || "ACE Pro";
     var maxFw = b.max_temp || 55;
-    var maxReal = b.max_real_temp || maxFw;
+    var maxReal = Math.round(b.max_real_temp || maxFw);
     var hasMod = (b.ntc_series_kohm || 0) > 0;
     if ($("aceDryModalTitle")) $("aceDryModalTitle").textContent = bName;
     if ($("aceDryTemp")) $("aceDryTemp").max = String(Math.max(maxFw, maxReal));
-    var absBtn = $("aceDryPresetAbs");
-    if (absBtn) {
-      var absT = maxFw >= 65 ? 65 : 55;
-      absBtn.setAttribute("data-temp", String(absT));
-      absBtn.textContent = "ABS/ASA " + absT + "°C · 8h";
+    if (maxHintEl) {
+      maxHintEl.textContent = hasMod ? ("(máx. " + maxReal + "°C)") : ("(máx. " + maxFw + "°C)");
     }
-    var _lang = (typeof currentLang === "string" && currentLang) || ($("langSelect") && $("langSelect").value) || "en";
     var _tOff = typeof translateText === "function" ? translateText("desligada", _lang) : "desligada";
+    var _tCont = typeof translateText === "function" ? translateText("contínua", _lang) : "contínua";
     var txt = bName + " " + (b.index + 1) + ": ";
     if (b.drying && b.drying.active) {
-      txt += (b.drying.target_temp || 45) + "°C";
-      if (hasMod && b.drying.raw_target_temp != null) txt += " (fw " + b.drying.raw_target_temp + "°C)";
-      if (b.drying.remain_time != null) txt += " · " + b.drying.remain_time + " min";
+      txt += Math.round(b.drying.target_temp || 45) + "°C";
+      if (b.drying.unlimited) txt += " · " + _tCont + " (∞)";
+      else if (b.drying.remain_time != null) txt += " · " + _fmtRemainDry(b.drying.remain_time);
     } else {
       txt += _tOff;
     }
-    if (b.temp != null) {
-      txt += " · " + b.temp + "°C";
-      if (hasMod && b.raw_temp != null) txt += " (fw " + b.raw_temp + "°C)";
-    }
-    if (b.humidity != null && b.humidity > 0) txt += " · " + b.humidity + "%";
+    if (b.temp != null) txt += " · " + Math.round(b.temp) + "°C";
+    if (b.humidity != null && b.humidity > 0) txt += " · " + Math.round(b.humidity) + "%";
     if (stEl) stEl.textContent = txt;
     if (fillInputs !== false) {
       if (b.drying) {
-        if (b.drying.target_temp) $("aceDryTemp").value = b.drying.target_temp;
-        if (b.drying.duration) $("aceDryDuration").value = b.drying.duration;
+        if (b.drying.target_temp) $("aceDryTemp").value = String(Math.round(b.drying.target_temp));
+        if (b.drying.duration && $("aceDryHours")) $("aceDryHours").value = _minsToHoursStr(b.drying.duration);
+        if ($("aceDryUnlimited")) $("aceDryUnlimited").checked = !!b.drying.unlimited;
       }
-      if ($("aceNtcSeries")) $("aceNtcSeries").value = String(lastPrefs && lastPrefs.ace_ntc_series_kohm != null ? lastPrefs.ace_ntc_series_kohm : (b.ntc_series_kohm || 0));
-      if ($("aceNtcBeta")) $("aceNtcBeta").value = String(lastPrefs && lastPrefs.ace_ntc_beta != null ? lastPrefs.ace_ntc_beta : (b.ntc_beta || 3950));
-      _refreshAceNtcHint(maxFw);
+      _syncAceUnlimitedInput();
     }
-    _renderAceCustomPresets();
+    _renderAcePresets();
   }
   function openAceDryModal() {
     var boxes = Array.isArray(window._lastAceBoxes) ? window._lastAceBoxes : [];
@@ -13047,19 +13625,29 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
     if (wrap) wrap.style.display = boxes.length > 1 ? "block" : "none";
     _refreshAceDryStatus(true);
-    if ($("aceDryModal")) $("aceDryModal").classList.add("open");
+    openModal("aceDryModal");
   }
-  function closeAceDryModal() {
-    if ($("aceDryModal")) $("aceDryModal").classList.remove("open");
+  function closeAceDryModal() { closeModal("aceDryModal"); }
+  function openAceNtcModal() {
+    var boxes = Array.isArray(window._lastAceBoxes) ? window._lastAceBoxes : [];
+    var b = boxes[0] || null;
+    if ($("aceNtcSeries")) $("aceNtcSeries").value = String(lastPrefs && lastPrefs.ace_ntc_series_kohm != null ? lastPrefs.ace_ntc_series_kohm : (b ? (b.ntc_series_kohm || 0) : 0));
+    if ($("aceNtcBeta")) $("aceNtcBeta").value = String(lastPrefs && lastPrefs.ace_ntc_beta != null ? lastPrefs.ace_ntc_beta : (b ? (b.ntc_beta || 3950) : 3950));
+    _refreshAceNtcHint(b ? (b.max_temp || 55) : 55);
+    openModal("aceNtcModal");
   }
+  function closeAceNtcModal() { closeModal("aceNtcModal"); }
   if ($("btnOpenAceDry")) $("btnOpenAceDry").onclick = openAceDryModal;
   if ($("aceDryModalClose")) $("aceDryModalClose").onclick = closeAceDryModal;
   if ($("aceDryModalCancel")) $("aceDryModalCancel").onclick = closeAceDryModal;
+  if ($("btnOpenNtc")) $("btnOpenNtc").onclick = openAceNtcModal;
+  if ($("aceNtcModalClose")) $("aceNtcModalClose").onclick = closeAceNtcModal;
+  if ($("aceNtcModalCancel")) $("aceNtcModalCancel").onclick = closeAceNtcModal;
   if ($("aceDryBoxSelect")) $("aceDryBoxSelect").onchange = function () { _refreshAceDryStatus(true); };
+  if ($("aceDryUnlimited")) $("aceDryUnlimited").onchange = _syncAceUnlimitedInput;
   if ($("aceNtcSeries")) $("aceNtcSeries").oninput = function () {
     var boxes = Array.isArray(window._lastAceBoxes) ? window._lastAceBoxes : [];
-    var idx = $("aceDryBoxSelect") && $("aceDryBoxSelect").value ? parseInt($("aceDryBoxSelect").value, 10) : 0;
-    var b = boxes.filter(function (x) { return x.index === idx; })[0] || boxes[0];
+    var b = boxes[0] || null;
     _refreshAceNtcHint(b ? (b.max_temp || 55) : 55);
   };
   if ($("aceNtcBeta")) $("aceNtcBeta").oninput = function () {
@@ -13071,45 +13659,57 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     lastPrefs.ace_ntc_series_kohm = rs;
     lastPrefs.ace_ntc_beta = beta;
     var boxes = Array.isArray(window._lastAceBoxes) ? window._lastAceBoxes : [];
-    var idx = $("aceDryBoxSelect") && $("aceDryBoxSelect").value ? parseInt($("aceDryBoxSelect").value, 10) : 0;
-    var b = boxes.filter(function (x) { return x.index === idx; })[0] || boxes[0];
+    var b = boxes[0] || null;
     _refreshAceNtcHint(b ? (b.max_temp || 55) : 55);
     B.postMessage({ type: "wb_set_print_prefs", _section: "ace_ntc", ace_ntc_series_kohm: rs, ace_ntc_beta: beta });
+    closeAceNtcModal();
+  };
+  if ($("btnAceDryRestorePresets")) $("btnAceDryRestorePresets").onclick = function () {
+    lastPrefs.drying_presets = _getDefaultAcePresets();
+    lastPrefs.drying_presets_initialized = true;
+    _renderAcePresets();
+    B.postMessage({ type: "wb_set_print_prefs", _section: "restore_drying_presets" });
   };
   if ($("btnAceDrySavePreset")) $("btnAceDrySavePreset").onclick = function () {
     var nameEl = $("aceDryPresetName");
     var name = nameEl ? (nameEl.value || "").trim().slice(0, 28) : "";
     if (!name) { if (nameEl) nameEl.focus(); return; }
-    var temp = Math.max(30, Math.min(100, parseInt($("aceDryTemp").value || "45", 10) || 45));
-    var dur = Math.max(30, Math.min(1440, parseInt($("aceDryDuration").value || "240", 10) || 240));
-    var cur = Array.isArray(lastPrefs && lastPrefs.drying_presets) ? lastPrefs.drying_presets.slice() : [];
-    if (cur.length >= 12) cur.shift();
-    cur.push({ id: "p" + Date.now(), name: name, temp: temp, duration: dur });
+    var temp = Math.max(30, Math.min(100, Math.round(parseFloat($("aceDryTemp").value || "45") || 45)));
+    var dur = _hoursInputToMins();
+    var unlimited = !!($("aceDryUnlimited") && $("aceDryUnlimited").checked);
+    var cur = (lastPrefs && Array.isArray(lastPrefs.drying_presets)) ? lastPrefs.drying_presets.slice() : _getDefaultAcePresets();
+    var lowName = name.toLowerCase();
+    var replaced = false;
+    for (var ri = 0; ri < cur.length; ri++) {
+      if ((cur[ri].name || "").toLowerCase() === lowName) {
+        cur[ri] = { id: cur[ri].id || ("p" + Date.now()), name: name, temp: temp, duration: dur, unlimited: unlimited };
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) {
+      if (cur.length >= 16) cur.shift();
+      cur.push({ id: "p" + Date.now(), name: name, temp: temp, duration: dur, unlimited: unlimited });
+    }
     lastPrefs.drying_presets = cur;
+    lastPrefs.drying_presets_initialized = true;
     if (nameEl) nameEl.value = "";
-    _renderAceCustomPresets();
+    _renderAcePresets();
     B.postMessage({ type: "wb_set_print_prefs", _section: "drying_presets", drying_presets: cur });
   };
-  document.querySelectorAll(".ace-dry-preset").forEach(function (btn) {
-    btn.onclick = function () {
-      var t = btn.getAttribute("data-temp");
-      var d = btn.getAttribute("data-dur");
-      if (t) $("aceDryTemp").value = t;
-      if (d) $("aceDryDuration").value = d;
-    };
-  });
   if ($("btnAceDryStart")) $("btnAceDryStart").onclick = function () {
     var sel = $("aceDryBoxSelect");
     var boxIdx = sel && sel.value ? parseInt(sel.value, 10) : 0;
-    var temp = parseInt($("aceDryTemp").value || "45", 10);
-    var dur = parseInt($("aceDryDuration").value || "240", 10);
-    B.postMessage({ type: "wb_set_drying", box_index: boxIdx, active: true, temp: temp, duration: dur });
+    var temp = Math.round(parseFloat($("aceDryTemp").value || "45") || 45);
+    var unlimited = !!($("aceDryUnlimited") && $("aceDryUnlimited").checked);
+    var dur = unlimited ? 60 : _hoursInputToMins();
+    B.postMessage({ type: "wb_set_drying", box_index: boxIdx, active: true, temp: temp, duration: dur, unlimited: unlimited });
     closeAceDryModal();
   };
   if ($("btnAceDryStop")) $("btnAceDryStop").onclick = function () {
     var sel = $("aceDryBoxSelect");
     var boxIdx = sel && sel.value ? parseInt(sel.value, 10) : 0;
-    B.postMessage({ type: "wb_set_drying", box_index: boxIdx, active: false, temp: 0, duration: 0 });
+    B.postMessage({ type: "wb_set_drying", box_index: boxIdx, active: false, temp: 0, duration: 0, unlimited: false });
     closeAceDryModal();
   };
   $("btnFeed").onclick = function () { B.postMessage({ type: "wb_extruder", action: "feed", slot: selectedSlot }); };
@@ -13846,6 +14446,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   if ($("langWelcomeClose")) $("langWelcomeClose").onclick = function () { _confirmLangWelcome(_welcomeSelectedLang); };
 
   var I18N_EN = {
+    "Termistor NTC": "NTC Thermistor",
+    "Configurar": "Configure",
+    "Duração (h)": "Duration (h)",
+    "Duração da secagem em horas": "Drying duration in hours",
+    "Secagem contínua (ilimitada)": "Continuous drying (unlimited)",
+    "Envia 1h e renova automaticamente a cada 30 min até você parar": "Sends 1h and automatically renews every 30 min until you stop",
+    "Nenhum preset salvo.": "No presets saved.",
+    "Salvar / substituir preset": "Save / replace preset",
+    "Restaurar padrões": "Restore defaults",
+    "Presets padrão restaurados.": "Default presets restored.",
+    "contínua": "continuous",
     "Salvar preset personalizado": "Save custom preset",
     "Nome do preset (ex.: PA-CF)": "Preset name (e.g. PA-CF)",
     "Salvar preset": "Save preset",
@@ -13878,8 +14489,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     "Unidade ACE Pro": "ACE Pro unit",
     "Temperatura (°C)": "Temperature (°C)",
     "Temperatura de secagem": "Drying temperature",
-    "Duração (min)": "Duration (min)",
-    "Duração da secagem em minutos": "Drying duration in minutes",
     "Parar secagem": "Stop drying",
     "Iniciar secagem": "Start drying",
     "Comando de secagem rejeitado.": "Drying command rejected.",
@@ -14222,7 +14831,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     "A impressora está offline na nuvem.": "The printer is offline on the cloud."
   };
 
-  var I18N_EXTRA = {"es": {"Impressora": "Impresora", "Trocar": "Cambiar", "Informações do dispositivo": "Información del dispositivo", "Modelo": "Modelo", "Uso total": "Uso total", "Sinal": "Señal", "Placa de impressão": "Placa de impresión", "Bocal": "Boquilla", "Arquivos salvos": "Archivos guardados", "Impressora · USB · Nuvem": "Impresora · USB · Nube", "Ponte ativa": "Puente activo", "Copiar API": "Copiar API", "Tema": "Tema", "Claro": "Claro", "Escuro": "Oscuro", "Idioma": "Idioma", "Nuvem (2 GB)": "Nube (2 GB)", "Não salvar": "No guardar", "Salvar": "Guardar", "Diagnóstico": "Diagnóstico", "Atualizar": "Actualizar", "Câmera": "Cámara", "Luz": "Luz", "Luz ON": "Luz ON", "Iniciar": "Iniciar", "Reconectar": "Reconectar", "Parar": "Detener", "Câmera desligada.": "Cámara apagada.", "Ao vivo": "En vivo", "Erro": "Error", "Ociosa": "Inactiva", "Imprimindo": "Imprimiendo", "Pausada": "Pausada", "Concluída": "Completada", "Tarefa de impressão": "Tarea de impresión", "Nenhuma impressão ativa": "Sin impresión activa", "Aguardando trabalho": "Esperando trabajo", "Controles disponíveis durante impressão.": "Controles disponibles durante la impresión.", "Camadas": "Capas", "Restante": "Restante", "Término": "Fin", "Filamento": "Filamento", "Pausar": "Pausar", "Retomar": "Reanudar", "Pular peças": "Omitir piezas", "Pular selecionadas": "Omitir seleccionadas", "Pulada": "Omitida", "Controle de impressão": "Control de impresión", "Mesa": "Cama", "Definir": "Aplicar", "Modo de Velocidade": "Modo de Velocidad", "Silencioso": "Silencioso", "Padrão": "Estándar", "Esporte": "Deporte", "Ventoinha": "Ventilador", "Assistência": "Asistencia", "Detecção IA": "Detección IA", "Calibração": "Calibración", "Gestão de materiais": "Gestión de materiales", "Mover Eixos": "Mover Ejes", "Extrusora": "Extrusor", "Disponível quando parada": "Disponible cuando está detenida", "Cancelar": "Cancelar", "Fechar": "Cerrar", "PEI Texturizada": "PEI Texturizada", "Low-Temp / Fria": "Baja Temp. / Fría", "PEI Lisa / Transfer": "PEI Lisa / Alta Temp.", "Configurações da mesa aquecida": "Configuración de cama caliente", "Configurações do bico": "Configuración de boquilla", "Selecionar impressora da conta": "Seleccionar impresora", "Conectar conta Anycubic Cloud": "Conectar cuenta Anycubic Cloud", "Entrar": "Iniciar sesión", "Desconectado": "Desconectado", "Verificando conta...": "Verificando cuenta...", "Aço endurecido": "Acero endurecido", "Latão": "Latón", "Em andamento": "En progreso", "Pronta para imprimir": "Lista para imprimir", "Assistência de impressão": "Asistencia de impresión", "Detecção de IA": "Detección IA", "Detecção de espaguete": "Detección de espagueti", "Detecção de objetos estranhos": "Detección de objetos extraños", "Detecção de fim de filamento": "Detección de fin de filamento", "Detecção de entupimento": "Detección de atasco", "Alimentação automática (ACE Pro)": "Alimentación automática (ACE Pro)", "Detecção de tensão da correia": "Detección de tensión de correa", "Calibração PID": "Calibración PID", "Nivelamento da mesa": "Nivelación de cama", "Compensação de Ressonância": "Compensación de resonancia", "Calibração de Fluxo": "Calibración de flujo", "Aplicar calibração no próximo envio": "Aplicar calibración en el próximo envío", "Iniciar Auto Leveling após trocar (desmarque se já está calibrada na máquina)": "Iniciar Auto Leveling al cambiar (desmarcar si ya está calibrada)", "Memória interna da impressora, USB e Nuvem Anycubic": "Memoria interna, USB y Nube Anycubic", "Pendrive (USB)": "USB", "Filtrar arquivos por nome...": "Filtrar archivos por nombre...", "Cores rápidas": "Colores rápidos", "Cor personalizada": "Color personalizado", "Material": "Material", "Visualização via nuvem sem interferir na impressão ativa.": "Vista en vivo sin interferir con la impresión.", "Transmissão ao vivo ativa.": "Transmisión en vivo activa.", "Feche a câmera no app do celular e tente novamente.": "Cierra la cámara en la app móvil e intenta de nuevo.", "Carregando peças da impressão...": "Cargando piezas de la impresión...", "Nenhuma peça disponível para pular nesta impressão.": "No hay piezas disponibles para omitir.", "Iniciar impressão": "Iniciar impresión", "Pronto para imprimir:": "Listo para imprimir:", "Plugin atualizado!": "¡Plugin actualizado!", "O monitoramento inicia automaticamente com a impressora selecionada.": "El monitoreo inicia automáticamente con la impresora seleccionada.", "Enviando...": "Enviando...", "Selecionar idioma": "Seleccionar idioma", "Carregando...": "Cargando...", "Selecione uma impressora.": "Selecciona una impresora.", "Trocando impressora...": "Cambiando impresora...", "Remover arquivo": "Eliminar archivo", "Sem impressora": "Sin impresora", "Falha no envio": "Error al enviar", "Ponte erro": "Error de puente", "Nenhuma peça identificada (ative Excluir objetos no OrcaSlicer).": "Ninguna pieza identificada (activa Excluir objetos en OrcaSlicer).", "Info do dispositivo": "Info del dispositivo", "PEI Lisa": "PEI Lisa", "Placa Fria": "Placa Fría", "0.4mm Aço end.": "0.4mm Acero end.", "0.4mm Latão": "0.4mm Latón", "Ponte offline": "Puente offline", "Ponte...": "Puente...", "Copiado!": "¡Copiado!", "Verificando...": "Verificando...", "Reiniciar": "Reiniciar", "Desligada": "Apagada", "Conectando...": "Conectando...", "Aguardando": "Esperando", "Pronta": "Lista", "Online": "En línea", "Offline": "Sin conexión", "Pular peças na mesa": "Omitir piezas en cama", "Confirmar": "Confirmar", "Limpar tudo": "Limpiar todo", "4 canais": "4 canales", "Em uso": "En uso", "Na tarefa": "En tarea", "Vazio": "Vacío", "Clique no filamento para selecionar": "Clic en un filamento para seleccionar", "Editar": "Editar", "Mover eixo": "Mover ejes", "Extrusor": "Extrusor", "Pronto": "Listo", "Bloqueado na impressão": "Bloqueado al imprimir", "Modo de velocidade": "Modo de velocidad", "Calibração pré-impressão ativa para o próximo envio do OrcaSlicer.": "Calibración previa activa para el próximo envío de OrcaSlicer.", "Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.": "Cambiar la placa en Info del dispositivo activa Auto Leveling automáticamente.", "Excluir": "Eliminar", "Imprimir": "Imprimir", "Imprimir agora": "Imprimir ahora", "Pré-impressão:": "Pre-impresión:", "Nivelamento": "Nivelación", "Ressonância": "Resonancia", "Fluxo": "Flujo", "Carregando arquivos...": "Cargando archivos...", "Buscando arquivos... aguarde alguns segundos.": "Buscando archivos... espera unos segundos.", "Nenhum arquivo encontrado aqui.": "No se encontraron archivos aquí.", "Nenhum arquivo corresponde ao filtro.": "Ningún archivo coincide con el filtro.", "Memória interna": "Memoria interna", "Pendrive USB": "Memoria USB", "Nuvem Anycubic": "Nube Anycubic", "Home todos os eixos": "Home todos los ejes", "Home todos os eixos (X, Y e Z)": "Home todos los ejes (X, Y y Z)", "Home X e Y": "Home X e Y", "Home Z": "Home Z", "Mover Y+": "Mover Y+", "Mover Y-": "Mover Y-", "Mover X-": "Mover X-", "Mover X+": "Mover X+", "Subir Z": "Subir Z", "Descer Z": "Bajar Z", "Movimento manual (Destravar motores)": "Movimiento manual (Desbloquear motores)", "Recuar filamento da extrusora": "Retraer filamento del extrusor", "Carregar / Extrudar canal selecionado": "Cargar / Extruir canal seleccionado", "Editar cor e material do filamento selecionado": "Editar color y material del filamento", "Ligar/Desligar luz da câmera": "Encender/Apagar luz de cámara", "Tela cheia": "Pantalla completa", "Forçar atualização da Anycubic Cloud": "Forzar actualización desde Anycubic Cloud", "Atualizar status, filamentos e trabalho da nuvem agora": "Actualizar estado, filamentos y trabajo ahora", "Trocar impressora": "Cambiar impresora", "Configurações da mesa aquecida / placa": "Configuración de cama / placa", "Configurações do bico (diâmetro e material)": "Configuración de boquilla (diámetro y material)", "Ver e imprimir arquivos salvos na impressora, USB ou Nuvem": "Ver e imprimir archivos en impresora, USB o Nube", "Copiar API Key da ponte local 127.0.0.1:5766": "Copiar API Key del puente local 127.0.0.1:5766", "Verificar atualizações do plugin no GitHub": "Buscar actualizaciones del plugin en GitHub", "Parar impressão": "Detener impresión", "Motores destravados para movimento manual.": "Motores desbloqueados para movimiento manual.", "Extrudindo filamento no bico...": "Extruyendo filamento en la boquilla...", "Recuando filamento na extrusora...": "Retrayendo filamento en el extrusor...", "Configurações salvas.": "Configuración guardada.", "Solicitação enviada para a impressora.": "Solicitud enviada a la impresora.", "Dados atualizados da Anycubic Cloud.": "Datos actualizados desde Anycubic Cloud.", "Atualizando dados da Anycubic Cloud...": "Actualizando datos de Anycubic Cloud...", "Lista de peças atualizada.": "Lista de piezas actualizada.", "Selecione pelo menos uma peça para pular.": "Selecciona al menos una pieza para omitir.", "A impressora está offline na nuvem.": "La impresora está sin conexión en la nube.", "A impressora está offline na Anycubic Cloud.": "La impresora está sin conexión en Anycubic Cloud.", "Movimentação bloqueada durante impressão ativa.": "Movimiento bloqueado durante impresión activa.", "Destravamento bloqueado durante impressão ativa.": "Desbloqueo bloqueado durante impresión activa.", "Controle de extrusor bloqueado durante impressão ativa.": "Control de extrusor bloqueado durante impresión activa.", "Modo de velocidade só pode ser alterado durante uma impressão.": "El modo de velocidad solo se puede cambiar durante una impresión.", "Branco": "Blanco", "Preto": "Negro", "Verde": "Verde", "Laranja": "Naranja", "Vermelho": "Rojo", "Azul": "Azul", "Amarelo": "Amarillo", "Dourado": "Dorado", "Cinza": "Gris", "Rosa": "Rosa", "Alvo": "Objetivo", "Aquecendo": "Calentando", "Aquecendo bocal": "Calentando boquilla", "Aquecendo mesa": "Calentando cama", "Nivelando mesa": "Nivelando cama", "Pausando...": "Pausando...", "Retomando...": "Reanudando...", "Parando...": "Deteniendo...", "Falhou / Parada": "Falló / Detenida", "Inativo": "Inactivo", "Sem sinal": "Sin señal", "Selecione uma impressora primeiro.": "Selecciona una impresora primero.", "Dados inválidos.": "Datos inválidos.", "Consulta já em andamento.": "Consulta ya en curso.", "PID Calibration": "Calibración PID", "Otimiza o controle de temperatura do bocal e da mesa para evitar flutuações.": "Optimiza el control de temperatura de la boquilla y la cama para evitar fluctuaciones.", "Resonance Compensation": "Compensación de Resonancia", "Mede e compensa vibrações mecânicas (Input Shaper) para maior precisão e velocidade.": "Mide y compensa las vibraciones mecánicas (Input Shaper) para mayor precisión y velocidad.", "Auto Leveling": "Nivelación Automática", "LeviQ 3.0 mede e compensa desvios da placa de impressão. Ativado automaticamente ao trocar a placa.": "LeviQ 3.0 mide y compensa las desviaciones de la placa. Se activa automáticamente al cambiar la placa.", "Active Noise Cancellation": "Cancelación Activa de Ruido", "Medição ativa de ruído dos motores para reduzir barulho durante a impressão.": "Medición activa del ruido de los motores para reducir el sonido durante la impresión.", "Configurações de Detecção IA": "Configuración de Detección IA", "Detecção de Espaguete": "Detección de Espagueti", "Monitora falhas de extrusão via câmera durante a impressão.": "Monitorea fallos de extrusión mediante la cámara durante la impresión.", "Detecção de Objetos Estranhos": "Detección de Objetos Extraños", "Verifica a mesa antes de iniciar a impressão.": "Verifica la cama antes de iniciar la impresión.", "Alerta de ruptura de filamento": "Alerta de rotura de filamento", "Alerta e pausa a impressão ao detectar fim ou ruptura de filamento, evitando impressão vazia.": "Alerta y pausa la impresión al detectar fin o rotura de filamento, evitando imprimir en vacío.", "Alerta de entupimento de filamento": "Alerta de atasco de filamento", "Alerta e pausa a impressão ao detectar obstrução anormal do bocal, evitando impressão vazia.": "Alerta y pausa la impresión al detectar una obstrucción anormal de la boquilla, evitando imprimir en vacío.", "Alimentação automática": "Alimentación automática", "Quando o filamento acabar, troca automaticamente para outro slot do mesmo tipo e cor para continuar a impressão.": "Cuando se acaba el filamento, cambia automáticamente a otra ranura del mismo material y color para continuar.", "Detecção de correia": "Detección de correa", "Monitora o estado da correia e alerta ao detectar folga, deslizamento ou anomalias.": "Monitorea el estado de la correa y alerta al detectar holgura, deslizamiento o anomalías.", "Câmera desligada. Clique em": "Cámara apagada. Haz clic en", "para abrir o vídeo ao vivo.": "para abrir el video en vivo.", "Secadora": "Secador", "Controlar secadora ACE Pro": "Controlar secador ACE Pro", "Secadora ACE Pro": "Secador ACE Pro", "Unidade": "Unidad", "Unidade ACE Pro": "Unidad ACE Pro", "Temperatura (°C)": "Temperatura (°C)", "Temperatura de secagem": "Temperatura de secado", "Duração (min)": "Duración (min)", "Duração da secagem em minutos": "Duración del secado en minutos", "Parar secagem": "Detener secado", "Iniciar secagem": "Iniciar secado", "Comando de secagem rejeitado.": "Comando de secado rechazado.", "desligada": "apagada", "secando": "secando", "restam": "restan", "Região": "Región", "Região da nuvem": "Región de la nube", "Região da nuvem alterada para China Mainland.": "Región de la nube cambiada a China Mainland.", "Região da nuvem alterada para Global.": "Región de la nube cambiada a Global.", "Cole o token RS256 (eyJ...) ou linha do log aqui...": "Pega el token RS256 (eyJ...) o la línea del log aquí...", "A impressora não conseguiu listar os arquivos internos.": "La impresora no pudo listar los archivos internos.", "A impressão já está pausada.": "La impresión ya está en pausa.", "A impressão não está pausada.": "La impresión no está en pausa.", "A nuvem não retornou o ID da tarefa ativa.": "La nube no devolvió el ID de la tarea activa.", "A ponte local ainda está iniciando.": "El puente local aún se está iniciando.", "Abrindo câmera da impressora...": "Abriendo cámara de la impresora...", "Abrindo câmera...": "Abriendo cámara...", "Aguardando confirmação": "Esperando confirmación", "Ajustar velocidade da ventoinha (%)": "Ajustar velocidad del ventilador (%)", "Alimentando filamento": "Alimentando filamento", "Alternar idioma (Português / English)": "Cambiar idioma", "Ao selecionar uma placa diferente da última calibrada, o": "Al seleccionar una placa distinta a la última calibrada, el", "Aquecendo mesa e bocal": "Calentando cama y boquilla", "Assistência de impressão enviada para a Kobra X.": "Asistencia de impresión enviada a la impresora.", "Baixando arquivo": "Descargando archivo", "Cabeçote da extrusora": "Cabezal del extrusor", "Calibrando": "Calibrando", "Calibrando fluxo": "Calibrando flujo", "Calibrando offset Z": "Calibrando offset Z", "Calibração da impressora": "Calibración de impresora", "Calibração de fluxo": "Calibración de flujo", "Calibração programada para a próxima impressão (impressora ocupada).": "Calibración programada para la próxima impresión (impresora ocupada).", "Carregando impressoras...": "Cargando impresoras...", "Clique para alternar entre Não salvar na nuvem (temporário, economiza cota 2 GB) e Salvar na nuvem": "Clic para alternar entre No guardar en la nube (temporal, ahorra cuota de 2 GB) y Guardar en la nube", "Compensando eixo Z": "Compensando eje Z", "Compensando vibração": "Compensando vibración", "Compensação de ressonância (Input Shaping)": "Compensación de resonancia (Input Shaping)", "Conectando à câmera...": "Conectando a la cámara...", "Conexão Agora encerrada.": "Conexión Agora cerrada.", "Conexão perdida. Clique em Reconectar.": "Conexión perdida. Haz clic en Reconectar.", "Configurações da placa": "Configuración de placa", "Conta Anycubic": "Cuenta Anycubic", "Cor RGB inválida.": "Color RGB inválido.", "Cortando filamento": "Cortando filamento", "Câmera desligada. Clique em Iniciar para abrir o vídeo ao vivo.": "Cámara apagada. Haz clic en Iniciar para ver el video en vivo.", "Câmera indisponível.": "Cámara no disponible.", "Define se os G-codes enviados ficam salvos na nuvem Anycubic (2 GB) ou se são apagados após uso": "Define si los G-codes enviados se guardan en la nube Anycubic (2 GB) o se borran tras su uso", "Detectando objetos": "Detectando objetos", "Detecção de IA aplicada na Kobra X.": "Detección IA aplicada a la impresora.", "Detecção de correia / perda de passo": "Detección de correa / pérdida de pasos", "Detecção de espaguete (IA)": "Detección de espagueti (IA)", "Detecção de objeto estranho na mesa": "Detección de objeto extraño en cama", "Diagnóstico MQTT (payloads brutos)": "Diagnóstico MQTT (payloads sin procesar)", "Entrando no canal Agora...": "Uniéndose al canal Agora...", "Enviando comando para iniciar impressão...": "Enviando comando para iniciar impresión...", "Envio concluído": "Subida completada", "Estabelecendo transmissão...": "Estableciendo transmisión...", "Expondo camada": "Exponiendo capa", "Falha de sinalização.": "Error de señalización.", "Fatiando": "Laminando", "Faça login na Anycubic Cloud antes de iniciar uma impressão.": "Inicia sesión en Anycubic Cloud antes de iniciar una impresión.", "Faça login na Anycubic Cloud primeiro.": "Inicia sesión en Anycubic Cloud primero.", "Faça login para controlar.": "Inicia sesión para controlar.", "Faça login para usar a câmera.": "Inicia sesión para usar la cámara.", "Finalizando operação de filamento...": "Finalizando operación de filamento...", "ID do arquivo na nuvem não informado.": "No se proporcionó el ID del archivo en la nube.", "Impressora já está imprimindo": "La impresora ya está imprimiendo", "Impressora não encontrada nesta conta.": "Impresora no encontrada en esta cuenta.", "Impressora offline": "Impresora sin conexión", "Impressora offline na Anycubic Cloud.": "Impresora sin conexión en Anycubic Cloud.", "Impressora offline na nuvem.": "Impresora sin conexión en la nube.", "Impressão cancelada antes do início.": "Impresión cancelada antes de comenzar.", "Impressão pausada.": "Impresión pausada.", "Impressão pendente cancelada.": "Impresión pendiente cancelada.", "Iniciando impressão": "Iniciando impresión", "Iniciar impressão deste arquivo": "Iniciar impresión de este archivo", "Limpando bocal": "Limpiando boquilla", "Limpando resíduos": "Limpiando residuos", "Login Anycubic Cloud necessário": "Inicio de sesión en Anycubic Cloud requerido", "Movendo eixos": "Moviendo ejes", "Movendo filamento": "Moviendo filamento", "Nenhum dado MQTT recebido ainda.": "Aún no se recibieron datos MQTT.", "Nenhum pendrive USB respondeu (verifique se há um USB conectado na impressora).": "No respondió ninguna unidad USB (verifica que esté conectada a la impresora).", "Nenhuma calibração selecionada.": "Ninguna calibración seleccionada.", "Nenhuma impressora selecionada.": "Ninguna impresora seleccionada.", "Nenhuma impressão ativa encontrada nesta impressora.": "No se encontró impresión activa en esta impresora.", "Nenhuma impressão ativa encontrada.": "No se encontró impresión activa.", "Nivelamento automático da mesa": "Nivelación automática de cama", "Nome do arquivo não informado.": "Nombre de archivo no proporcionado.", "Não foi possível abrir o vídeo.": "No se pudo abrir el video.", "Não foi possível copiar a chave.": "No se pudo copiar la clave.", "Não foi possível iniciar a câmera.": "No se pudo iniciar la cámara.", "Opções aplicadas ao iniciar impressão de um arquivo salvo": "Opciones aplicadas al iniciar un archivo guardado", "Origem de arquivo inválida.": "Origen de archivo inválido.", "Origem de arquivos inválida.": "Origen de archivos inválido.", "Pausar e retomar só funcionam quando a impressão já começou.": "Pausar y reanudar solo funcionan una vez iniciada la impresión.", "Preparando impressão": "Preparando impresión", "Pré-aquecendo": "Precalentando", "Purgando bocal": "Purgando boquilla", "Recarga automática": "Recarga automática", "Reinicie o OrcaSlicer para ativar a nova versão.": "Reinicia OrcaSlicer para activar la nueva versión.", "Reservando espaço na nuvem": "Reservando espacio en la nube", "Resfriando bocal": "Enfriando boquilla", "Resfriando mesa": "Enfriando cama", "Retraindo filamento": "Retrayendo filamento", "Secando filamento": "Secando filamento", "Sem resposta da impressora via MQTT. Verifique se ela está online e tente Atualizar.": "Sin respuesta de la impresora por MQTT. Verifica que esté en línea y pulsa Actualizar.", "Sem vídeo Agora. Feche a câmera no app do celular e tente novamente.": "Sin video Agora. Cierra la cámara en la app móvil e inténtalo de nuevo.", "Sem vídeo. Verifique se a câmera não está aberta no celular.": "Sin video. Verifica que la cámara no esté abierta en el móvil.", "Sinalização encerrada.": "Señalización cerrada.", "Varredura de ressonância": "Barrido de resonancia", "Ver/Imprimir/Excluir arquivos da impressora, pendrive USB e Nuvem": "Ver/Imprimir/Eliminar archivos de impresora, USB y Nube", "Verificando arquivo": "Verificando archivo", "será ativado automaticamente na próxima impressão.": "se activará automáticamente en la próxima impresión.", "Destaque 2D ao passar o mouse ativo para envios via OrcaSlicer": "Resaltado 2D al pasar el cursor activo para subidas de OrcaSlicer", "Passe o mouse ou clique na peça na mesa": "Pasa el cursor o haz clic en una pieza de la cama", "Carregando peças da placa...": "Cargando piezas de la placa...", "Consultando Anycubic Cloud e impressora...": "Consultando Anycubic Cloud e impresora...", "Nenhuma peça disponível para pular neste trabalho.": "No hay piezas disponibles para omitir en este trabajo.", "Salvar preset personalizado": "Guardar ajuste personalizado", "Nome do preset (ex.: PA-CF)": "Nombre del ajuste (ej.: PA-CF)", "Salvar preset": "Guardar ajuste", "Remover preset": "Eliminar ajuste", "Compensação NTC 100K (hardware modificado)": "Compensación NTC 100K (hardware modificado)", "Resistor em série (kΩ)": "Resistencia en serie (kΩ)", "Beta NTC (K)": "Beta NTC (K)", "Aplicar": "Aplicar", "Deixe 0 kΩ para ACE Pro original.": "Deja 0 kΩ para ACE Pro original.", "Compensação do termistor NTC salva.": "Compensación del termistor NTC guardada.", "Presets de secagem atualizados.": "Ajustes de secado actualizados."}, "de": {"Impressora": "Drucker", "Trocar": "Wechseln", "Informações do dispositivo": "Geräteinformationen", "Modelo": "Modell", "Uso total": "Gesamtnutzung", "Sinal": "Signal", "Placa de impressão": "Druckplatte", "Bocal": "Düse", "Arquivos salvos": "Gespeicherte Dateien", "Impressora · USB · Nuvem": "Drucker · USB · Cloud", "Ponte ativa": "Bridge aktiv", "Copiar API": "API kopieren", "Tema": "Design", "Claro": "Hell", "Escuro": "Dunkel", "Idioma": "Sprache", "Nuvem (2 GB)": "Cloud (2 GB)", "Não salvar": "Nicht speichern", "Salvar": "Speichern", "Diagnóstico": "Diagnose", "Atualizar": "Aktualisieren", "Câmera": "Kamera", "Luz": "Licht", "Luz ON": "Licht AN", "Iniciar": "Starten", "Reconectar": "Neu verbinden", "Parar": "Stopp", "Câmera desligada.": "Kamera aus.", "Ao vivo": "Live", "Erro": "Fehler", "Ociosa": "Bereit", "Imprimindo": "Druckt", "Pausada": "Pausiert", "Concluída": "Fertig", "Tarefa de impressão": "Druckauftrag", "Nenhuma impressão ativa": "Kein aktiver Druck", "Aguardando trabalho": "Warte auf Auftrag", "Controles disponíveis durante impressão.": "Steuerung während des Drucks verfügbar.", "Camadas": "Schichten", "Restante": "Verbleibend", "Término": "Ende", "Filamento": "Filament", "Pausar": "Pause", "Retomar": "Fortsetzen", "Pular peças": "Objekte überspringen", "Pular selecionadas": "Auswahl überspringen", "Pulada": "Übersprungen", "Controle de impressão": "Drucksteuerung", "Mesa": "Heizbett", "Definir": "Setzen", "Modo de Velocidade": "Geschwindigkeit", "Silencioso": "Leise", "Padrão": "Standard", "Esporte": "Sport", "Ventoinha": "Lüfter", "Assistência": "Assistenz", "Detecção IA": "KI-Erkennung", "Calibração": "Kalibrierung", "Gestão de materiais": "Materialverwaltung", "Mover Eixos": "Achsen bewegen", "Extrusora": "Extruder", "Disponível quando parada": "Verfügbar im Leerlauf", "Cancelar": "Abbrechen", "Fechar": "Schließen", "PEI Texturizada": "Texturiertes PEI", "Low-Temp / Fria": "Kaltplatte", "PEI Lisa / Transfer": "Glattes PEI", "Configurações da mesa aquecida": "Heizbett-Einstellungen", "Configurações do bico": "Düsen-Einstellungen", "Selecionar impressora da conta": "Drucker auswählen", "Conectar conta Anycubic Cloud": "Anycubic Cloud verbinden", "Entrar": "Anmelden", "Desconectado": "Getrennt", "Verificando conta...": "Konto wird geprüft...", "Aço endurecido": "Gehärteter Stahl", "Latão": "Messing", "Em andamento": "Läuft", "Pronta para imprimir": "Druckbereit", "Assistência de impressão": "Druckassistenz", "Detecção de IA": "KI-Erkennung", "Detecção de espaguete": "Spaghetti-Erkennung", "Detecção de objetos estranhos": "Fremdkörper-Erkennung", "Detecção de fim de filamento": "Filamentende-Erkennung", "Detecção de entupimento": "Verstopfungs-Erkennung", "Alimentação automática (ACE Pro)": "Auto-Zufuhr (ACE Pro)", "Detecção de tensão da correia": "Riemenspannung-Erkennung", "Calibração PID": "PID-Kalibrierung", "Nivelamento da mesa": "Bettnivellierung", "Compensação de Ressonância": "Resonanzkompensation", "Calibração de Fluxo": "Flusskalibrierung", "Aplicar calibração no próximo envio": "Kalibrierung beim nächsten Druck anwenden", "Iniciar Auto Leveling após trocar (desmarque se já está calibrada na máquina)": "Auto-Leveling nach Wechsel starten (abwählen falls kalibriert)", "Memória interna da impressora, USB e Nuvem Anycubic": "Interner Speicher, USB und Anycubic Cloud", "Pendrive (USB)": "USB-Stick", "Filtrar arquivos por nome...": "Dateien nach Namen filtern...", "Cores rápidas": "Schnellfarben", "Cor personalizada": "Benutzerdefinierte Farbe", "Material": "Material", "Visualização via nuvem sem interferir na impressão ativa.": "Cloud-Livebild ohne Störung des aktiven Drucks.", "Transmissão ao vivo ativa.": "Livestream aktiv.", "Feche a câmera no app do celular e tente novamente.": "Kamera in der Handy-App schließen und erneut versuchen.", "Carregando peças da impressão...": "Lade Druckobjekte...", "Nenhuma peça disponível para pular nesta impressão.": "Keine überspringbaren Objekte verfügbar.", "Iniciar impressão": "Druck starten", "Pronto para imprimir:": "Bereit zum Drucken:", "Plugin atualizado!": "Plugin aktualisiert!", "O monitoramento inicia automaticamente com a impressora selecionada.": "Die Überwachung startet automatisch mit dem ausgewählten Drucker.", "Enviando...": "Wird gesendet...", "Selecionar idioma": "Sprache wählen", "Carregando...": "Wird geladen...", "Selecione uma impressora.": "Bitte einen Drucker auswählen.", "Trocando impressora...": "Drucker wird gewechselt...", "Remover arquivo": "Datei löschen", "Sem impressora": "Kein Drucker", "Falha no envio": "Senden fehlgeschlagen", "Ponte erro": "Bridge-Fehler", "Nenhuma peça identificada (ative Excluir objetos no OrcaSlicer).": "Keine Objekte erkannt (Objekte ausschließen in OrcaSlicer aktivieren).", "Info do dispositivo": "Geräteinfo", "PEI Lisa": "Glattes PEI", "Placa Fria": "Kaltplatte", "0.4mm Aço end.": "0.4mm Gehärtet", "0.4mm Latão": "0.4mm Messing", "Ponte offline": "Bridge offline", "Ponte...": "Bridge...", "Copiado!": "Kopiert!", "Verificando...": "Prüfe...", "Reiniciar": "Neustart", "Desligada": "Aus", "Conectando...": "Verbinde...", "Aguardando": "Wartet", "Pronta": "Bereit", "Online": "Online", "Offline": "Offline", "Pular peças na mesa": "Objekte auf Bett überspringen", "Confirmar": "Bestätigen", "Limpar tudo": "Alle löschen", "4 canais": "4 Kanäle", "Em uso": "In Benutzung", "Na tarefa": "Im Auftrag", "Vazio": "Leer", "Clique no filamento para selecionar": "Filament zum Auswählen anklicken", "Editar": "Bearbeiten", "Mover eixo": "Achsen bewegen", "Extrusor": "Extruder", "Pronto": "Bereit", "Bloqueado na impressão": "Während Druck gesperrt", "Modo de velocidade": "Geschwindigkeitsmodus", "Calibração pré-impressão ativa para o próximo envio do OrcaSlicer.": "Vorab-Kalibrierung für nächsten OrcaSlicer-Upload aktiv.", "Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.": "Wechseln der Platte in Geräteinfo aktiviert Auto-Leveling automatisch.", "Excluir": "Löschen", "Imprimir": "Drucken", "Imprimir agora": "Jetzt drucken", "Pré-impressão:": "Vor dem Druck:", "Nivelamento": "Nivellierung", "Ressonância": "Resonanz", "Fluxo": "Fluss", "Carregando arquivos...": "Lade Dateien...", "Buscando arquivos... aguarde alguns segundos.": "Suche Dateien... bitte warten.", "Nenhum arquivo encontrado aqui.": "Keine Dateien gefunden.", "Nenhum arquivo corresponde ao filtro.": "Keine Datei entspricht dem Filter.", "Memória interna": "Interner Speicher", "Pendrive USB": "USB-Stick", "Nuvem Anycubic": "Anycubic Cloud", "Home todos os eixos": "Alle Achsen Home", "Home todos os eixos (X, Y e Z)": "Alle Achsen Home (X, Y & Z)", "Home X e Y": "Home X & Y", "Home Z": "Home Z", "Mover Y+": "Y+ bewegen", "Mover Y-": "Y- bewegen", "Mover X-": "X- bewegen", "Mover X+": "X+ bewegen", "Subir Z": "Z+ bewegen", "Descer Z": "Z- bewegen", "Movimento manual (Destravar motores)": "Manuelle Bewegung (Motoren entsperren)", "Recuar filamento da extrusora": "Filament zurückziehen", "Carregar / Extrudar canal selecionado": "Gewählten Kanal laden / extrudieren", "Editar cor e material do filamento selecionado": "Farbe & Material bearbeiten", "Ligar/Desligar luz da câmera": "Kameralicht ein-/ausschalten", "Tela cheia": "Vollbild", "Forçar atualização da Anycubic Cloud": "Aktualisierung aus Anycubic Cloud erzwingen", "Atualizar status, filamentos e trabalho da nuvem agora": "Status, Filamente & Druckauftrag aktualisieren", "Trocar impressora": "Drucker wechseln", "Configurações da mesa aquecida / placa": "Heizbett- / Platteneinstellungen", "Configurações do bico (diâmetro e material)": "Düseneinstellungen (Durchmesser & Material)", "Ver e imprimir arquivos salvos na impressora, USB ou Nuvem": "Gespeicherte Dateien auf Drucker, USB oder Cloud anzeigen", "Copiar API Key da ponte local 127.0.0.1:5766": "API-Key der lokalen Bridge 127.0.0.1:5766 kopieren", "Verificar atualizações do plugin no GitHub": "Auf Plugin-Updates auf GitHub prüfen", "Parar impressão": "Druck stoppen", "Motores destravados para movimento manual.": "Motoren für manuelle Bewegung entsperrt.", "Extrudindo filamento no bico...": "Filament wird an der Düse extrudiert...", "Recuando filamento na extrusora...": "Filament wird zurückgezogen...", "Configurações salvas.": "Einstellungen gespeichert.", "Solicitação enviada para a impressora.": "Anfrage an Drucker gesendet.", "Dados atualizados da Anycubic Cloud.": "Daten aus Anycubic Cloud aktualisiert.", "Atualizando dados da Anycubic Cloud...": "Aktualisiere Anycubic Cloud-Daten...", "Lista de peças atualizada.": "Objektliste aktualisiert.", "Selecione pelo menos uma peça para pular.": "Wähle mindestens ein Objekt zum Überspringen.", "A impressora está offline na nuvem.": "Der Drucker ist in der Cloud offline.", "A impressora está offline na Anycubic Cloud.": "Der Drucker ist in Anycubic Cloud offline.", "Movimentação bloqueada durante impressão ativa.": "Achsenbewegung während aktivem Druck gesperrt.", "Destravamento bloqueado durante impressão ativa.": "Entsperren während aktivem Druck gesperrt.", "Controle de extrusor bloqueado durante impressão ativa.": "Extrudersteuerung während aktivem Druck gesperrt.", "Modo de velocidade só pode ser alterado durante uma impressão.": "Geschwindigkeitsmodus kann nur während eines Drucks geändert werden.", "Branco": "Weiß", "Preto": "Schwarz", "Verde": "Grün", "Laranja": "Orange", "Vermelho": "Rot", "Azul": "Blau", "Amarelo": "Gelb", "Dourado": "Gold", "Cinza": "Grau", "Rosa": "Rosa", "Alvo": "Ziel", "Aquecendo": "Heizt", "Aquecendo bocal": "Düse heizt", "Aquecendo mesa": "Bett heizt", "Nivelando mesa": "Bettnivellierung", "Pausando...": "Pausiere...", "Retomando...": "Setze fort...", "Parando...": "Stoppe...", "Falhou / Parada": "Fehlgeschlagen / Gestoppt", "Inativo": "Inaktiv", "Sem sinal": "Kein Signal", "Selecione uma impressora primeiro.": "Bitte zuerst einen Drucker wählen.", "Dados inválidos.": "Ungültige Daten.", "Consulta já em andamento.": "Abfrage läuft bereits.", "PID Calibration": "PID-Kalibrierung", "Otimiza o controle de temperatura do bocal e da mesa para evitar flutuações.": "Optimiert die Temperaturregelung von Düse und Heizbett gegen Schwankungen.", "Resonance Compensation": "Resonanzkompensation", "Mede e compensa vibrações mecânicas (Input Shaper) para maior precisão e velocidade.": "Misst und kompensiert mechanische Vibrationen (Input Shaper) für höhere Präzision und Geschwindigkeit.", "Auto Leveling": "Auto-Leveling", "LeviQ 3.0 mede e compensa desvios da placa de impressão. Ativado automaticamente ao trocar a placa.": "LeviQ 3.0 misst und kompensiert Abweichungen der Druckplatte. Wird beim Plattenwechsel automatisch aktiviert.", "Active Noise Cancellation": "Aktive Geräuschunterdrückung", "Medição ativa de ruído dos motores para reduzir barulho durante a impressão.": "Aktive Motorgeräusch-Kalibrierung zur Geräuschreduzierung während des Drucks.", "Configurações de Detecção IA": "KI-Erkennungseinstellungen", "Detecção de Espaguete": "Spaghetti-Erkennung", "Monitora falhas de extrusão via câmera durante a impressão.": "Überwacht Extrusionsfehler per Kamera während des Drucks.", "Detecção de Objetos Estranhos": "Fremdkörper-Erkennung", "Verifica a mesa antes de iniciar a impressão.": "Prüft das Heizbett vor dem Start des Drucks.", "Alerta de ruptura de filamento": "Filamentbruch-Warnung", "Alerta e pausa a impressão ao detectar fim ou ruptura de filamento, evitando impressão vazia.": "Warnt und pausiert den Druck bei Filamentende oder -bruch, um Leerdruck zu vermeiden.", "Alerta de entupimento de filamento": "Verstopfungs-Warnung", "Alerta e pausa a impressão ao detectar obstrução anormal do bocal, evitando impressão vazia.": "Warnt und pausiert den Druck bei abnormaler Düsenverstopfung, um Leerdruck zu vermeiden.", "Alimentação automática": "Auto-Zufuhr Backup", "Quando o filamento acabar, troca automaticamente para outro slot do mesmo tipo e cor para continuar a impressão.": "Wechselt bei leerem Filament automatisch auf einen anderen Slot mit gleichem Material und gleicher Farbe.", "Detecção de correia": "Riemenerkennung", "Monitora o estado da correia e alerta ao detectar folga, deslizamento ou anomalias.": "Überwacht den Riemenzustand und warnt bei Lockerung, Durchrutschen oder Anomalien.", "Câmera desligada. Clique em": "Kamera aus. Klicke auf", "para abrir o vídeo ao vivo.": "um das Live-Video zu öffnen.", "Secadora": "Trockner", "Controlar secadora ACE Pro": "ACE Pro Trockner steuern", "Secadora ACE Pro": "ACE Pro Trockner", "Unidade": "Einheit", "Unidade ACE Pro": "ACE Pro Einheit", "Temperatura (°C)": "Temperatur (°C)", "Temperatura de secagem": "Trocknungstemperatur", "Duração (min)": "Dauer (Min.)", "Duração da secagem em minutos": "Trocknungsdauer in Minuten", "Parar secagem": "Trocknung stoppen", "Iniciar secagem": "Trocknung starten", "Comando de secagem rejeitado.": "Trocknungsbefehl abgelehnt.", "desligada": "aus", "secando": "trocknet", "restam": "übrig", "Região": "Region", "Região da nuvem": "Cloud-Region", "Região da nuvem alterada para China Mainland.": "Cloud-Region auf China Mainland geändert.", "Região da nuvem alterada para Global.": "Cloud-Region auf Global geändert.", "Cole o token RS256 (eyJ...) ou linha do log aqui...": "RS256-Token (eyJ...) oder Log-Zeile hier einfügen...", "A impressora não conseguiu listar os arquivos internos.": "Der Drucker konnte die internen Dateien nicht auflisten.", "A impressão já está pausada.": "Der Druck ist bereits pausiert.", "A impressão não está pausada.": "Der Druck ist nicht pausiert.", "A nuvem não retornou o ID da tarefa ativa.": "Die Cloud hat keine aktive Auftrags-ID zurückgegeben.", "A ponte local ainda está iniciando.": "Die lokale Brücke startet noch.", "Abrindo câmera da impressora...": "Druckerkamera wird geöffnet...", "Abrindo câmera...": "Kamera wird geöffnet...", "Aguardando confirmação": "Warte auf Bestätigung", "Ajustar velocidade da ventoinha (%)": "Lüftergeschwindigkeit anpassen (%)", "Alimentando filamento": "Filament wird eingezogen", "Alternar idioma (Português / English)": "Sprache wechseln", "Ao selecionar uma placa diferente da última calibrada, o": "Bei Auswahl einer anderen Bauplatte als der zuletzt kalibrierten wird", "Aquecendo mesa e bocal": "Bett und Düse werden geheizt", "Assistência de impressão enviada para a Kobra X.": "Druckassistenz an den Drucker gesendet.", "Baixando arquivo": "Datei wird heruntergeladen", "Cabeçote da extrusora": "Extruderkopf", "Calibrando": "Kalibrierung läuft", "Calibrando fluxo": "Fluss wird kalibriert", "Calibrando offset Z": "Z-Offset wird kalibriert", "Calibração da impressora": "Druckerkalibrierung", "Calibração de fluxo": "Flusskalibrierung", "Calibração programada para a próxima impressão (impressora ocupada).": "Kalibrierung für den nächsten Druck geplant (Drucker beschäftigt).", "Carregando impressoras...": "Drucker werden geladen...", "Clique para alternar entre Não salvar na nuvem (temporário, economiza cota 2 GB) e Salvar na nuvem": "Klicken, um zwischen Nicht in der Cloud speichern (temporär, spart 2 GB) und In der Cloud speichern umzuschalten", "Compensando eixo Z": "Z-Achsen-Kompensation", "Compensando vibração": "Vibrationskompensation", "Compensação de ressonância (Input Shaping)": "Resonanzkompensation (Input Shaping)", "Conectando à câmera...": "Verbindung zur Kamera...", "Conexão Agora encerrada.": "Agora-Verbindung beendet.", "Conexão perdida. Clique em Reconectar.": "Verbindung verloren. Auf Neu verbinden klicken.", "Configurações da placa": "Bauplatten-Einstellungen", "Conta Anycubic": "Anycubic-Konto", "Cor RGB inválida.": "Ungültige RGB-Farbe.", "Cortando filamento": "Filament wird geschnitten", "Câmera desligada. Clique em Iniciar para abrir o vídeo ao vivo.": "Kamera aus. Auf Start klicken für Livebild.", "Câmera indisponível.": "Kamera nicht verfügbar.", "Define se os G-codes enviados ficam salvos na nuvem Anycubic (2 GB) ou se são apagados após uso": "Legt fest, ob hochgeladene G-Codes in der Anycubic Cloud (2 GB) bleiben oder gelöscht werden", "Detectando objetos": "Objekte werden erkannt", "Detecção de IA aplicada na Kobra X.": "KI-Erkennung auf Drucker angewendet.", "Detecção de correia / perda de passo": "Riemen- / Schrittverlusterkennung", "Detecção de espaguete (IA)": "Spaghetti-Erkennung (KI)", "Detecção de objeto estranho na mesa": "Fremdkörpererkennung auf dem Bett", "Diagnóstico MQTT (payloads brutos)": "MQTT-Diagnose (Rohdaten)", "Entrando no canal Agora...": "Trete Agora-Kanal bei...", "Enviando comando para iniciar impressão...": "Startbefehl für Druck wird gesendet...", "Envio concluído": "Upload abgeschlossen", "Estabelecendo transmissão...": "Stream wird aufgebaut...", "Expondo camada": "Schicht wird belichtet", "Falha de sinalização.": "Signalisierung fehlgeschlagen.", "Fatiando": "Slicing läuft", "Faça login na Anycubic Cloud antes de iniciar uma impressão.": "Melde dich vor dem Druckstart bei Anycubic Cloud an.", "Faça login na Anycubic Cloud primeiro.": "Melde dich zuerst bei Anycubic Cloud an.", "Faça login para controlar.": "Zum Steuern anmelden.", "Faça login para usar a câmera.": "Zum Nutzen der Kamera anmelden.", "Finalizando operação de filamento...": "Filamentvorgang wird beendet...", "ID do arquivo na nuvem não informado.": "Cloud-Datei-ID nicht angegeben.", "Impressora já está imprimindo": "Drucker druckt bereits", "Impressora não encontrada nesta conta.": "Drucker nicht in diesem Konto gefunden.", "Impressora offline": "Drucker offline", "Impressora offline na Anycubic Cloud.": "Drucker in Anycubic Cloud offline.", "Impressora offline na nuvem.": "Drucker in der Cloud offline.", "Impressão cancelada antes do início.": "Druck vor dem Start abgebrochen.", "Impressão pausada.": "Druck pausiert.", "Impressão pendente cancelada.": "Ausstehender Druck abgebrochen.", "Iniciando impressão": "Druck wird gestartet", "Iniciar impressão deste arquivo": "Druck dieser Datei starten", "Limpando bocal": "Düse wird gereinigt", "Limpando resíduos": "Rückstände werden entfernt", "Login Anycubic Cloud necessário": "Anycubic Cloud-Anmeldung erforderlich", "Movendo eixos": "Achsen werden bewegt", "Movendo filamento": "Filament wird bewegt", "Nenhum dado MQTT recebido ainda.": "Noch keine MQTT-Daten empfangen.", "Nenhum pendrive USB respondeu (verifique se há um USB conectado na impressora).": "Kein USB-Stick hat geantwortet (prüfe, ob einer am Drucker steckt).", "Nenhuma calibração selecionada.": "Keine Kalibrierung ausgewählt.", "Nenhuma impressora selecionada.": "Kein Drucker ausgewählt.", "Nenhuma impressão ativa encontrada nesta impressora.": "Kein aktiver Druck auf diesem Drucker gefunden.", "Nenhuma impressão ativa encontrada.": "Kein aktiver Druck gefunden.", "Nivelamento automático da mesa": "Automatische Bettnivellierung", "Nome do arquivo não informado.": "Dateiname nicht angegeben.", "Não foi possível abrir o vídeo.": "Videostream konnte nicht geöffnet werden.", "Não foi possível copiar a chave.": "Schlüssel konnte nicht kopiert werden.", "Não foi possível iniciar a câmera.": "Kamera konnte nicht gestartet werden.", "Opções aplicadas ao iniciar impressão de um arquivo salvo": "Optionen beim Start einer gespeicherten Datei", "Origem de arquivo inválida.": "Ungültige Dateiquelle.", "Origem de arquivos inválida.": "Ungültige Dateiquelle.", "Pausar e retomar só funcionam quando a impressão já começou.": "Pause und Fortsetzen funktionieren erst nach Druckbeginn.", "Preparando impressão": "Druck wird vorbereitet", "Pré-aquecendo": "Vorheizen", "Purgando bocal": "Düse wird gespült", "Recarga automática": "Automatischer Nachschub", "Reinicie o OrcaSlicer para ativar a nova versão.": "OrcaSlicer neu starten, um die neue Version zu aktivieren.", "Reservando espaço na nuvem": "Cloud-Speicher wird reserviert", "Resfriando bocal": "Düse kühlt ab", "Resfriando mesa": "Bett kühlt ab", "Retraindo filamento": "Filament wird zurückgezogen", "Secando filamento": "Filament wird getrocknet", "Sem resposta da impressora via MQTT. Verifique se ela está online e tente Atualizar.": "Keine MQTT-Antwort vom Drucker. Prüfe, ob er online ist, und klicke Aktualisieren.", "Sem vídeo Agora. Feche a câmera no app do celular e tente novamente.": "Kein Agora-Video. Kamera in der Handy-App schließen und erneut versuchen.", "Sem vídeo. Verifique se a câmera não está aberta no celular.": "Kein Video. Prüfe, ob die Kamera auf dem Handy geöffnet ist.", "Sinalização encerrada.": "Signalisierung beendet.", "Varredura de ressonância": "Resonanz-Sweep", "Ver/Imprimir/Excluir arquivos da impressora, pendrive USB e Nuvem": "Dateien auf Drucker, USB und Cloud anzeigen/drucken/löschen", "Verificando arquivo": "Datei wird geprüft", "será ativado automaticamente na próxima impressão.": "wird beim nächsten Druck automatisch aktiviert.", "Destaque 2D ao passar o mouse ativo para envios via OrcaSlicer": "2D-Hover-Hervorhebung aktiv für OrcaSlicer-Uploads", "Passe o mouse ou clique na peça na mesa": "Mit der Maus über ein Teil fahren oder klicken", "Carregando peças da placa...": "Objekte auf dem Bett werden geladen...", "Consultando Anycubic Cloud e impressora...": "Anycubic Cloud & Drucker werden abgefragt...", "Nenhuma peça disponível para pular neste trabalho.": "Keine überspringbaren Objekte in diesem Auftrag.", "Salvar preset personalizado": "Eigenes Preset speichern", "Nome do preset (ex.: PA-CF)": "Preset-Name (z. B. PA-CF)", "Salvar preset": "Preset speichern", "Remover preset": "Preset entfernen", "Compensação NTC 100K (hardware modificado)": "NTC-100K-Kompensation (modifizierte Hardware)", "Resistor em série (kΩ)": "Vorwiderstand (kΩ)", "Beta NTC (K)": "NTC Beta (K)", "Aplicar": "Übernehmen", "Deixe 0 kΩ para ACE Pro original.": "Auf 0 kΩ lassen für originales ACE Pro.", "Compensação do termistor NTC salva.": "NTC-Thermistor-Kompensation gespeichert.", "Presets de secagem atualizados.": "Trocknungs-Presets aktualisiert."}, "fr": {"Impressora": "Imprimante", "Trocar": "Changer", "Informações do dispositivo": "Infos appareil", "Modelo": "Modèle", "Uso total": "Utilisation", "Sinal": "Signal", "Placa de impressão": "Plateau", "Bocal": "Buse", "Arquivos salvos": "Fichiers enregistrés", "Impressora · USB · Nuvem": "Imprimante · USB · Cloud", "Ponte ativa": "Pont actif", "Copiar API": "Copier API", "Tema": "Thème", "Claro": "Clair", "Escuro": "Sombre", "Idioma": "Langue", "Nuvem (2 GB)": "Cloud (2 Go)", "Não salvar": "Ne pas sauver", "Salvar": "Enregistrer", "Diagnóstico": "Diagnostic", "Atualizar": "Mettre à jour", "Câmera": "Caméra", "Luz": "Lumière", "Luz ON": "Lumière ON", "Iniciar": "Démarrer", "Reconectar": "Reconnecter", "Parar": "Arrêter", "Câmera desligada.": "Caméra éteinte.", "Ao vivo": "En direct", "Erro": "Erreur", "Ociosa": "Inactif", "Imprimindo": "Impression", "Pausada": "En pause", "Concluída": "Terminé", "Tarefa de impressão": "Tâche d'impression", "Nenhuma impressão ativa": "Aucune impression active", "Aguardando trabalho": "En attente", "Controles disponíveis durante impressão.": "Contrôles disponibles pendant l'impression.", "Camadas": "Couches", "Restante": "Restant", "Término": "Fin", "Filamento": "Filament", "Pausar": "Pause", "Retomar": "Reprendre", "Pular peças": "Ignorer objets", "Pular selecionadas": "Ignorer la sélection", "Pulada": "Ignoré", "Controle de impressão": "Contrôle d'impression", "Mesa": "Plateau", "Definir": "Appliquer", "Modo de Velocidade": "Vitesse", "Silencioso": "Silencieux", "Padrão": "Standard", "Esporte": "Sport", "Ventoinha": "Ventilateur", "Assistência": "Assistance", "Detecção IA": "Détection IA", "Calibração": "Calibration", "Gestão de materiais": "Gestion des filaments", "Mover Eixos": "Déplacer axes", "Extrusora": "Extrudeur", "Disponível quando parada": "Disponible à l'arrêt", "Cancelar": "Annuler", "Fechar": "Fermer", "PEI Texturizada": "PEI Texturé", "Low-Temp / Fria": "Basse Temp.", "PEI Lisa / Transfer": "PEI Lisse", "Configurações da mesa aquecida": "Paramètres du plateau", "Configurações do bico": "Paramètres de la buse", "Selecionar impressora da conta": "Choisir l'imprimante", "Conectar conta Anycubic Cloud": "Connecter Anycubic Cloud", "Entrar": "Connexion", "Desconectado": "Déconnecté", "Verificando conta...": "Vérification...", "Aço endurecido": "Acier trempé", "Latão": "Laiton", "Em andamento": "En cours", "Pronta para imprimir": "Prête à imprimer", "Assistência de impressão": "Assistance d'impression", "Detecção de IA": "Détection IA", "Detecção de espaguete": "Détection de spaghetti", "Detecção de objetos estranhos": "Détection d'objets étrangers", "Detecção de fim de filamento": "Détection fin de filament", "Detecção de entupimento": "Détection de bouchage", "Alimentação automática (ACE Pro)": "Chargement auto (ACE Pro)", "Detecção de tensão da correia": "Tension de courroie", "Calibração PID": "Calibration PID", "Nivelamento da mesa": "Nivellement du plateau", "Compensação de Ressonância": "Compensation de résonance", "Calibração de Fluxo": "Calibration du débit", "Aplicar calibração no próximo envio": "Appliquer au prochain envoi", "Iniciar Auto Leveling após trocar (desmarque se já está calibrada na máquina)": "Lancer Auto Leveling après changement (décocher si déjà calibré)", "Memória interna da impressora, USB e Nuvem Anycubic": "Mémoire interne, USB et Cloud Anycubic", "Pendrive (USB)": "Clé USB", "Filtrar arquivos por nome...": "Filtrer les fichiers par nom...", "Cores rápidas": "Couleurs rapides", "Cor personalizada": "Couleur personnalisée", "Material": "Matériau", "Visualização via nuvem sem interferir na impressão ativa.": "Vue cloud en direct sans perturber l'impression.", "Transmissão ao vivo ativa.": "Flux en direct actif.", "Feche a câmera no app do celular e tente novamente.": "Fermez la caméra sur l'app mobile et réessayez.", "Carregando peças da impressão...": "Chargement des objets...", "Nenhuma peça disponível para pular nesta impressão.": "Aucun objet disponible à ignorer.", "Iniciar impressão": "Démarrer l'impression", "Pronto para imprimir:": "Prêt à imprimer :", "Plugin atualizado!": "Plugin mis à jour !", "O monitoramento inicia automaticamente com a impressora selecionada.": "La surveillance démarre automatiquement avec l'imprimante sélectionnée.", "Enviando...": "Envoi en cours...", "Selecionar idioma": "Choisir la langue", "Carregando...": "Chargement...", "Selecione uma impressora.": "Sélectionnez une imprimante.", "Trocando impressora...": "Changement d'imprimante...", "Remover arquivo": "Supprimer le fichier", "Sem impressora": "Aucune imprimante", "Falha no envio": "Échec de l'envoi", "Ponte erro": "Erreur de pont", "Nenhuma peça identificada (ative Excluir objetos no OrcaSlicer).": "Aucun objet identifié (activez Exclure des objets dans OrcaSlicer).", "Info do dispositivo": "Infos appareil", "PEI Lisa": "PEI Lisse", "Placa Fria": "Plateau froid", "0.4mm Aço end.": "0.4mm Acier trempé", "0.4mm Latão": "0.4mm Laiton", "Ponte offline": "Pont hors ligne", "Ponte...": "Pont...", "Copiado!": "Copié !", "Verificando...": "Vérification...", "Reiniciar": "Redémarrer", "Desligada": "Éteinte", "Conectando...": "Connexion...", "Aguardando": "En attente", "Pronta": "Prête", "Online": "En ligne", "Offline": "Hors ligne", "Pular peças na mesa": "Ignorer objets sur plateau", "Confirmar": "Confirmer", "Limpar tudo": "Tout effacer", "4 canais": "4 canaux", "Em uso": "En cours", "Na tarefa": "Dans la tâche", "Vazio": "Vide", "Clique no filamento para selecionar": "Cliquez sur un filament pour choisir", "Editar": "Modifier", "Mover eixo": "Déplacer axes", "Extrusor": "Extrudeur", "Pronto": "Prêt", "Bloqueado na impressão": "Verrouillé en impression", "Modo de velocidade": "Mode de vitesse", "Calibração pré-impressão ativa para o próximo envio do OrcaSlicer.": "Calibration pré-impression active pour le prochain envoi OrcaSlicer.", "Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.": "Changer le plateau dans Infos appareil active l'Auto Leveling automatiquement.", "Excluir": "Supprimer", "Imprimir": "Imprimer", "Imprimir agora": "Imprimer maintenant", "Pré-impressão:": "Pré-impression :", "Nivelamento": "Nivellement", "Ressonância": "Résonance", "Fluxo": "Débit", "Carregando arquivos...": "Chargement des fichiers...", "Buscando arquivos... aguarde alguns segundos.": "Recherche des fichiers... veuillez patienter.", "Nenhum arquivo encontrado aqui.": "Aucun fichier trouvé ici.", "Nenhum arquivo corresponde ao filtro.": "Aucun fichier ne correspond au filtre.", "Memória interna": "Mémoire interne", "Pendrive USB": "Clé USB", "Nuvem Anycubic": "Cloud Anycubic", "Home todos os eixos": "Origine tous axes", "Home todos os eixos (X, Y e Z)": "Origine tous axes (X, Y & Z)", "Home X e Y": "Origine X & Y", "Home Z": "Origine Z", "Mover Y+": "Déplacer Y+", "Mover Y-": "Déplacer Y-", "Mover X-": "Déplacer X-", "Mover X+": "Déplacer X+", "Subir Z": "Monter Z", "Descer Z": "Descendre Z", "Movimento manual (Destravar motores)": "Mouvement manuel (Déverrouiller moteurs)", "Recuar filamento da extrusora": "Rétracter le filament", "Carregar / Extrudar canal selecionado": "Charger / Extruder le canal sélectionné", "Editar cor e material do filamento selecionado": "Modifier couleur et matériau", "Ligar/Desligar luz da câmera": "Allumer/Éteindre la lumière", "Tela cheia": "Plein écran", "Forçar atualização da Anycubic Cloud": "Forcer l'actualisation Anycubic Cloud", "Atualizar status, filamentos e trabalho da nuvem agora": "Actualiser état, filaments et tâche", "Trocar impressora": "Changer d'imprimante", "Configurações da mesa aquecida / placa": "Paramètres du plateau", "Configurações do bico (diâmetro e material)": "Paramètres de buse (diamètre et matériau)", "Ver e imprimir arquivos salvos na impressora, USB ou Nuvem": "Voir et imprimer fichiers sur imprimante, USB ou Cloud", "Copiar API Key da ponte local 127.0.0.1:5766": "Copier la clé API du pont local 127.0.0.1:5766", "Verificar atualizações do plugin no GitHub": "Vérifier les mises à jour sur GitHub", "Parar impressão": "Arrêter l'impression", "Motores destravados para movimento manual.": "Moteurs déverrouillés pour mouvement manuel.", "Extrudindo filamento no bico...": "Extrusion du filament...", "Recuando filamento na extrusora...": "Rétraction du filament...", "Configurações salvas.": "Paramètres enregistrés.", "Solicitação enviada para a impressora.": "Demande envoyée à l'imprimante.", "Dados atualizados da Anycubic Cloud.": "Données actualisées depuis Anycubic Cloud.", "Atualizando dados da Anycubic Cloud...": "Actualisation des données Anycubic Cloud...", "Lista de peças atualizada.": "Liste des objets mise à jour.", "Selecione pelo menos uma peça para pular.": "Sélectionnez au moins un objet à ignorer.", "A impressora está offline na nuvem.": "L'imprimante est hors ligne dans le cloud.", "A impressora está offline na Anycubic Cloud.": "L'imprimante est hors ligne sur Anycubic Cloud.", "Movimentação bloqueada durante impressão ativa.": "Mouvement bloqué pendant l'impression.", "Destravamento bloqueado durante impressão ativa.": "Déverrouillage bloqué pendant l'impression.", "Controle de extrusor bloqueado durante impressão ativa.": "Contrôle d'extrudeur bloqué pendant l'impression.", "Modo de velocidade só pode ser alterado durante uma impressão.": "Le mode de vitesse ne peut être changé que pendant une impression.", "Branco": "Blanc", "Preto": "Noir", "Verde": "Vert", "Laranja": "Orange", "Vermelho": "Rouge", "Azul": "Bleu", "Amarelo": "Jaune", "Dourado": "Doré", "Cinza": "Gris", "Rosa": "Rose", "Alvo": "Cible", "Aquecendo": "Chauffe", "Aquecendo bocal": "Chauffe buse", "Aquecendo mesa": "Chauffe plateau", "Nivelando mesa": "Nivellement plateau", "Pausando...": "Mise en pause...", "Retomando...": "Reprise...", "Parando...": "Arrêt...", "Falhou / Parada": "Échec / Arrêtée", "Inativo": "Inactif", "Sem sinal": "Sans signal", "Selecione uma impressora primeiro.": "Sélectionnez d'abord une imprimante.", "Dados inválidos.": "Données invalides.", "Consulta já em andamento.": "Requête déjà en cours.", "PID Calibration": "Calibration PID", "Otimiza o controle de temperatura do bocal e da mesa para evitar flutuações.": "Optimise le contrôle de température de la buse et du plateau pour éviter les fluctuations.", "Resonance Compensation": "Compensation de Résonance", "Mede e compensa vibrações mecânicas (Input Shaper) para maior precisão e velocidade.": "Mesure et compense les vibrations mécaniques (Input Shaper) pour plus de précision et de vitesse.", "Auto Leveling": "Nivellement Automatique", "LeviQ 3.0 mede e compensa desvios da placa de impressão. Ativado automaticamente ao trocar a placa.": "LeviQ 3.0 mesure et compense les écarts du plateau. Activé automatiquement lors du changement de plateau.", "Active Noise Cancellation": "Réduction Active du Bruit", "Medição ativa de ruído dos motores para reduzir barulho durante a impressão.": "Calibration active du bruit des moteurs pour réduire le bruit pendant l'impression.", "Configurações de Detecção IA": "Paramètres de Détection IA", "Detecção de Espaguete": "Détection de Spaghetti", "Monitora falhas de extrusão via câmera durante a impressão.": "Surveille les défauts d'extrusion par caméra pendant l'impression.", "Detecção de Objetos Estranhos": "Détection d'Objets Étrangers", "Verifica a mesa antes de iniciar a impressão.": "Vérifie le plateau avant de démarrer l'impression.", "Alerta de ruptura de filamento": "Alerte de rupture de filament", "Alerta e pausa a impressão ao detectar fim ou ruptura de filamento, evitando impressão vazia.": "Alerte et met en pause l'impression en cas de fin ou rupture de filament, évitant l'impression à vide.", "Alerta de entupimento de filamento": "Alerte de bouchage de filament", "Alerta e pausa a impressão ao detectar obstrução anormal do bocal, evitando impressão vazia.": "Alerte et met en pause l'impression en cas de bouchage anormal de la buse, évitant l'impression à vide.", "Alimentação automática": "Alimentation automatique", "Quando o filamento acabar, troca automaticamente para outro slot do mesmo tipo e cor para continuar a impressão.": "Lorsque le filament est épuisé, bascule automatiquement sur un autre emplacement de même matériau et couleur.", "Detecção de correia": "Détection de courroie", "Monitora o estado da correia e alerta ao detectar folga, deslizamento ou anomalias.": "Surveille l'état de la courroie et alerte en cas de relâchement, glissement ou anomalie.", "Câmera desligada. Clique em": "Caméra éteinte. Cliquez sur", "para abrir o vídeo ao vivo.": "pour ouvrir la vidéo en direct.", "Secadora": "Séchoir", "Controlar secadora ACE Pro": "Contrôler le séchoir ACE Pro", "Secadora ACE Pro": "Séchoir ACE Pro", "Unidade": "Unité", "Unidade ACE Pro": "Unité ACE Pro", "Temperatura (°C)": "Température (°C)", "Temperatura de secagem": "Température de séchage", "Duração (min)": "Durée (min)", "Duração da secagem em minutos": "Durée du séchage en minutes", "Parar secagem": "Arrêter le séchage", "Iniciar secagem": "Démarrer le séchage", "Comando de secagem rejeitado.": "Commande de séchage rejetée.", "desligada": "éteint", "secando": "séchage", "restam": "restant", "Região": "Région", "Região da nuvem": "Région du cloud", "Região da nuvem alterada para China Mainland.": "Région du cloud changée vers China Mainland.", "Região da nuvem alterada para Global.": "Région du cloud changée vers Global.", "Cole o token RS256 (eyJ...) ou linha do log aqui...": "Collez le jeton RS256 (eyJ...) ou la ligne du journal ici...", "A impressora não conseguiu listar os arquivos internos.": "L'imprimante n'a pas pu lister les fichiers internes.", "A impressão já está pausada.": "L'impression est déjà en pause.", "A impressão não está pausada.": "L'impression n'est pas en pause.", "A nuvem não retornou o ID da tarefa ativa.": "Le cloud n'a pas renvoyé l'ID de la tâche active.", "A ponte local ainda está iniciando.": "Le pont local est encore en cours de démarrage.", "Abrindo câmera da impressora...": "Ouverture de la caméra de l'imprimante...", "Abrindo câmera...": "Ouverture de la caméra...", "Aguardando confirmação": "En attente de confirmation", "Ajustar velocidade da ventoinha (%)": "Régler la vitesse du ventilateur (%)", "Alimentando filamento": "Chargement du filament", "Alternar idioma (Português / English)": "Changer de langue", "Ao selecionar uma placa diferente da última calibrada, o": "Lors de la sélection d'un plateau différent du dernier calibré,", "Aquecendo mesa e bocal": "Chauffe du plateau et de la buse", "Assistência de impressão enviada para a Kobra X.": "Assistance d'impression envoyée à l'imprimante.", "Baixando arquivo": "Téléchargement du fichier", "Cabeçote da extrusora": "Tête d'extrusion", "Calibrando": "Calibration en cours", "Calibrando fluxo": "Calibration du débit", "Calibrando offset Z": "Calibration du Z-offset", "Calibração da impressora": "Calibration de l'imprimante", "Calibração de fluxo": "Calibration du débit", "Calibração programada para a próxima impressão (impressora ocupada).": "Calibration planifiée pour la prochaine impression (imprimante occupée).", "Carregando impressoras...": "Chargement des imprimantes...", "Clique para alternar entre Não salvar na nuvem (temporário, economiza cota 2 GB) e Salvar na nuvem": "Cliquez pour basculer entre Ne pas enregistrer dans le cloud (temporaire, économise 2 Go) et Enregistrer dans le cloud", "Compensando eixo Z": "Compensation de l'axe Z", "Compensando vibração": "Compensation des vibrations", "Compensação de ressonância (Input Shaping)": "Compensation de résonance (Input Shaping)", "Conectando à câmera...": "Connexion à la caméra...", "Conexão Agora encerrada.": "Connexion Agora fermée.", "Conexão perdida. Clique em Reconectar.": "Connexion perdue. Cliquez sur Reconnecter.", "Configurações da placa": "Paramètres du plateau", "Conta Anycubic": "Compte Anycubic", "Cor RGB inválida.": "Couleur RVB invalide.", "Cortando filamento": "Coupe du filament", "Câmera desligada. Clique em Iniciar para abrir o vídeo ao vivo.": "Caméra éteinte. Cliquez sur Démarrer pour le direct.", "Câmera indisponível.": "Caméra indisponible.", "Define se os G-codes enviados ficam salvos na nuvem Anycubic (2 GB) ou se são apagados após uso": "Définit si les G-codes envoyés sont gardés dans le cloud Anycubic (2 Go) ou supprimés après usage", "Detectando objetos": "Détection d'objets", "Detecção de IA aplicada na Kobra X.": "Détection IA appliquée à l'imprimante.", "Detecção de correia / perda de passo": "Détection de courroie / perte de pas", "Detecção de espaguete (IA)": "Détection de spaghettis (IA)", "Detecção de objeto estranho na mesa": "Détection d'objet étranger sur le plateau", "Diagnóstico MQTT (payloads brutos)": "Diagnostic MQTT (données brutes)", "Entrando no canal Agora...": "Connexion au canal Agora...", "Enviando comando para iniciar impressão...": "Envoi de la commande de démarrage...", "Envio concluído": "Envoi terminé", "Estabelecendo transmissão...": "Établissement du flux...", "Expondo camada": "Exposition de la couche", "Falha de sinalização.": "Échec de signalisation.", "Fatiando": "Découpage en cours", "Faça login na Anycubic Cloud antes de iniciar uma impressão.": "Connectez-vous à Anycubic Cloud avant de lancer une impression.", "Faça login na Anycubic Cloud primeiro.": "Connectez-vous d'abord à Anycubic Cloud.", "Faça login para controlar.": "Connectez-vous pour contrôler.", "Faça login para usar a câmera.": "Connectez-vous pour utiliser la caméra.", "Finalizando operação de filamento...": "Finalisation de l'opération de filament...", "ID do arquivo na nuvem não informado.": "ID du fichier cloud non fourni.", "Impressora já está imprimindo": "L'imprimante imprime déjà", "Impressora não encontrada nesta conta.": "Imprimante introuvable sur ce compte.", "Impressora offline": "Imprimante hors ligne", "Impressora offline na Anycubic Cloud.": "Imprimante hors ligne sur Anycubic Cloud.", "Impressora offline na nuvem.": "Imprimante hors ligne dans le cloud.", "Impressão cancelada antes do início.": "Impression annulée avant le démarrage.", "Impressão pausada.": "Impression en pause.", "Impressão pendente cancelada.": "Impression en attente annulée.", "Iniciando impressão": "Démarrage de l'impression", "Iniciar impressão deste arquivo": "Lancer l'impression de ce fichier", "Limpando bocal": "Nettoyage de la buse", "Limpando resíduos": "Nettoyage des résidus", "Login Anycubic Cloud necessário": "Connexion Anycubic Cloud requise", "Movendo eixos": "Déplacement des axes", "Movendo filamento": "Déplacement du filament", "Nenhum dado MQTT recebido ainda.": "Aucune donnée MQTT reçue pour l'instant.", "Nenhum pendrive USB respondeu (verifique se há um USB conectado na impressora).": "Aucune clé USB n'a répondu (vérifiez qu'elle est branchée à l'imprimante).", "Nenhuma calibração selecionada.": "Aucune calibration sélectionnée.", "Nenhuma impressora selecionada.": "Aucune imprimante sélectionnée.", "Nenhuma impressão ativa encontrada nesta impressora.": "Aucune impression active trouvée sur cette imprimante.", "Nenhuma impressão ativa encontrada.": "Aucune impression active trouvée.", "Nivelamento automático da mesa": "Nivellement automatique du plateau", "Nome do arquivo não informado.": "Nom du fichier non fourni.", "Não foi possível abrir o vídeo.": "Impossible d'ouvrir le flux vidéo.", "Não foi possível copiar a chave.": "Impossible de copier la clé.", "Não foi possível iniciar a câmera.": "Impossible de démarrer la caméra.", "Opções aplicadas ao iniciar impressão de um arquivo salvo": "Options appliquées au lancement d'un fichier enregistré", "Origem de arquivo inválida.": "Source de fichier invalide.", "Origem de arquivos inválida.": "Source de fichiers invalide.", "Pausar e retomar só funcionam quando a impressão já começou.": "Pause et reprendre ne fonctionnent qu'après le début de l'impression.", "Preparando impressão": "Préparation de l'impression", "Pré-aquecendo": "Préchauffage", "Purgando bocal": "Purge de la buse", "Recarga automática": "Rechargement automatique", "Reinicie o OrcaSlicer para ativar a nova versão.": "Redémarrez OrcaSlicer pour activer la nouvelle version.", "Reservando espaço na nuvem": "Réservation d'espace cloud", "Resfriando bocal": "Refroidissement de la buse", "Resfriando mesa": "Refroidissement du plateau", "Retraindo filamento": "Rétraction du filament", "Secando filamento": "Séchage du filament", "Sem resposta da impressora via MQTT. Verifique se ela está online e tente Atualizar.": "Aucune réponse MQTT de l'imprimante. Vérifiez qu'elle est en ligne et actualisez.", "Sem vídeo Agora. Feche a câmera no app do celular e tente novamente.": "Pas de vidéo Agora. Fermez la caméra sur l'app mobile et réessayez.", "Sem vídeo. Verifique se a câmera não está aberta no celular.": "Pas de vidéo. Vérifiez que la caméra n'est pas ouverte sur le mobile.", "Sinalização encerrada.": "Signalisation fermée.", "Varredura de ressonância": "Balayage de résonance", "Ver/Imprimir/Excluir arquivos da impressora, pendrive USB e Nuvem": "Voir/Imprimer/Supprimer les fichiers imprimante, USB et Cloud", "Verificando arquivo": "Vérification du fichier", "será ativado automaticamente na próxima impressão.": "sera activé automatiquement à la prochaine impression.", "Destaque 2D ao passar o mouse ativo para envios via OrcaSlicer": "Surbrillance 2D au survol active pour les envois OrcaSlicer", "Passe o mouse ou clique na peça na mesa": "Survolez ou cliquez sur une pièce sur le plateau", "Carregando peças da placa...": "Chargement des pièces du plateau...", "Consultando Anycubic Cloud e impressora...": "Interrogation d'Anycubic Cloud et de l'imprimante...", "Nenhuma peça disponível para pular neste trabalho.": "Aucune pièce à ignorer pour ce travail.", "Salvar preset personalizado": "Enregistrer un préréglage personnalisé", "Nome do preset (ex.: PA-CF)": "Nom du préréglage (ex. PA-CF)", "Salvar preset": "Enregistrer", "Remover preset": "Supprimer le préréglage", "Compensação NTC 100K (hardware modificado)": "Compensation NTC 100K (matériel modifié)", "Resistor em série (kΩ)": "Résistance série (kΩ)", "Beta NTC (K)": "Bêta NTC (K)", "Aplicar": "Appliquer", "Deixe 0 kΩ para ACE Pro original.": "Laissez à 0 kΩ pour un ACE Pro d'origine.", "Compensação do termistor NTC salva.": "Compensation de thermistance NTC enregistrée.", "Presets de secagem atualizados.": "Préréglages de séchage mis à jour."}, "it": {"Impressora": "Stampante", "Trocar": "Cambia", "Informações do dispositivo": "Info dispositivo", "Modelo": "Modello", "Uso total": "Uso totale", "Sinal": "Segnale", "Placa de impressão": "Piatto di stampa", "Bocal": "Ugello", "Arquivos salvos": "File salvati", "Impressora · USB · Nuvem": "Stampante · USB · Cloud", "Ponte ativa": "Bridge attivo", "Copiar API": "Copia API", "Tema": "Tema", "Claro": "Chiaro", "Escuro": "Scuro", "Idioma": "Lingua", "Nuvem (2 GB)": "Cloud (2 GB)", "Não salvar": "Non salvare", "Salvar": "Salva", "Diagnóstico": "Diagnostica", "Atualizar": "Aggiorna", "Câmera": "Fotocamera", "Luz": "Luce", "Luz ON": "Luce ON", "Iniciar": "Avvia", "Reconectar": "Riconnetti", "Parar": "Stop", "Câmera desligada.": "Fotocamera spenta.", "Ao vivo": "Live", "Erro": "Errore", "Ociosa": "Inattiva", "Imprimindo": "In stampa", "Pausada": "In pausa", "Concluída": "Completata", "Tarefa de impressão": "Lavoro di stampa", "Nenhuma impressão ativa": "Nessuna stampa attiva", "Aguardando trabalho": "In attesa", "Controles disponíveis durante impressão.": "Controlli disponibili durante la stampa.", "Camadas": "Layer", "Restante": "Rimanente", "Término": "Fine", "Filamento": "Filamento", "Pausar": "Pausa", "Retomar": "Riprendi", "Pular peças": "Salta oggetti", "Pular selecionadas": "Salta selezionati", "Pulada": "Saltato", "Controle de impressão": "Controllo stampa", "Mesa": "Piatto", "Definir": "Imposta", "Modo de Velocidade": "Velocità", "Silencioso": "Silenzioso", "Padrão": "Standard", "Esporte": "Sport", "Ventoinha": "Ventola", "Assistência": "Assistenza", "Detecção IA": "Rilevamento IA", "Calibração": "Calibrazione", "Gestão de materiais": "Gestione materiali", "Mover Eixos": "Muovi assi", "Extrusora": "Estrusore", "Disponível quando parada": "Disponibile a riposo", "Cancelar": "Annulla", "Fechar": "Chiudi", "PEI Texturizada": "PEI Testurizzato", "Low-Temp / Fria": "Bassa Temp.", "PEI Lisa / Transfer": "PEI Liscio", "Configurações da mesa aquecida": "Impostazioni piatto", "Configurações do bico": "Impostazioni ugello", "Selecionar impressora da conta": "Seleziona stampante", "Conectar conta Anycubic Cloud": "Connetti Anycubic Cloud", "Entrar": "Accedi", "Desconectado": "Disconnesso", "Verificando conta...": "Verifica account...", "Aço endurecido": "Acciaio temprato", "Latão": "Ottone", "Em andamento": "In corso", "Pronta para imprimir": "Pronta per stampare", "Assistência de impressão": "Assistenza stampa", "Detecção de IA": "Rilevamento IA", "Detecção de espaguete": "Rilevamento spaghetti", "Detecção de objetos estranhos": "Rilevamento corpi estranei", "Detecção de fim de filamento": "Rilevamento fine filamento", "Detecção de entupimento": "Rilevamento intasamento", "Alimentação automática (ACE Pro)": "Alimentazione auto (ACE Pro)", "Detecção de tensão da correia": "Tensione cinghia", "Calibração PID": "Calibrazione PID", "Nivelamento da mesa": "Livellamento piatto", "Compensação de Ressonância": "Compensazione risonanza", "Calibração de Fluxo": "Calibrazione flusso", "Aplicar calibração no próximo envio": "Applica al prossimo invio", "Iniciar Auto Leveling após trocar (desmarque se já está calibrada na máquina)": "Avvia Auto Leveling dopo il cambio (deseleziona se già calibrato)", "Memória interna da impressora, USB e Nuvem Anycubic": "Memoria interna, USB e Cloud Anycubic", "Pendrive (USB)": "Chiavetta USB", "Filtrar arquivos por nome...": "Filtra file per nome...", "Cores rápidas": "Colori rapidi", "Cor personalizada": "Colore personalizzato", "Material": "Materiale", "Visualização via nuvem sem interferir na impressão ativa.": "Vista cloud live senza interferire con la stampa.", "Transmissão ao vivo ativa.": "Streaming live attivo.", "Feche a câmera no app do celular e tente novamente.": "Chiudi la fotocamera nell'app mobile e riprova.", "Carregando peças da impressão...": "Caricamento oggetti...", "Nenhuma peça disponível para pular nesta impressão.": "Nessun oggetto disponibile da saltare.", "Iniciar impressão": "Avvia stampa", "Pronto para imprimir:": "Pronto per la stampa:", "Plugin atualizado!": "Plugin aggiornato!", "O monitoramento inicia automaticamente com a impressora selecionada.": "Il monitoraggio si avvia automaticamente con la stampante selezionata.", "Enviando...": "Invio in corso...", "Selecionar idioma": "Seleziona lingua", "Carregando...": "Caricamento...", "Selecione uma impressora.": "Seleziona una stampante.", "Trocando impressora...": "Cambio stampante...", "Remover arquivo": "Elimina file", "Sem impressora": "Nessuna stampante", "Falha no envio": "Invio non riuscito", "Ponte erro": "Errore bridge", "Nenhuma peça identificada (ative Excluir objetos no OrcaSlicer).": "Nessun oggetto identificato (attiva Escludi oggetti in OrcaSlicer).", "Info do dispositivo": "Info dispositivo", "PEI Lisa": "PEI Liscio", "Placa Fria": "Piatto freddo", "0.4mm Aço end.": "0.4mm Acciaio temp.", "0.4mm Latão": "0.4mm Ottone", "Ponte offline": "Bridge offline", "Ponte...": "Bridge...", "Copiado!": "Copiato!", "Verificando...": "Verifica...", "Reiniciar": "Riavvia", "Desligada": "Spenta", "Conectando...": "Connessione...", "Aguardando": "In attesa", "Pronta": "Pronta", "Online": "Online", "Offline": "Offline", "Pular peças na mesa": "Salta oggetti sul piatto", "Confirmar": "Conferma", "Limpar tudo": "Cancella tutto", "4 canais": "4 canali", "Em uso": "In uso", "Na tarefa": "Nel lavoro", "Vazio": "Vuoto", "Clique no filamento para selecionar": "Clicca un filamento per selezionare", "Editar": "Modifica", "Mover eixo": "Muovi assi", "Extrusor": "Estrusore", "Pronto": "Pronto", "Bloqueado na impressão": "Bloccato in stampa", "Modo de velocidade": "Modalità velocità", "Calibração pré-impressão ativa para o próximo envio do OrcaSlicer.": "Calibrazione pre-stampa attiva per il prossimo invio OrcaSlicer.", "Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.": "Cambiare il piatto in Info dispositivo attiva automaticamente l'Auto Leveling.", "Excluir": "Elimina", "Imprimir": "Stampa", "Imprimir agora": "Stampa ora", "Pré-impressão:": "Pre-stampa:", "Nivelamento": "Livellamento", "Ressonância": "Risonanza", "Fluxo": "Flusso", "Carregando arquivos...": "Caricamento file...", "Buscando arquivos... aguarde alguns segundos.": "Ricerca file... attendi qualche secondo.", "Nenhum arquivo encontrado aqui.": "Nessun file trovato qui.", "Nenhum arquivo corresponde ao filtro.": "Nessun file corrisponde al filtro.", "Memória interna": "Memoria interna", "Pendrive USB": "Chiavetta USB", "Nuvem Anycubic": "Cloud Anycubic", "Home todos os eixos": "Home tutti gli assi", "Home todos os eixos (X, Y e Z)": "Home tutti gli assi (X, Y e Z)", "Home X e Y": "Home X e Y", "Home Z": "Home Z", "Mover Y+": "Muovi Y+", "Mover Y-": "Muovi Y-", "Mover X-": "Muovi X-", "Mover X+": "Muovi X+", "Subir Z": "Alza Z", "Descer Z": "Abbassa Z", "Movimento manual (Destravar motores)": "Movimento manuale (Sblocca motori)", "Recuar filamento da extrusora": "Ritira filamento", "Carregar / Extrudar canal selecionado": "Carica / Estrudi canale selezionato", "Editar cor e material do filamento selecionado": "Modifica colore e materiale", "Ligar/Desligar luz da câmera": "Accendi/Spegni luce fotocamera", "Tela cheia": "Schermo intero", "Forçar atualização da Anycubic Cloud": "Forza aggiornamento da Anycubic Cloud", "Atualizar status, filamentos e trabalho da nuvem agora": "Aggiorna stato, filamenti e lavoro ora", "Trocar impressora": "Cambia stampante", "Configurações da mesa aquecida / placa": "Impostazioni piatto riscaldato", "Configurações do bico (diâmetro e material)": "Impostazioni ugello (diametro e materiale)", "Ver e imprimir arquivos salvos na impressora, USB ou Nuvem": "Vedi e stampa file su stampante, USB o Cloud", "Copiar API Key da ponte local 127.0.0.1:5766": "Copia API Key del bridge locale 127.0.0.1:5766", "Verificar atualizações do plugin no GitHub": "Controlla aggiornamenti plugin su GitHub", "Parar impressão": "Ferma stampa", "Motores destravados para movimento manual.": "Motori sbloccati per movimento manuale.", "Extrudindo filamento no bico...": "Estrusione filamento...", "Recuando filamento na extrusora...": "Ritiro filamento...", "Configurações salvas.": "Impostazioni salvate.", "Solicitação enviada para a impressora.": "Richiesta inviata alla stampante.", "Dados atualizados da Anycubic Cloud.": "Dati aggiornati da Anycubic Cloud.", "Atualizando dados da Anycubic Cloud...": "Aggiornamento dati Anycubic Cloud...", "Lista de peças atualizada.": "Elenco oggetti aggiornato.", "Selecione pelo menos uma peça para pular.": "Seleziona almeno un oggetto da saltare.", "A impressora está offline na nuvem.": "La stampante è offline nel cloud.", "A impressora está offline na Anycubic Cloud.": "La stampante è offline su Anycubic Cloud.", "Movimentação bloqueada durante impressão ativa.": "Movimento bloccato durante la stampa.", "Destravamento bloqueado durante impressão ativa.": "Sblocco bloccato durante la stampa.", "Controle de extrusor bloqueado durante impressão ativa.": "Controllo estrusore bloccato durante la stampa.", "Modo de velocidade só pode ser alterado durante uma impressão.": "La modalità velocità può essere cambiata solo durante una stampa.", "Branco": "Bianco", "Preto": "Nero", "Verde": "Verde", "Laranja": "Arancione", "Vermelho": "Rosso", "Azul": "Blu", "Amarelo": "Giallo", "Dourado": "Oro", "Cinza": "Grigio", "Rosa": "Rosa", "Alvo": "Obiettivo", "Aquecendo": "Riscaldamento", "Aquecendo bocal": "Riscaldamento ugello", "Aquecendo mesa": "Riscaldamento piatto", "Nivelando mesa": "Livellamento piatto", "Pausando...": "In pausa...", "Retomando...": "Ripresa...", "Parando...": "Arresto...", "Falhou / Parada": "Fallita / Fermata", "Inativo": "Inattivo", "Sem sinal": "Nessun segnale", "Selecione uma impressora primeiro.": "Seleziona prima una stampante.", "Dados inválidos.": "Dati non validi.", "Consulta já em andamento.": "Richiesta già in corso.", "PID Calibration": "Calibrazione PID", "Otimiza o controle de temperatura do bocal e da mesa para evitar flutuações.": "Ottimizza il controllo della temperatura di ugello e piatto per evitare fluttuazioni.", "Resonance Compensation": "Compensazione Risonanza", "Mede e compensa vibrações mecânicas (Input Shaper) para maior precisão e velocidade.": "Misura e compensa le vibrazioni meccaniche (Input Shaper) per maggiore precisione e velocità.", "Auto Leveling": "Livellamento Automatico", "LeviQ 3.0 mede e compensa desvios da placa de impressão. Ativado automaticamente ao trocar a placa.": "LeviQ 3.0 misura e compensa le deviazioni del piatto. Attivato automaticamente al cambio piatto.", "Active Noise Cancellation": "Cancellazione Attiva del Rumore", "Medição ativa de ruído dos motores para reduzir barulho durante a impressão.": "Calibrazione attiva del rumore dei motori per ridurre il rumore durante la stampa.", "Configurações de Detecção IA": "Impostazioni Rilevamento IA", "Detecção de Espaguete": "Rilevamento Spaghetti", "Monitora falhas de extrusão via câmera durante a impressão.": "Monitora gli errori di estrusione tramite fotocamera durante la stampa.", "Detecção de Objetos Estranhos": "Rilevamento Corpi Estranei", "Verifica a mesa antes de iniciar a impressão.": "Controlla il piatto prima di avviare la stampa.", "Alerta de ruptura de filamento": "Avviso rottura filamento", "Alerta e pausa a impressão ao detectar fim ou ruptura de filamento, evitando impressão vazia.": "Avvisa e mette in pausa la stampa al termine o rottura del filamento, evitando la stampa a vuoto.", "Alerta de entupimento de filamento": "Avviso intasamento filamento", "Alerta e pausa a impressão ao detectar obstrução anormal do bocal, evitando impressão vazia.": "Avvisa e mette in pausa la stampa in caso di intasamento anomalo dell'ugello, evitando la stampa a vuoto.", "Alimentação automática": "Alimentazione automatica", "Quando o filamento acabar, troca automaticamente para outro slot do mesmo tipo e cor para continuar a impressão.": "Quando il filamento finisce, passa automaticamente a un altro slot dello stesso materiale e colore.", "Detecção de correia": "Rilevamento cinghia", "Monitora o estado da correia e alerta ao detectar folga, deslizamento ou anomalias.": "Monitora lo stato della cinghia e avvisa in caso di allentamento, slittamento o anomalie.", "Câmera desligada. Clique em": "Fotocamera spenta. Clicca su", "para abrir o vídeo ao vivo.": "per aprire il video live.", "Secadora": "Essiccatore", "Controlar secadora ACE Pro": "Controlla essiccatore ACE Pro", "Secadora ACE Pro": "Essiccatore ACE Pro", "Unidade": "Unità", "Unidade ACE Pro": "Unità ACE Pro", "Temperatura (°C)": "Temperatura (°C)", "Temperatura de secagem": "Temperatura di essiccazione", "Duração (min)": "Durata (min)", "Duração da secagem em minutos": "Durata dell'essiccazione in minuti", "Parar secagem": "Ferma essiccazione", "Iniciar secagem": "Avvia essiccazione", "Comando de secagem rejeitado.": "Comando di essiccazione rifiutato.", "desligada": "spento", "secando": "essiccazione", "restam": "rimasti", "Região": "Regione", "Região da nuvem": "Regione cloud", "Região da nuvem alterada para China Mainland.": "Regione cloud cambiata in China Mainland.", "Região da nuvem alterada para Global.": "Regione cloud cambiata in Global.", "Cole o token RS256 (eyJ...) ou linha do log aqui...": "Incolla il token RS256 (eyJ...) o la riga del log qui...", "A impressora não conseguiu listar os arquivos internos.": "La stampante non è riuscita a elencare i file interni.", "A impressão já está pausada.": "La stampa è già in pausa.", "A impressão não está pausada.": "La stampa non è in pausa.", "A nuvem não retornou o ID da tarefa ativa.": "Il cloud non ha restituito l'ID del lavoro attivo.", "A ponte local ainda está iniciando.": "Il bridge locale si sta ancora avviando.", "Abrindo câmera da impressora...": "Apertura fotocamera della stampante...", "Abrindo câmera...": "Apertura fotocamera...", "Aguardando confirmação": "In attesa di conferma", "Ajustar velocidade da ventoinha (%)": "Regola velocità ventola (%)", "Alimentando filamento": "Caricamento filamento", "Alternar idioma (Português / English)": "Cambia lingua", "Ao selecionar uma placa diferente da última calibrada, o": "Selezionando un piatto diverso dall'ultimo calibrato,", "Aquecendo mesa e bocal": "Riscaldamento piatto e ugello", "Assistência de impressão enviada para a Kobra X.": "Assistenza stampa inviata alla stampante.", "Baixando arquivo": "Download del file", "Cabeçote da extrusora": "Testina estrusore", "Calibrando": "Calibrazione in corso", "Calibrando fluxo": "Calibrazione flusso", "Calibrando offset Z": "Calibrazione Z-offset", "Calibração da impressora": "Calibrazione stampante", "Calibração de fluxo": "Calibrazione flusso", "Calibração programada para a próxima impressão (impressora ocupada).": "Calibrazione programmata per la prossima stampa (stampante occupata).", "Carregando impressoras...": "Caricamento stampanti...", "Clique para alternar entre Não salvar na nuvem (temporário, economiza cota 2 GB) e Salvar na nuvem": "Clicca per alternare tra Non salvare nel cloud (temporaneo, risparmia 2 GB) e Salva nel cloud", "Compensando eixo Z": "Compensazione asse Z", "Compensando vibração": "Compensazione vibrazioni", "Compensação de ressonância (Input Shaping)": "Compensazione risonanza (Input Shaping)", "Conectando à câmera...": "Connessione alla fotocamera...", "Conexão Agora encerrada.": "Connessione Agora chiusa.", "Conexão perdida. Clique em Reconectar.": "Connessione persa. Clicca su Riconnetti.", "Configurações da placa": "Impostazioni piatto", "Conta Anycubic": "Account Anycubic", "Cor RGB inválida.": "Colore RGB non valido.", "Cortando filamento": "Taglio filamento", "Câmera desligada. Clique em Iniciar para abrir o vídeo ao vivo.": "Fotocamera spenta. Clicca su Avvia per il video live.", "Câmera indisponível.": "Fotocamera non disponibile.", "Define se os G-codes enviados ficam salvos na nuvem Anycubic (2 GB) ou se são apagados após uso": "Scegli se mantenere i G-code nel cloud Anycubic (2 GB) o eliminarli dopo la stampa", "Detectando objetos": "Rilevamento oggetti", "Detecção de IA aplicada na Kobra X.": "Rilevamento IA applicato alla stampante.", "Detecção de correia / perda de passo": "Rilevamento cinghia / perdita passi", "Detecção de espaguete (IA)": "Rilevamento spaghetti (IA)", "Detecção de objeto estranho na mesa": "Rilevamento oggetti estranei sul piatto", "Diagnóstico MQTT (payloads brutos)": "Diagnostica MQTT (dati grezzi)", "Entrando no canal Agora...": "Accesso al canale Agora...", "Enviando comando para iniciar impressão...": "Invio comando di avvio stampa...", "Envio concluído": "Caricamento completato", "Estabelecendo transmissão...": "Avvio streaming...", "Expondo camada": "Esposizione strato", "Falha de sinalização.": "Segnalazione fallita.", "Fatiando": "Slicing in corso", "Faça login na Anycubic Cloud antes de iniciar uma impressão.": "Accedi ad Anycubic Cloud prima di avviare una stampa.", "Faça login na Anycubic Cloud primeiro.": "Accedi prima ad Anycubic Cloud.", "Faça login para controlar.": "Accedi per controllare.", "Faça login para usar a câmera.": "Accedi per usare la fotocamera.", "Finalizando operação de filamento...": "Finalizzazione operazione filamento...", "ID do arquivo na nuvem não informado.": "ID file cloud non fornito.", "Impressora já está imprimindo": "La stampante sta già stampando", "Impressora não encontrada nesta conta.": "Stampante non trovata su questo account.", "Impressora offline": "Stampante offline", "Impressora offline na Anycubic Cloud.": "Stampante offline su Anycubic Cloud.", "Impressora offline na nuvem.": "Stampante offline nel cloud.", "Impressão cancelada antes do início.": "Stampa annullata prima dell'avvio.", "Impressão pausada.": "Stampa in pausa.", "Impressão pendente cancelada.": "Stampa in sospeso annullata.", "Iniciando impressão": "Avvio stampa", "Iniciar impressão deste arquivo": "Avvia stampa di questo file", "Limpando bocal": "Pulizia ugello", "Limpando resíduos": "Pulizia residui", "Login Anycubic Cloud necessário": "Accesso Anycubic Cloud richiesto", "Movendo eixos": "Movimento assi", "Movendo filamento": "Movimento filamento", "Nenhum dado MQTT recebido ainda.": "Nessun dato MQTT ricevuto finora.", "Nenhum pendrive USB respondeu (verifique se há um USB conectado na impressora).": "Nessuna unità USB ha risposto (verifica che sia collegata alla stampante).", "Nenhuma calibração selecionada.": "Nessuna calibrazione selezionata.", "Nenhuma impressora selecionada.": "Nessuna stampante selezionata.", "Nenhuma impressão ativa encontrada nesta impressora.": "Nessuna stampa attiva trovata su questa stampante.", "Nenhuma impressão ativa encontrada.": "Nessuna stampa attiva trovata.", "Nivelamento automático da mesa": "Livellamento automatico del piatto", "Nome do arquivo não informado.": "Nome file non fornito.", "Não foi possível abrir o vídeo.": "Impossibile aprire il flusso video.", "Não foi possível copiar a chave.": "Impossibile copiare la chiave.", "Não foi possível iniciar a câmera.": "Impossibile avviare la fotocamera.", "Opções aplicadas ao iniciar impressão de um arquivo salvo": "Opzioni applicate all'avvio di un file salvato", "Origem de arquivo inválida.": "Origine file non valida.", "Origem de arquivos inválida.": "Origine file non valida.", "Pausar e retomar só funcionam quando a impressão já começou.": "Pausa e riprendi funzionano solo dopo l'avvio della stampa.", "Preparando impressão": "Preparazione stampa", "Pré-aquecendo": "Preriscaldamento", "Purgando bocal": "Spurgo ugello", "Recarga automática": "Ricarica automatica", "Reinicie o OrcaSlicer para ativar a nova versão.": "Riavvia OrcaSlicer per attivare la nuova versione.", "Reservando espaço na nuvem": "Prenotazione spazio cloud", "Resfriando bocal": "Raffreddamento ugello", "Resfriando mesa": "Raffreddamento piatto", "Retraindo filamento": "Ritrazione filamento", "Secando filamento": "Essiccazione filamento", "Sem resposta da impressora via MQTT. Verifique se ela está online e tente Atualizar.": "Nessuna risposta MQTT dalla stampante. Verifica che sia online e aggiorna.", "Sem vídeo Agora. Feche a câmera no app do celular e tente novamente.": "Nessun video Agora. Chiudi la fotocamera nell'app mobile e riprova.", "Sem vídeo. Verifique se a câmera não está aberta no celular.": "Nessun video. Verifica che la fotocamera non sia aperta sul telefono.", "Sinalização encerrada.": "Segnalazione chiusa.", "Varredura de ressonância": "Scansione risonanza", "Ver/Imprimir/Excluir arquivos da impressora, pendrive USB e Nuvem": "Vedi/Stampa/Elimina file su stampante, USB e Cloud", "Verificando arquivo": "Verifica file", "será ativado automaticamente na próxima impressão.": "verrà attivato automaticamente alla prossima stampa.", "Destaque 2D ao passar o mouse ativo para envios via OrcaSlicer": "Evidenziazione 2D al passaggio attiva per caricamenti OrcaSlicer", "Passe o mouse ou clique na peça na mesa": "Passa il mouse o clicca un pezzo sul piatto", "Carregando peças da placa...": "Caricamento pezzi sul piatto...", "Consultando Anycubic Cloud e impressora...": "Interrogazione Anycubic Cloud e stampante...", "Nenhuma peça disponível para pular neste trabalho.": "Nessun pezzo saltabile in questo lavoro.", "Salvar preset personalizado": "Salva preset personalizzato", "Nome do preset (ex.: PA-CF)": "Nome preset (es. PA-CF)", "Salvar preset": "Salva preset", "Remover preset": "Rimuovi preset", "Compensação NTC 100K (hardware modificado)": "Compensazione NTC 100K (hardware modificato)", "Resistor em série (kΩ)": "Resistore in serie (kΩ)", "Beta NTC (K)": "Beta NTC (K)", "Aplicar": "Applica", "Deixe 0 kΩ para ACE Pro original.": "Lascia 0 kΩ per ACE Pro originale.", "Compensação do termistor NTC salva.": "Compensazione termistore NTC salvata.", "Presets de secagem atualizados.": "Preset di essiccazione aggiornati."}, "zh": {"Impressora": "打印机", "Trocar": "切换", "Informações do dispositivo": "设备信息", "Modelo": "型号", "Uso total": "总使用量", "Sinal": "信号", "Placa de impressão": "打印板", "Bocal": "喷嘴", "Arquivos salvos": "已保存文件", "Impressora · USB · Nuvem": "本地 · U盘 · 云端", "Ponte ativa": "桥接已启用", "Copiar API": "复制 API", "Tema": "主题", "Claro": "浅色", "Escuro": "深色", "Idioma": "语言", "Nuvem (2 GB)": "云端 (2 GB)", "Não salvar": "不保存", "Salvar": "保存", "Diagnóstico": "诊断", "Atualizar": "更新", "Câmera": "摄像头", "Luz": "灯光", "Luz ON": "灯光开", "Iniciar": "启动", "Reconectar": "重连", "Parar": "停止", "Câmera desligada.": "摄像头已关闭。", "Ao vivo": "直播中", "Erro": "错误", "Ociosa": "空闲", "Imprimindo": "打印中", "Pausada": "已暂停", "Concluída": "已完成", "Tarefa de impressão": "打印任务", "Nenhuma impressão ativa": "无活动打印", "Aguardando trabalho": "等待任务", "Controles disponíveis durante impressão.": "打印期间可用控制。", "Camadas": "层数", "Restante": "剩余时间", "Término": "预计完成", "Filamento": "耗材", "Pausar": "暂停", "Retomar": "继续", "Pular peças": "跳过对象", "Pular selecionadas": "跳过所选", "Pulada": "已跳过", "Controle de impressão": "打印控制", "Mesa": "热床", "Definir": "设置", "Modo de Velocidade": "速度模式", "Silencioso": "静音", "Padrão": "标准", "Esporte": "运动", "Ventoinha": "风扇", "Assistência": "打印辅助", "Detecção IA": "AI 检测", "Calibração": "校准", "Gestão de materiais": "耗材管理", "Mover Eixos": "移动轴", "Extrusora": "挤出机", "Disponível quando parada": "空闲时可用", "Cancelar": "取消", "Fechar": "关闭", "PEI Texturizada": "纹理 PEI 板", "Low-Temp / Fria": "低温打印板", "PEI Lisa / Transfer": "光面 PEI 板", "Configurações da mesa aquecida": "热床设置", "Configurações do bico": "喷嘴设置", "Selecionar impressora da conta": "选择打印机", "Conectar conta Anycubic Cloud": "连接 Anycubic 云账号", "Entrar": "登录", "Desconectado": "未连接", "Verificando conta...": "正在检查账号...", "Aço endurecido": "硬化钢", "Latão": "黄铜", "Em andamento": "进行中", "Pronta para imprimir": "准备就绪", "Assistência de impressão": "打印辅助", "Detecção de IA": "AI 检测", "Detecção de espaguete": "炒面检测", "Detecção de objetos estranhos": "异物检测", "Detecção de fim de filamento": "断料检测", "Detecção de entupimento": "堵头检测", "Alimentação automática (ACE Pro)": "自动续料 (ACE Pro)", "Detecção de tensão da correia": "皮带张力检测", "Calibração PID": "PID 校准", "Nivelamento da mesa": "自动调平", "Compensação de Ressonância": "共振补偿", "Calibração de Fluxo": "流量校准", "Aplicar calibração no próximo envio": "下次发送时应用校准", "Iniciar Auto Leveling após trocar (desmarque se já está calibrada na máquina)": "更换后启动自动调平（若已校准可取消勾选）", "Memória interna da impressora, USB e Nuvem Anycubic": "打印机存储、U盘与 Anycubic 云端", "Pendrive (USB)": "U盘 (USB)", "Filtrar arquivos por nome...": "按名称筛选文件...", "Cores rápidas": "快速选色", "Cor personalizada": "自定义颜色", "Material": "材质", "Visualização via nuvem sem interferir na impressão ativa.": "云端实时预览，不干扰当前打印。", "Transmissão ao vivo ativa.": "实时画面已连接。", "Feche a câmera no app do celular e tente novamente.": "请关闭手机 App 中的摄像头后重试。", "Carregando peças da impressão...": "正在加载打印对象...", "Nenhuma peça disponível para pular nesta impressão.": "当前任务没有可跳过的对象。", "Iniciar impressão": "开始打印", "Pronto para imprimir:": "准备打印：", "Plugin atualizado!": "插件已更新！", "O monitoramento inicia automaticamente com a impressora selecionada.": "监控将随所选打印机自动启动。", "Enviando...": "发送中...", "Selecionar idioma": "选择语言", "Carregando...": "加载中...", "Selecione uma impressora.": "请选择一台打印机。", "Trocando impressora...": "正在切换打印机...", "Remover arquivo": "删除文件", "Sem impressora": "无打印机", "Falha no envio": "发送失败", "Ponte erro": "桥接错误", "Nenhuma peça identificada (ative Excluir objetos no OrcaSlicer).": "未识别到对象（请在 OrcaSlicer 中启用排除对象）。", "Info do dispositivo": "设备信息", "PEI Lisa": "光面 PEI", "Placa Fria": "低温板", "0.4mm Aço end.": "0.4mm 硬化钢", "0.4mm Latão": "0.4mm 黄铜", "Ponte offline": "桥接离线", "Ponte...": "桥接中...", "Copiado!": "已复制！", "Verificando...": "检查中...", "Reiniciar": "重启", "Desligada": "已关闭", "Conectando...": "连接中...", "Aguardando": "等待中", "Pronta": "就绪", "Online": "在线", "Offline": "离线", "Pular peças na mesa": "跳过热床上的对象", "Confirmar": "确认", "Limpar tudo": "全部清除", "4 canais": "4 通道", "Em uso": "使用中", "Na tarefa": "任务中", "Vazio": "空", "Clique no filamento para selecionar": "点击耗材以选择", "Editar": "编辑", "Mover eixo": "移动轴", "Extrusor": "挤出机", "Pronto": "就绪", "Bloqueado na impressão": "打印时已锁定", "Modo de velocidade": "速度模式", "Calibração pré-impressão ativa para o próximo envio do OrcaSlicer.": "下次 OrcaSlicer 上传时将启用打印前校准。", "Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.": "在设备信息中更换打印板会自动启用自动调平。", "Excluir": "删除", "Imprimir": "打印", "Imprimir agora": "立即打印", "Pré-impressão:": "打印前：", "Nivelamento": "调平", "Ressonância": "共振", "Fluxo": "流量", "Carregando arquivos...": "正在加载文件...", "Buscando arquivos... aguarde alguns segundos.": "正在获取文件...请稍候。", "Nenhum arquivo encontrado aqui.": "此处未找到文件。", "Nenhum arquivo corresponde ao filtro.": "没有符合筛选条件的文件。", "Memória interna": "内部存储", "Pendrive USB": "U盘", "Nuvem Anycubic": "Anycubic 云端", "Home todos os eixos": "全部轴回零", "Home todos os eixos (X, Y e Z)": "全部轴回零 (X, Y, Z)", "Home X e Y": "X/Y 轴回零", "Home Z": "Z 轴回零", "Mover Y+": "移动 Y+", "Mover Y-": "移动 Y-", "Mover X-": "移动 X-", "Mover X+": "移动 X+", "Subir Z": "上升 Z", "Descer Z": "下降 Z", "Movimento manual (Destravar motores)": "手动移动（解锁电机）", "Recuar filamento da extrusora": "退回耗材", "Carregar / Extrudar canal selecionado": "加载/挤出所选通道", "Editar cor e material do filamento selecionado": "编辑所选耗材颜色和材质", "Ligar/Desligar luz da câmera": "开关摄像头灯光", "Tela cheia": "全屏", "Forçar atualização da Anycubic Cloud": "强制从 Anycubic 云端刷新", "Atualizar status, filamentos e trabalho da nuvem agora": "立即刷新云端状态、耗材和任务", "Trocar impressora": "切换打印机", "Configurações da mesa aquecida / placa": "热床/打印板设置", "Configurações do bico (diâmetro e material)": "喷嘴设置（直径与材质）", "Ver e imprimir arquivos salvos na impressora, USB ou Nuvem": "浏览并打印打印机、U盘或云端文件", "Copiar API Key da ponte local 127.0.0.1:5766": "复制本地桥接 127.0.0.1:5766 的 API 密钥", "Verificar atualizações do plugin no GitHub": "在 GitHub 检查插件更新", "Parar impressão": "停止打印", "Motores destravados para movimento manual.": "电机已解锁，可手动移动。", "Extrudindo filamento no bico...": "正在喷嘴挤出耗材...", "Recuando filamento na extrusora...": "正在退回耗材...", "Configurações salvas.": "设置已保存。", "Solicitação enviada para a impressora.": "请求已发送至打印机。", "Dados atualizados da Anycubic Cloud.": "已从 Anycubic 云端刷新数据。", "Atualizando dados da Anycubic Cloud...": "正在刷新 Anycubic 云端数据...", "Lista de peças atualizada.": "对象列表已更新。", "Selecione pelo menos uma peça para pular.": "请至少选择一个要跳过的对象。", "A impressora está offline na nuvem.": "打印机在云端离线。", "A impressora está offline na Anycubic Cloud.": "打印机在 Anycubic 云端离线。", "Movimentação bloqueada durante impressão ativa.": "打印期间已锁定轴移动。", "Destravamento bloqueado durante impressão ativa.": "打印期间已锁定电机解锁。", "Controle de extrusor bloqueado durante impressão ativa.": "打印期间已锁定挤出机控制。", "Modo de velocidade só pode ser alterado durante uma impressão.": "仅可在打印期间更改速度模式。", "Branco": "白色", "Preto": "黑色", "Verde": "绿色", "Laranja": "橙色", "Vermelho": "红色", "Azul": "蓝色", "Amarelo": "黄色", "Dourado": "金色", "Cinza": "灰色", "Rosa": "粉色", "Alvo": "目标", "Aquecendo": "加热中", "Aquecendo bocal": "正在加热喷嘴", "Aquecendo mesa": "正在加热热床", "Nivelando mesa": "正在自动调平", "Pausando...": "正在暂停...", "Retomando...": "正在继续...", "Parando...": "正在停止...", "Falhou / Parada": "失败 / 已停止", "Inativo": "未激活", "Sem sinal": "无信号", "Selecione uma impressora primeiro.": "请先选择一台打印机。", "Dados inválidos.": "数据无效。", "Consulta já em andamento.": "查询已在进行中。", "PID Calibration": "PID 校准", "Otimiza o controle de temperatura do bocal e da mesa para evitar flutuações.": "优化喷嘴和热床的温度控制，防止温度波动。", "Resonance Compensation": "共振补偿", "Mede e compensa vibrações mecânicas (Input Shaper) para maior precisão e velocidade.": "测量并补偿机械振动（输入整形），提高打印精度和速度。", "Auto Leveling": "自动调平", "LeviQ 3.0 mede e compensa desvios da placa de impressão. Ativado automaticamente ao trocar a placa.": "LeviQ 3.0 测量并补偿打印板偏差。更换打印板时自动启用。", "Active Noise Cancellation": "主动降噪", "Medição ativa de ruído dos motores para reduzir barulho durante a impressão.": "主动校准电机噪音，降低打印时的运行声音。", "Configurações de Detecção IA": "AI 检测设置", "Detecção de Espaguete": "炒面检测", "Monitora falhas de extrusão via câmera durante a impressão.": "打印期间通过摄像头监测挤出故障。", "Detecção de Objetos Estranhos": "异物检测", "Verifica a mesa antes de iniciar a impressão.": "开始打印前检查打印板。", "Alerta de ruptura de filamento": "断料警报", "Alerta e pausa a impressão ao detectar fim ou ruptura de filamento, evitando impressão vazia.": "检测到缺料或断料时发出警报并暂停打印，防止空打。", "Alerta de entupimento de filamento": "堵头警报", "Alerta e pausa a impressão ao detectar obstrução anormal do bocal, evitando impressão vazia.": "检测到喷嘴异常堵塞时发出警报并暂停打印，防止空打。", "Alimentação automática": "自动续料", "Quando o filamento acabar, troca automaticamente para outro slot do mesmo tipo e cor para continuar a impressão.": "耗材用完时自动切换至同材质同颜色的另一料槽继续打印。", "Detecção de correia": "皮带检测", "Monitora o estado da correia e alerta ao detectar folga, deslizamento ou anomalias.": "监测皮带状态，检测到松动、打滑或异常时发出警报。", "Câmera desligada. Clique em": "摄像头已关闭。点击", "para abrir o vídeo ao vivo.": "打开实时视频。", "Secadora": "烘干箱", "Controlar secadora ACE Pro": "控制 ACE Pro 烘干", "Secadora ACE Pro": "ACE Pro 烘干箱", "Unidade": "设备", "Unidade ACE Pro": "ACE Pro 单元", "Temperatura (°C)": "温度 (°C)", "Temperatura de secagem": "烘干温度", "Duração (min)": "时长 (分钟)", "Duração da secagem em minutos": "烘干时长（分钟）", "Parar secagem": "停止烘干", "Iniciar secagem": "开始烘干", "Comando de secagem rejeitado.": "烘干指令被拒绝。", "desligada": "已关闭", "secando": "烘干中", "restam": "剩余", "Região": "区域", "Região da nuvem": "云端区域", "Região da nuvem alterada para China Mainland.": "云端区域已切换为中国大陆。", "Região da nuvem alterada para Global.": "云端区域已切换为国际版。", "Cole o token RS256 (eyJ...) ou linha do log aqui...": "在此粘贴 RS256 令牌 (eyJ...) 或日志行...", "A impressora não conseguiu listar os arquivos internos.": "打印机无法列出内部文件。", "A impressão já está pausada.": "打印已处于暂停状态。", "A impressão não está pausada.": "打印未处于暂停状态。", "A nuvem não retornou o ID da tarefa ativa.": "云端未返回当前任务 ID。", "A ponte local ainda está iniciando.": "本地桥接仍在启动中。", "Abrindo câmera da impressora...": "正在打开打印机摄像头...", "Abrindo câmera...": "正在打开摄像头...", "Aguardando confirmação": "等待确认", "Ajustar velocidade da ventoinha (%)": "调整风扇转速 (%)", "Alimentando filamento": "正在进料", "Alternar idioma (Português / English)": "切换语言", "Ao selecionar uma placa diferente da última calibrada, o": "选择与上次校准不同的打印板时，", "Aquecendo mesa e bocal": "正在加热热床和喷嘴", "Assistência de impressão enviada para a Kobra X.": "已向打印机发送打印辅助设置。", "Baixando arquivo": "正在下载文件", "Cabeçote da extrusora": "挤出机喷头", "Calibrando": "正在校准", "Calibrando fluxo": "正在校准流量", "Calibrando offset Z": "正在校准 Z 偏移", "Calibração da impressora": "打印机校准", "Calibração de fluxo": "流量校准", "Calibração programada para a próxima impressão (impressora ocupada).": "已预约下次打印时执行校准（打印机正忙）。", "Carregando impressoras...": "正在加载打印机...", "Clique para alternar entre Não salvar na nuvem (temporário, economiza cota 2 GB) e Salvar na nuvem": "点击切换不保存到云端（临时文件，节省 2 GB 空间）或保存到云端", "Compensando eixo Z": "正在进行 Z 轴补偿", "Compensando vibração": "正在进行振动补偿", "Compensação de ressonância (Input Shaping)": "共振补偿 (Input Shaping)", "Conectando à câmera...": "正在连接摄像头...", "Conexão Agora encerrada.": "Agora 连接已关闭。", "Conexão perdida. Clique em Reconectar.": "连接已断开，请点击重新连接。", "Configurações da placa": "打印板设置", "Conta Anycubic": "Anycubic 账号", "Cor RGB inválida.": "无效的 RGB 颜色。", "Cortando filamento": "正在切断耗材", "Câmera desligada. Clique em Iniciar para abrir o vídeo ao vivo.": "摄像头已关闭。点击“启动”打开实时画面。", "Câmera indisponível.": "摄像头不可用。", "Define se os G-codes enviados ficam salvos na nuvem Anycubic (2 GB) ou se são apagados após uso": "选择上传的 G-code 是否保留在 Anycubic 云端（2 GB 空间）或打印后删除", "Detectando objetos": "正在检测模型", "Detecção de IA aplicada na Kobra X.": "已向打印机应用 AI 检测设置。", "Detecção de correia / perda de passo": "皮带/丢步检测", "Detecção de espaguete (IA)": "炒面检测 (AI)", "Detecção de objeto estranho na mesa": "热床异物检测", "Diagnóstico MQTT (payloads brutos)": "MQTT 诊断（原始数据）", "Entrando no canal Agora...": "正在加入 Agora 频道...", "Enviando comando para iniciar impressão...": "正在发送开始打印指令...", "Envio concluído": "上传完成", "Estabelecendo transmissão...": "正在建立视频流...", "Expondo camada": "正在曝光层", "Falha de sinalização.": "信令失败。", "Fatiando": "正在切片", "Faça login na Anycubic Cloud antes de iniciar uma impressão.": "开始打印前请先登录 Anycubic 云端。", "Faça login na Anycubic Cloud primeiro.": "请先登录 Anycubic 云端。", "Faça login para controlar.": "请登录后进行控制。", "Faça login para usar a câmera.": "请登录后使用摄像头。", "Finalizando operação de filamento...": "正在完成耗材操作...", "ID do arquivo na nuvem não informado.": "未提供云端文件 ID。", "Impressora já está imprimindo": "打印机正在打印中", "Impressora não encontrada nesta conta.": "此账号下未找到该打印机。", "Impressora offline": "打印机离线", "Impressora offline na Anycubic Cloud.": "打印机在 Anycubic 云端离线。", "Impressora offline na nuvem.": "打印机在云端离线。", "Impressão cancelada antes do início.": "打印在开始前已取消。", "Impressão pausada.": "打印已暂停。", "Impressão pendente cancelada.": "待处理打印已取消。", "Iniciando impressão": "正在开始打印", "Iniciar impressão deste arquivo": "开始打印此文件", "Limpando bocal": "正在清洁喷嘴", "Limpando resíduos": "正在清理残料", "Login Anycubic Cloud necessário": "需要登录 Anycubic 云端", "Movendo eixos": "正在移动轴", "Movendo filamento": "正在移动耗材", "Nenhum dado MQTT recebido ainda.": "尚未收到 MQTT 数据。", "Nenhum pendrive USB respondeu (verifique se há um USB conectado na impressora).": "未检测到 U 盘响应（请确认已插入打印机）。", "Nenhuma calibração selecionada.": "未选择任何校准项目。", "Nenhuma impressora selecionada.": "未选择打印机。", "Nenhuma impressão ativa encontrada nesta impressora.": "此打印机上未找到正在进行的打印。", "Nenhuma impressão ativa encontrada.": "未找到正在进行的打印。", "Nivelamento automático da mesa": "自动热床调平", "Nome do arquivo não informado.": "未提供文件名。", "Não foi possível abrir o vídeo.": "无法打开视频流。", "Não foi possível copiar a chave.": "无法复制密钥。", "Não foi possível iniciar a câmera.": "无法启动摄像头。", "Opções aplicadas ao iniciar impressão de um arquivo salvo": "启动已保存文件打印时应用的选项", "Origem de arquivo inválida.": "无效的文件来源。", "Origem de arquivos inválida.": "无效的文件来源。", "Pausar e retomar só funcionam quando a impressão já começou.": "只有在打印开始后才能暂停或恢复。", "Preparando impressão": "正在准备打印", "Pré-aquecendo": "正在预热", "Purgando bocal": "正在冲洗喷嘴", "Recarga automática": "自动续料", "Reinicie o OrcaSlicer para ativar a nova versão.": "请重启 OrcaSlicer 以启用新版本。", "Reservando espaço na nuvem": "正在预留云端空间", "Resfriando bocal": "正在冷却喷嘴", "Resfriando mesa": "正在冷却热床", "Retraindo filamento": "正在回抽耗材", "Secando filamento": "正在烘干耗材", "Sem resposta da impressora via MQTT. Verifique se ela está online e tente Atualizar.": "未收到打印机 MQTT 响应。请确认在线后点击刷新。", "Sem vídeo Agora. Feche a câmera no app do celular e tente novamente.": "无 Agora 视频画面。请在手机 App 关闭摄像头后重试。", "Sem vídeo. Verifique se a câmera não está aberta no celular.": "无视频画面。请确认手机端未打开摄像头。", "Sinalização encerrada.": "信令已关闭。", "Varredura de ressonância": "共振扫描", "Ver/Imprimir/Excluir arquivos da impressora, pendrive USB e Nuvem": "浏览/打印/删除打印机、U 盘和云端文件", "Verificando arquivo": "正在校验文件", "será ativado automaticamente na próxima impressão.": "将在下次打印时自动启用。", "Destaque 2D ao passar o mouse ativo para envios via OrcaSlicer": "已启用 OrcaSlicer 上传文件的 2D 悬停高亮", "Passe o mouse ou clique na peça na mesa": "悬停或点击热床上的模型", "Carregando peças da placa...": "正在加载热床模型...", "Consultando Anycubic Cloud e impressora...": "正在查询 Anycubic 云端与打印机...", "Nenhuma peça disponível para pular neste trabalho.": "当前任务没有可跳过的模型。", "Salvar preset personalizado": "保存自定义预设", "Nome do preset (ex.: PA-CF)": "预设名称（例如 PA-CF）", "Salvar preset": "保存预设", "Remover preset": "删除预设", "Compensação NTC 100K (hardware modificado)": "NTC 100K 补偿（改装硬件）", "Resistor em série (kΩ)": "串联电阻 (kΩ)", "Beta NTC (K)": "NTC Beta 值 (K)", "Aplicar": "应用", "Deixe 0 kΩ para ACE Pro original.": "原厂 ACE Pro 请保持为 0 kΩ。", "Compensação do termistor NTC salva.": "NTC 热敏电阻补偿已保存。", "Presets de secagem atualizados.": "烘干预设已更新。"}, "ru": {"Impressora": "Принтер", "Trocar": "Сменить", "Informações do dispositivo": "О устройстве", "Modelo": "Модель", "Uso total": "Наработка", "Sinal": "Сигнал", "Placa de impressão": "Пластина", "Bocal": "Сопло", "Arquivos salvos": "Файлы", "Impressora · USB · Nuvem": "Принтер · USB · Облако", "Ponte ativa": "Мост активен", "Copiar API": "Копир. API", "Tema": "Тема", "Claro": "Светлая", "Escuro": "Тёмная", "Idioma": "Язык", "Nuvem (2 GB)": "Облако (2 ГБ)", "Não salvar": "Не сохранять", "Salvar": "Сохранить", "Diagnóstico": "Диагностика", "Atualizar": "Обновить", "Câmera": "Камера", "Luz": "Свет", "Luz ON": "Свет ВКЛ", "Iniciar": "Старт", "Reconectar": "Переподкл.", "Parar": "Стоп", "Câmera desligada.": "Камера выключена.", "Ao vivo": "В эфире", "Erro": "Ошибка", "Ociosa": "Ожидание", "Imprimindo": "Печать", "Pausada": "Пауза", "Concluída": "Готово", "Tarefa de impressão": "Задание печати", "Nenhuma impressão ativa": "Нет активной печати", "Aguardando trabalho": "Ожидание задания", "Controles disponíveis durante impressão.": "Управление доступно во время печати.", "Camadas": "Слои", "Restante": "Осталось", "Término": "Окончание", "Filamento": "Филамент", "Pausar": "Пауза", "Retomar": "Продолжить", "Pular peças": "Пропустить детали", "Pular selecionadas": "Пропустить выбранные", "Pulada": "Пропущено", "Controle de impressão": "Управление печатью", "Mesa": "Стол", "Definir": "Задать", "Modo de Velocidade": "Скорость", "Silencioso": "Тихий", "Padrão": "Стандарт", "Esporte": "Спорт", "Ventoinha": "Обдув", "Assistência": "Помощь", "Detecção IA": "ИИ-контроль", "Calibração": "Калибровка", "Gestão de materiais": "Управление филаментом", "Mover Eixos": "Оси", "Extrusora": "Экструдер", "Disponível quando parada": "Доступно в простое", "Cancelar": "Отмена", "Fechar": "Закрыть", "PEI Texturizada": "Текстурированный PEI", "Low-Temp / Fria": "Холодный стол", "PEI Lisa / Transfer": "Гладкий PEI", "Configurações da mesa aquecida": "Настройки стола", "Configurações do bico": "Настройки сопла", "Selecionar impressora da conta": "Выбрать принтер", "Conectar conta Anycubic Cloud": "Войти в Anycubic Cloud", "Entrar": "Войти", "Desconectado": "Отключён", "Verificando conta...": "Проверка аккаунта...", "Aço endurecido": "Закалённая сталь", "Latão": "Латунь", "Em andamento": "В процессе", "Pronta para imprimir": "Готов к печати", "Assistência de impressão": "Помощь при печати", "Detecção de IA": "ИИ-контроль", "Detecção de espaguete": "Обнаружение спагетти", "Detecção de objetos estranhos": "Посторонние предметы", "Detecção de fim de filamento": "Датчик окончания филамента", "Detecção de entupimento": "Обнаружение засора", "Alimentação automática (ACE Pro)": "Автоподача (ACE Pro)", "Detecção de tensão da correia": "Натяжение ремня", "Calibração PID": "Калибровка PID", "Nivelamento da mesa": "Автоуровень стола", "Compensação de Ressonância": "Компенсация резонанса", "Calibração de Fluxo": "Калибровка потока", "Aplicar calibração no próximo envio": "Применить при следующей печати", "Iniciar Auto Leveling após trocar (desmarque se já está calibrada na máquina)": "Запустить автоуровень после смены (снимите, если уже откалибровано)", "Memória interna da impressora, USB e Nuvem Anycubic": "Внутренняя память, USB и облако Anycubic", "Pendrive (USB)": "USB-флешка", "Filtrar arquivos por nome...": "Фильтровать файлы по имени...", "Cores rápidas": "Быстрые цвета", "Cor personalizada": "Свой цвет", "Material": "Материал", "Visualização via nuvem sem interferir na impressão ativa.": "Облачное видео без влияния на печать.", "Transmissão ao vivo ativa.": "Прямая трансляция активна.", "Feche a câmera no app do celular e tente novamente.": "Закройте камеру в мобильном приложении и повторите.", "Carregando peças da impressão...": "Загрузка объектов печати...", "Nenhuma peça disponível para pular nesta impressão.": "Нет объектов для пропуска.", "Iniciar impressão": "Начать печать", "Pronto para imprimir:": "Готово к печати:", "Plugin atualizado!": "Плагин обновлён!", "O monitoramento inicia automaticamente com a impressora selecionada.": "Мониторинг запускается автоматически для выбранного принтера.", "Enviando...": "Отправка...", "Selecionar idioma": "Выбрать язык", "Carregando...": "Загрузка...", "Selecione uma impressora.": "Выберите принтер.", "Trocando impressora...": "Переключение принтера...", "Remover arquivo": "Удалить файл", "Sem impressora": "Нет принтера", "Falha no envio": "Ошибка отправки", "Ponte erro": "Ошибка моста", "Nenhuma peça identificada (ative Excluir objetos no OrcaSlicer).": "Объекты не найдены (включите Исключение объектов в OrcaSlicer).", "Info do dispositivo": "О устройстве", "PEI Lisa": "Гладкий PEI", "Placa Fria": "Холодный стол", "0.4mm Aço end.": "0.4мм Закал. сталь", "0.4mm Latão": "0.4мм Латунь", "Ponte offline": "Мост офлайн", "Ponte...": "Мост...", "Copiado!": "Скопировано!", "Verificando...": "Проверка...", "Reiniciar": "Перезапуск", "Desligada": "Выкл", "Conectando...": "Подключение...", "Aguardando": "Ожидание", "Pronta": "Готов", "Online": "Онлайн", "Offline": "Офлайн", "Pular peças na mesa": "Пропустить детали на столе", "Confirmar": "Подтвердить", "Limpar tudo": "Очистить всё", "4 canais": "4 канала", "Em uso": "Используется", "Na tarefa": "В задании", "Vazio": "Пусто", "Clique no filamento para selecionar": "Нажмите на филамент для выбора", "Editar": "Изменить", "Mover eixo": "Движение осей", "Extrusor": "Экструдер", "Pronto": "Готово", "Bloqueado na impressão": "Заблокировано при печати", "Modo de velocidade": "Режим скорости", "Calibração pré-impressão ativa para o próximo envio do OrcaSlicer.": "Предварительная калибровка активна для следующей отправки из OrcaSlicer.", "Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.": "Смена пластины в «О устройстве» автоматически включает автоуровень.", "Excluir": "Удалить", "Imprimir": "Печать", "Imprimir agora": "Печатать сейчас", "Pré-impressão:": "Перед печатью:", "Nivelamento": "Автоуровень", "Ressonância": "Резонанс", "Fluxo": "Поток", "Carregando arquivos...": "Загрузка файлов...", "Buscando arquivos... aguarde alguns segundos.": "Поиск файлов... подождите несколько секунд.", "Nenhum arquivo encontrado aqui.": "Файлы не найдены.", "Nenhum arquivo corresponde ao filtro.": "Нет файлов, соответствующих фильтру.", "Memória interna": "Внутренняя память", "Pendrive USB": "USB-флешка", "Nuvem Anycubic": "Облако Anycubic", "Home todos os eixos": "Домой все оси", "Home todos os eixos (X, Y e Z)": "Домой все оси (X, Y и Z)", "Home X e Y": "Домой X и Y", "Home Z": "Домой Z", "Mover Y+": "Двигать Y+", "Mover Y-": "Двигать Y-", "Mover X-": "Двигать X-", "Mover X+": "Двигать X+", "Subir Z": "Поднять Z", "Descer Z": "Опустить Z", "Movimento manual (Destravar motores)": "Ручное движение (Разблокировать моторы)", "Recuar filamento da extrusora": "Извлечь филамент", "Carregar / Extrudar canal selecionado": "Загрузить / выдавить выбранный канал", "Editar cor e material do filamento selecionado": "Изменить цвет и материал филамента", "Ligar/Desligar luz da câmera": "Вкл/Выкл свет камеры", "Tela cheia": "Полный экран", "Forçar atualização da Anycubic Cloud": "Принудительно обновить из Anycubic Cloud", "Atualizar status, filamentos e trabalho da nuvem agora": "Обновить статус, филаменты и задание", "Trocar impressora": "Сменить принтер", "Configurações da mesa aquecida / placa": "Настройки стола / пластины", "Configurações do bico (diâmetro e material)": "Настройки сопла (диаметр и материал)", "Ver e imprimir arquivos salvos na impressora, USB ou Nuvem": "Просмотр и печать файлов с принтера, USB или облака", "Copiar API Key da ponte local 127.0.0.1:5766": "Копировать API-ключ локального моста 127.0.0.1:5766", "Verificar atualizações do plugin no GitHub": "Проверить обновления плагина на GitHub", "Parar impressão": "Остановить печать", "Motores destravados para movimento manual.": "Моторы разблокированы для ручного перемещения.", "Extrudindo filamento no bico...": "Выдавливание филамента...", "Recuando filamento na extrusora...": "Извлечение филамента...", "Configurações salvas.": "Настройки сохранены.", "Solicitação enviada para a impressora.": "Запрос отправлен на принтер.", "Dados atualizados da Anycubic Cloud.": "Данные обновлены из Anycubic Cloud.", "Atualizando dados da Anycubic Cloud...": "Обновление данных Anycubic Cloud...", "Lista de peças atualizada.": "Список объектов обновлён.", "Selecione pelo menos uma peça para pular.": "Выберите хотя бы один объект для пропуска.", "A impressora está offline na nuvem.": "Принтер офлайн в облаке.", "A impressora está offline na Anycubic Cloud.": "Принтер офлайн в Anycubic Cloud.", "Movimentação bloqueada durante impressão ativa.": "Движение осей заблокировано во время печати.", "Destravamento bloqueado durante impressão ativa.": "Разблокировка моторов заблокирована во время печати.", "Controle de extrusor bloqueado durante impressão ativa.": "Управление экструдером заблокировано во время печати.", "Modo de velocidade só pode ser alterado durante uma impressão.": "Режим скорости можно менять только во время печати.", "Branco": "Белый", "Preto": "Чёрный", "Verde": "Зелёный", "Laranja": "Оранжевый", "Vermelho": "Красный", "Azul": "Синий", "Amarelo": "Жёлтый", "Dourado": "Золотой", "Cinza": "Серый", "Rosa": "Розовый", "Alvo": "Цель", "Aquecendo": "Нагрев", "Aquecendo bocal": "Нагрев сопла", "Aquecendo mesa": "Нагрев стола", "Nivelando mesa": "Выравнивание стола", "Pausando...": "Пауза...", "Retomando...": "Возобновление...", "Parando...": "Остановка...", "Falhou / Parada": "Ошибка / Остановлено", "Inativo": "Неактивно", "Sem sinal": "Нет сигнала", "Selecione uma impressora primeiro.": "Сначала выберите принтер.", "Dados inválidos.": "Неверные данные.", "Consulta já em andamento.": "Запрос уже выполняется.", "PID Calibration": "Калибровка PID", "Otimiza o controle de temperatura do bocal e da mesa para evitar flutuações.": "Оптимизирует контроль температуры сопла и стола для устранения колебаний.", "Resonance Compensation": "Компенсация резонанса", "Mede e compensa vibrações mecânicas (Input Shaper) para maior precisão e velocidade.": "Измеряет и компенсирует механические вибрации (Input Shaper) для большей точности и скорости.", "Auto Leveling": "Автовыравнивание", "LeviQ 3.0 mede e compensa desvios da placa de impressão. Ativado automaticamente ao trocar a placa.": "LeviQ 3.0 измеряет и компенсирует неровности стола. Включается автоматически при смене пластины.", "Active Noise Cancellation": "Активное шумоподавление", "Medição ativa de ruído dos motores para reduzir barulho durante a impressão.": "Активная калибровка шума двигателей для снижения шума во время печати.", "Configurações de Detecção IA": "Настройки ИИ-контроля", "Detecção de Espaguete": "Обнаружение спагетти", "Monitora falhas de extrusão via câmera durante a impressão.": "Отслеживает ошибки экструзии через камеру во время печати.", "Detecção de Objetos Estranhos": "Обнаружение посторонних предметов", "Verifica a mesa antes de iniciar a impressão.": "Проверяет стол перед началом печати.", "Alerta de ruptura de filamento": "Оповещение об обрыве филамента", "Alerta e pausa a impressão ao detectar fim ou ruptura de filamento, evitando impressão vazia.": "Предупреждает и приостанавливает печать при окончании или обрыве филамента.", "Alerta de entupimento de filamento": "Оповещение о засоре филамента", "Alerta e pausa a impressão ao detectar obstrução anormal do bocal, evitando impressão vazia.": "Предупреждает и приостанавливает печать при аномальном засоре сопла.", "Alimentação automática": "Автоподача (резерв)", "Quando o filamento acabar, troca automaticamente para outro slot do mesmo tipo e cor para continuar a impressão.": "Когда филамент заканчивается, автоматически переключается на другой слот с тем же материалом и цветом.", "Detecção de correia": "Контроль ремня", "Monitora o estado da correia e alerta ao detectar folga, deslizamento ou anomalias.": "Контролирует состояние ремня и предупреждает о провисании, проскальзывании или аномалиях.", "Câmera desligada. Clique em": "Камера выключена. Нажмите", "para abrir o vídeo ao vivo.": "чтобы открыть прямой эфир.", "Secadora": "Сушилка", "Controlar secadora ACE Pro": "Управление сушилкой ACE Pro", "Secadora ACE Pro": "Сушилка ACE Pro", "Unidade": "Блок", "Unidade ACE Pro": "Блок ACE Pro", "Temperatura (°C)": "Температура (°C)", "Temperatura de secagem": "Температура сушки", "Duração (min)": "Длительность (мин)", "Duração da secagem em minutos": "Длительность сушки в минутах", "Parar secagem": "Остановить сушку", "Iniciar secagem": "Начать сушку", "Comando de secagem rejeitado.": "Команда сушки отклонена.", "desligada": "выкл.", "secando": "сушка", "restam": "осталось", "Região": "Регион", "Região da nuvem": "Регион облака", "Região da nuvem alterada para China Mainland.": "Регион облака изменён на China Mainland.", "Região da nuvem alterada para Global.": "Регион облака изменён на Global.", "Cole o token RS256 (eyJ...) ou linha do log aqui...": "Вставьте токен RS256 (eyJ...) или строку журнала сюда...", "A impressora não conseguiu listar os arquivos internos.": "Принтеру не удалось получить список внутренних файлов.", "A impressão já está pausada.": "Печать уже приостановлена.", "A impressão não está pausada.": "Печать не приостановлена.", "A nuvem não retornou o ID da tarefa ativa.": "Облако не вернуло ID активного задания.", "A ponte local ainda está iniciando.": "Локальный мост ещё запускается.", "Abrindo câmera da impressora...": "Открытие камеры принтера...", "Abrindo câmera...": "Открытие камеры...", "Aguardando confirmação": "Ожидание подтверждения", "Ajustar velocidade da ventoinha (%)": "Настроить скорость вентилятора (%)", "Alimentando filamento": "Подача филамента", "Alternar idioma (Português / English)": "Переключить язык", "Ao selecionar uma placa diferente da última calibrada, o": "При выборе пластины, отличной от последней откалиброванной,", "Aquecendo mesa e bocal": "Нагрев стола и сопла", "Assistência de impressão enviada para a Kobra X.": "Настройки помощника печати отправлены на принтер.", "Baixando arquivo": "Загрузка файла", "Cabeçote da extrusora": "Головка экструдера", "Calibrando": "Калибровка", "Calibrando fluxo": "Калибровка потока", "Calibrando offset Z": "Калибровка смещения Z", "Calibração da impressora": "Калибровка принтера", "Calibração de fluxo": "Калибровка потока", "Calibração programada para a próxima impressão (impressora ocupada).": "Калибровка запланирована на следующую печать (принтер занят).", "Carregando impressoras...": "Загрузка принтеров...", "Clique para alternar entre Não salvar na nuvem (temporário, economiza cota 2 GB) e Salvar na nuvem": "Нажмите для переключения между Не сохранять в облако (экономия 2 ГБ) и Сохранять в облако", "Compensando eixo Z": "Компенсация оси Z", "Compensando vibração": "Компенсация вибрации", "Compensação de ressonância (Input Shaping)": "Компенсация резонанса (Input Shaping)", "Conectando à câmera...": "Подключение к камере...", "Conexão Agora encerrada.": "Соединение Agora закрыто.", "Conexão perdida. Clique em Reconectar.": "Соединение потеряно. Нажмите Переподключить.", "Configurações da placa": "Настройки пластины", "Conta Anycubic": "Аккаунт Anycubic", "Cor RGB inválida.": "Некорректный цвет RGB.", "Cortando filamento": "Обрезка филамента", "Câmera desligada. Clique em Iniciar para abrir o vídeo ao vivo.": "Камера выключена. Нажмите Старт для просмотра.", "Câmera indisponível.": "Камера недоступна.", "Define se os G-codes enviados ficam salvos na nuvem Anycubic (2 GB) ou se são apagados após uso": "Определяет, сохранять ли загруженные G-code в облаке Anycubic (2 ГБ) или удалять после печати", "Detectando objetos": "Обнаружение объектов", "Detecção de IA aplicada na Kobra X.": "Настройки ИИ-детекции применены к принтеру.", "Detecção de correia / perda de passo": "Контроль ремня / пропуска шагов", "Detecção de espaguete (IA)": "Детекция спагетти (ИИ)", "Detecção de objeto estranho na mesa": "Обнаружение посторонних предметов", "Diagnóstico MQTT (payloads brutos)": "Диагностика MQTT (сырые данные)", "Entrando no canal Agora...": "Подключение к каналу Agora...", "Enviando comando para iniciar impressão...": "Отправка команды запуска печати...", "Envio concluído": "Загрузка завершена", "Estabelecendo transmissão...": "Установка трансляции...", "Expondo camada": "Засветка слоя", "Falha de sinalização.": "Ошибка сигналинга.", "Fatiando": "Нарезка", "Faça login na Anycubic Cloud antes de iniciar uma impressão.": "Войдите в Anycubic Cloud перед запуском печати.", "Faça login na Anycubic Cloud primeiro.": "Сначала войдите в Anycubic Cloud.", "Faça login para controlar.": "Войдите для управления.", "Faça login para usar a câmera.": "Войдите для использования камеры.", "Finalizando operação de filamento...": "Завершение операции с филаментом...", "ID do arquivo na nuvem não informado.": "Не указан ID файла в облаке.", "Impressora já está imprimindo": "Принтер уже печатает", "Impressora não encontrada nesta conta.": "Принтер не найден в этом аккаунте.", "Impressora offline": "Принтер оффлайн", "Impressora offline na Anycubic Cloud.": "Принтер оффлайн в Anycubic Cloud.", "Impressora offline na nuvem.": "Принтер оффлайн в облаке.", "Impressão cancelada antes do início.": "Печать отменена до начала.", "Impressão pausada.": "Печать приостановлена.", "Impressão pendente cancelada.": "Ожидающая печать отменена.", "Iniciando impressão": "Запуск печати", "Iniciar impressão deste arquivo": "Начать печать этого файла", "Limpando bocal": "Очистка сопла", "Limpando resíduos": "Очистка остатков", "Login Anycubic Cloud necessário": "Требуется вход в Anycubic Cloud", "Movendo eixos": "Движение осей", "Movendo filamento": "Перемещение филамента", "Nenhum dado MQTT recebido ainda.": "Данные MQTT ещё не получены.", "Nenhum pendrive USB respondeu (verifique se há um USB conectado na impressora).": "USB-накопитель не ответил (проверьте подключение к принтеру).", "Nenhuma calibração selecionada.": "Калибровка не выбрана.", "Nenhuma impressora selecionada.": "Принтер не выбран.", "Nenhuma impressão ativa encontrada nesta impressora.": "На этом принтере нет активной печати.", "Nenhuma impressão ativa encontrada.": "Активная печать не найдена.", "Nivelamento automático da mesa": "Автовыравнивание стола", "Nome do arquivo não informado.": "Имя файла не указано.", "Não foi possível abrir o vídeo.": "Не удалось открыть видеопоток.", "Não foi possível copiar a chave.": "Не удалось скопировать ключ.", "Não foi possível iniciar a câmera.": "Не удалось запустить камеру.", "Opções aplicadas ao iniciar impressão de um arquivo salvo": "Параметры при запуске сохранённого файла", "Origem de arquivo inválida.": "Недопустимый источник файла.", "Origem de arquivos inválida.": "Недопустимый источник файлов.", "Pausar e retomar só funcionam quando a impressão já começou.": "Пауза и возобновление работают только после начала печати.", "Preparando impressão": "Подготовка печати", "Pré-aquecendo": "Преднагрев", "Purgando bocal": "Продувка сопла", "Recarga automática": "Автодозаправка", "Reinicie o OrcaSlicer para ativar a nova versão.": "Перезапустите OrcaSlicer для активации новой версии.", "Reservando espaço na nuvem": "Резервирование места в облаке", "Resfriando bocal": "Охлаждение сопла", "Resfriando mesa": "Охлаждение стола", "Retraindo filamento": "Ретракт филамента", "Secando filamento": "Сушка филамента", "Sem resposta da impressora via MQTT. Verifique se ela está online e tente Atualizar.": "Нет ответа MQTT от принтера. Проверьте, что он онлайн, и нажмите Обновить.", "Sem vídeo Agora. Feche a câmera no app do celular e tente novamente.": "Нет видео Agora. Закройте камеру в мобильном приложении и повторите.", "Sem vídeo. Verifique se a câmera não está aberta no celular.": "Нет видео. Убедитесь, что камера не открыта на телефоне.", "Sinalização encerrada.": "Сигналинг закрыт.", "Varredura de ressonância": "Сканирование резонанса", "Ver/Imprimir/Excluir arquivos da impressora, pendrive USB e Nuvem": "Просмотр/Печать/Удаление файлов принтера, USB и облака", "Verificando arquivo": "Проверка файла", "será ativado automaticamente na próxima impressão.": "будет автоматически включено при следующей печати.", "Destaque 2D ao passar o mouse ativo para envios via OrcaSlicer": "2D-подсветка при наведении активна для загрузок из OrcaSlicer", "Passe o mouse ou clique na peça na mesa": "Наведите или нажмите на деталь на столе", "Carregando peças da placa...": "Загрузка деталей со стола...", "Consultando Anycubic Cloud e impressora...": "Запрос к Anycubic Cloud и принтеру...", "Nenhuma peça disponível para pular neste trabalho.": "Нет деталей для пропуска в этом задании.", "Salvar preset personalizado": "Сохранить свой пресет", "Nome do preset (ex.: PA-CF)": "Название пресета (напр. PA-CF)", "Salvar preset": "Сохранить", "Remover preset": "Удалить пресет", "Compensação NTC 100K (hardware modificado)": "Компенсация NTC 100K (модифицированное железо)", "Resistor em série (kΩ)": "Последовательный резистор (кОм)", "Beta NTC (K)": "Beta NTC (K)", "Aplicar": "Применить", "Deixe 0 kΩ para ACE Pro original.": "Оставьте 0 кОм для штатного ACE Pro.", "Compensação do termistor NTC salva.": "Компенсация термистора NTC сохранена.", "Presets de secagem atualizados.": "Пресеты сушки обновлены."}, "ja": {"Impressora": "プリンター", "Trocar": "切替", "Informações do dispositivo": "デバイス情報", "Modelo": "モデル", "Uso total": "総使用量", "Sinal": "信号", "Placa de impressão": "ビルドプレート", "Bocal": "ノズル", "Arquivos salvos": "保存ファイル", "Impressora · USB · Nuvem": "本体 · USB · クラウド", "Ponte ativa": "ブリッジ有効", "Copiar API": "APIコピー", "Tema": "テーマ", "Claro": "ライト", "Escuro": "ダーク", "Idioma": "言語", "Nuvem (2 GB)": "クラウド (2 GB)", "Não salvar": "保存しない", "Salvar": "保存", "Diagnóstico": "診断", "Atualizar": "更新", "Câmera": "カメラ", "Luz": "ライト", "Luz ON": "ライトON", "Iniciar": "開始", "Reconectar": "再接続", "Parar": "停止", "Câmera desligada.": "カメラオフ。", "Ao vivo": "ライブ", "Erro": "エラー", "Ociosa": "待機中", "Imprimindo": "印刷中", "Pausada": "一時停止", "Concluída": "完了", "Tarefa de impressão": "印刷タスク", "Nenhuma impressão ativa": "アクティブな印刷なし", "Aguardando trabalho": "ジョブ待機中", "Controles disponíveis durante impressão.": "印刷中に操作可能です。", "Camadas": "レイヤー", "Restante": "残り時間", "Término": "終了予定", "Filamento": "フィラメント", "Pausar": "一時停止", "Retomar": "再開", "Pular peças": "オブジェクトスキップ", "Pular selecionadas": "選択をスキップ", "Pulada": "スキップ済", "Controle de impressão": "印刷コントロール", "Mesa": "ベッド", "Definir": "設定", "Modo de Velocidade": "速度モード", "Silencioso": "静音", "Padrão": "標準", "Esporte": "スポーツ", "Ventoinha": "ファン", "Assistência": "印刷アシスト", "Detecção IA": "AI検知", "Calibração": "キャリブレーション", "Gestão de materiais": "フィラメント管理", "Mover Eixos": "軸移動", "Extrusora": "エクストルーダー", "Disponível quando parada": "待機中のみ利用可能", "Cancelar": "キャンセル", "Fechar": "閉じる", "PEI Texturizada": "テクスチャPEI", "Low-Temp / Fria": "低温プレート", "PEI Lisa / Transfer": "スムースPEI", "Configurações da mesa aquecida": "ヒートベッド設定", "Configurações do bico": "ノズル設定", "Selecionar impressora da conta": "プリンターを選択", "Conectar conta Anycubic Cloud": "Anycubic Cloudに接続", "Entrar": "ログイン", "Desconectado": "未接続", "Verificando conta...": "アカウント確認中...", "Aço endurecido": "焼入れ鋼", "Latão": "真鍮", "Em andamento": "進行中", "Pronta para imprimir": "印刷準備完了", "Assistência de impressão": "印刷アシスト", "Detecção de IA": "AI検知", "Detecção de espaguete": "スパゲッティ検知", "Detecção de objetos estranhos": "異物検知", "Detecção de fim de filamento": "フィラメント切れ検知", "Detecção de entupimento": "ノズル詰まり検知", "Alimentação automática (ACE Pro)": "自動給紙 (ACE Pro)", "Detecção de tensão da correia": "ベルト張力検知", "Calibração PID": "PIDキャリブレーション", "Nivelamento da mesa": "ベッドレベリング", "Compensação de Ressonância": "共振補正", "Calibração de Fluxo": "フローキャリブレーション", "Aplicar calibração no próximo envio": "次回送信時にキャリブレーションを適用", "Iniciar Auto Leveling após trocar (desmarque se já está calibrada na máquina)": "交換後にオートレベリングを開始（校正済みの場合はオフ）", "Memória interna da impressora, USB e Nuvem Anycubic": "本体ストレージ・USB・Anycubicクラウド", "Pendrive (USB)": "USBメモリ", "Filtrar arquivos por nome...": "ファイル名で絞り込み...", "Cores rápidas": "クイックカラー", "Cor personalizada": "カスタムカラー", "Material": "素材", "Visualização via nuvem sem interferir na impressão ativa.": "印刷に影響せずクラウドライブ映像を表示。", "Transmissão ao vivo ativa.": "ライブ配信中。", "Feche a câmera no app do celular e tente novamente.": "スマホアプリのカメラを閉じて再試行してください。", "Carregando peças da impressão...": "印刷オブジェクトを読み込み中...", "Nenhuma peça disponível para pular nesta impressão.": "スキップ可能なオブジェクトはありません。", "Iniciar impressão": "印刷開始", "Pronto para imprimir:": "印刷準備完了:", "Plugin atualizado!": "プラグインが更新されました！", "O monitoramento inicia automaticamente com a impressora selecionada.": "選択したプリンターで監視が自動的に開始されます。", "Enviando...": "送信中...", "Selecionar idioma": "言語を選択", "Carregando...": "読み込み中...", "Selecione uma impressora.": "プリンターを選択してください。", "Trocando impressora...": "プリンターを切替中...", "Remover arquivo": "ファイルを削除", "Sem impressora": "プリンターなし", "Falha no envio": "送信失敗", "Ponte erro": "ブリッジエラー", "Nenhuma peça identificada (ative Excluir objetos no OrcaSlicer).": "オブジェクトが見つかりません（OrcaSlicerでオブジェクト除外を有効にしてください）。", "Info do dispositivo": "デバイス情報", "PEI Lisa": "スムースPEI", "Placa Fria": "低温プレート", "0.4mm Aço end.": "0.4mm 焼入れ鋼", "0.4mm Latão": "0.4mm 真鍮", "Ponte offline": "ブリッジオフライン", "Ponte...": "ブリッジ...", "Copiado!": "コピーしました！", "Verificando...": "確認中...", "Reiniciar": "再起動", "Desligada": "オフ", "Conectando...": "接続中...", "Aguardando": "待機中", "Pronta": "準備完了", "Online": "オンライン", "Offline": "オフライン", "Pular peças na mesa": "プレート上のオブジェクトをスキップ", "Confirmar": "確認", "Limpar tudo": "すべてクリア", "4 canais": "4 チャンネル", "Em uso": "使用中", "Na tarefa": "ジョブ内", "Vazio": "空", "Clique no filamento para selecionar": "フィラメントをクリックして選択", "Editar": "編集", "Mover eixo": "軸移動", "Extrusor": "エクストルーダー", "Pronto": "準備完了", "Bloqueado na impressão": "印刷中はロック", "Modo de velocidade": "速度モード", "Calibração pré-impressão ativa para o próximo envio do OrcaSlicer.": "次回のOrcaSlicer送信時に印刷前キャリブレーションが有効です。", "Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.": "デバイス情報でプレートを変更するとオートレベリングが自動で有効になります。", "Excluir": "削除", "Imprimir": "印刷", "Imprimir agora": "今すぐ印刷", "Pré-impressão:": "印刷前:", "Nivelamento": "レベリング", "Ressonância": "共振補正", "Fluxo": "フロー", "Carregando arquivos...": "ファイル読み込み中...", "Buscando arquivos... aguarde alguns segundos.": "ファイルを取得中...数秒お待ちください。", "Nenhum arquivo encontrado aqui.": "ファイルが見つかりません。", "Nenhum arquivo corresponde ao filtro.": "フィルターに一致するファイルがありません。", "Memória interna": "本体ストレージ", "Pendrive USB": "USBメモリ", "Nuvem Anycubic": "Anycubicクラウド", "Home todos os eixos": "全軸ホーム", "Home todos os eixos (X, Y e Z)": "全軸ホーム (X, Y, Z)", "Home X e Y": "X・Y軸ホーム", "Home Z": "Z軸ホーム", "Mover Y+": "Y+移動", "Mover Y-": "Y-移動", "Mover X-": "X-移動", "Mover X+": "X+移動", "Subir Z": "Z+移動", "Descer Z": "Z-移動", "Movimento manual (Destravar motores)": "手動移動（モーター解除）", "Recuar filamento da extrusora": "フィラメントを退避", "Carregar / Extrudar canal selecionado": "選択チャンネルをロード/押出", "Editar cor e material do filamento selecionado": "選択フィラメントの色と素材を編集", "Ligar/Desligar luz da câmera": "カメラライトのオン/オフ", "Tela cheia": "全画面", "Forçar atualização da Anycubic Cloud": "Anycubicクラウドから強制更新", "Atualizar status, filamentos e trabalho da nuvem agora": "ステータス・フィラメント・ジョブを今すぐ更新", "Trocar impressora": "プリンターを切替", "Configurações da mesa aquecida / placa": "ヒートベッド/プレート設定", "Configurações do bico (diâmetro e material)": "ノズル設定（径・素材）", "Ver e imprimir arquivos salvos na impressora, USB ou Nuvem": "本体・USB・クラウドの保存ファイルを表示・印刷", "Copiar API Key da ponte local 127.0.0.1:5766": "ローカルブリッジ 127.0.0.1:5766 のAPIキーをコピー", "Verificar atualizações do plugin no GitHub": "GitHubでプラグインの更新を確認", "Parar impressão": "印刷を停止", "Motores destravados para movimento manual.": "手動移動のためモーターを解除しました。", "Extrudindo filamento no bico...": "ノズルからフィラメントを押出中...", "Recuando filamento na extrusora...": "フィラメントを退避中...", "Configurações salvas.": "設定を保存しました。", "Solicitação enviada para a impressora.": "プリンターにリクエストを送信しました。", "Dados atualizados da Anycubic Cloud.": "Anycubicクラウドからデータを更新しました。", "Atualizando dados da Anycubic Cloud...": "Anycubicクラウドのデータを更新中...", "Lista de peças atualizada.": "オブジェクト一覧を更新しました。", "Selecione pelo menos uma peça para pular.": "スキップするオブジェクトを1つ以上選択してください。", "A impressora está offline na nuvem.": "プリンターはクラウド上でオフラインです。", "A impressora está offline na Anycubic Cloud.": "プリンターはAnycubic Cloud上でオフラインです。", "Movimentação bloqueada durante impressão ativa.": "印刷中は軸移動がロックされています。", "Destravamento bloqueado durante impressão ativa.": "印刷中はモーター解除がロックされています。", "Controle de extrusor bloqueado durante impressão ativa.": "印刷中はエクストルーダー操作がロックされています。", "Modo de velocidade só pode ser alterado durante uma impressão.": "速度モードは印刷中のみ変更できます。", "Branco": "白", "Preto": "黒", "Verde": "緑", "Laranja": "オレンジ", "Vermelho": "赤", "Azul": "青", "Amarelo": "黄", "Dourado": "ゴールド", "Cinza": "グレー", "Rosa": "ピンク", "Alvo": "目標", "Aquecendo": "加熱中", "Aquecendo bocal": "ノズル加熱中", "Aquecendo mesa": "ベッド加熱中", "Nivelando mesa": "ベッドレベリング中", "Pausando...": "一時停止中...", "Retomando...": "再開中...", "Parando...": "停止中...", "Falhou / Parada": "失敗 / 停止", "Inativo": "非アクティブ", "Sem sinal": "信号なし", "Selecione uma impressora primeiro.": "先にプリンターを選択してください。", "Dados inválidos.": "無効なデータです。", "Consulta já em andamento.": "クエリは既に実行中です。", "PID Calibration": "PIDキャリブレーション", "Otimiza o controle de temperatura do bocal e da mesa para evitar flutuações.": "ノズルとベッドの温度制御を最適化し、温度変動を防ぎます。", "Resonance Compensation": "共振補正", "Mede e compensa vibrações mecânicas (Input Shaper) para maior precisão e velocidade.": "機械的振動（インプットシェーパー）を測定・補正し、精度と速度を向上させます。", "Auto Leveling": "オートレベリング", "LeviQ 3.0 mede e compensa desvios da placa de impressão. Ativado automaticamente ao trocar a placa.": "LeviQ 3.0 がビルドプレートの傾きを測定・補正します。プレート変更時に自動で有効になります。", "Active Noise Cancellation": "アクティブノイズキャンセリング", "Medição ativa de ruído dos motores para reduzir barulho durante a impressão.": "モーターノイズを能動的に測定・補正し、印刷中の動作音を低減します。", "Configurações de Detecção IA": "AI検知設定", "Detecção de Espaguete": "スパゲッティ検知", "Monitora falhas de extrusão via câmera durante a impressão.": "印刷中にカメラで押出不良を監視します。", "Detecção de Objetos Estranhos": "異物検知", "Verifica a mesa antes de iniciar a impressão.": "印刷開始前にビルドプレートを確認します。", "Alerta de ruptura de filamento": "フィラメント切れアラート", "Alerta e pausa a impressão ao detectar fim ou ruptura de filamento, evitando impressão vazia.": "フィラメント切れや断線を検知すると通知して一時停止し、空印刷を防ぎます。", "Alerta de entupimento de filamento": "ノズル詰まりアラート", "Alerta e pausa a impressão ao detectar obstrução anormal do bocal, evitando impressão vazia.": "ノズルの異常な詰まりを検知すると通知して一時停止し、空印刷を防ぎます。", "Alimentação automática": "自動給紙バックアップ", "Quando o filamento acabar, troca automaticamente para outro slot do mesmo tipo e cor para continuar a impressão.": "フィラメントが切れると、同じ素材・色の別スロットへ自動で切り替えて印刷を継続します。", "Detecção de correia": "ベルト検知", "Monitora o estado da correia e alerta ao detectar folga, deslizamento ou anomalias.": "ベルトの状態を監視し、緩みや滑り、異常を検知すると通知します。", "Câmera desligada. Clique em": "カメラはオフです。", "para abrir o vídeo ao vivo.": "をクリックしてライブ映像を開きます。", "Secadora": "乾燥機", "Controlar secadora ACE Pro": "ACE Pro 乾燥を制御", "Secadora ACE Pro": "ACE Pro 乾燥機", "Unidade": "ユニット", "Unidade ACE Pro": "ACE Pro ユニット", "Temperatura (°C)": "温度 (°C)", "Temperatura de secagem": "乾燥温度", "Duração (min)": "時間 (分)", "Duração da secagem em minutos": "乾燥時間（分）", "Parar secagem": "乾燥を停止", "Iniciar secagem": "乾燥を開始", "Comando de secagem rejeitado.": "乾燥コマンドが拒否されました。", "desligada": "オフ", "secando": "乾燥中", "restam": "残り", "Região": "地域", "Região da nuvem": "クラウド地域", "Região da nuvem alterada para China Mainland.": "クラウド地域を中国本土に変更しました。", "Região da nuvem alterada para Global.": "クラウド地域をグローバルに変更しました。", "Cole o token RS256 (eyJ...) ou linha do log aqui...": "RS256トークン (eyJ...) またはログ行をここに貼り付け...", "A impressora não conseguiu listar os arquivos internos.": "プリンターが内部ファイルを一覧表示できませんでした。", "A impressão já está pausada.": "印刷はすでに一時停止中です。", "A impressão não está pausada.": "印刷は一時停止されていません。", "A nuvem não retornou o ID da tarefa ativa.": "クラウドからアクティブなジョブ ID が返されませんでした。", "A ponte local ainda está iniciando.": "ローカルブリッジはまだ起動中です。", "Abrindo câmera da impressora...": "プリンターのカメラを開いています...", "Abrindo câmera...": "カメラを開いています...", "Aguardando confirmação": "確認待ち", "Ajustar velocidade da ventoinha (%)": "ファン速度を調整 (%)", "Alimentando filamento": "フィラメントを供給中", "Alternar idioma (Português / English)": "言語を切り替え", "Ao selecionar uma placa diferente da última calibrada, o": "前回キャリブレーションと異なるプレートを選択すると、", "Aquecendo mesa e bocal": "ベッドとノズルを加熱中", "Assistência de impressão enviada para a Kobra X.": "印刷アシスト設定をプリンターに送信しました。", "Baixando arquivo": "ファイルをダウンロード中", "Cabeçote da extrusora": "エクストルーダーヘッド", "Calibrando": "キャリブレーション中", "Calibrando fluxo": "流量をキャリブレーション中", "Calibrando offset Z": "Z オフセットをキャリブレーション中", "Calibração da impressora": "プリンターキャリブレーション", "Calibração de fluxo": "流量キャリブレーション", "Calibração programada para a próxima impressão (impressora ocupada).": "次回の印刷時にキャリブレーションを予約しました（プリンター使用中）。", "Carregando impressoras...": "プリンターを読み込み中...", "Clique para alternar entre Não salvar na nuvem (temporário, economiza cota 2 GB) e Salvar na nuvem": "クリックしてクラウドに保存しない（一時・2 GB節約）と保存するを切り替え", "Compensando eixo Z": "Z 軸補正中", "Compensando vibração": "振動補正中", "Compensação de ressonância (Input Shaping)": "共振補正 (Input Shaping)", "Conectando à câmera...": "カメラに接続中...", "Conexão Agora encerrada.": "Agora 接続を終了しました。", "Conexão perdida. Clique em Reconectar.": "接続が切れました。「再接続」をクリックしてください。", "Configurações da placa": "ビルドプレート設定", "Conta Anycubic": "Anycubic アカウント", "Cor RGB inválida.": "無効な RGB カラーです。", "Cortando filamento": "フィラメントをカット中", "Câmera desligada. Clique em Iniciar para abrir o vídeo ao vivo.": "カメラはオフです。「開始」をクリックしてライブ映像を表示します。", "Câmera indisponível.": "カメラは利用できません。", "Define se os G-codes enviados ficam salvos na nuvem Anycubic (2 GB) ou se são apagados após uso": "アップロードした G-code を Anycubic Cloud（2 GB）に保存するか印刷後に削除するか選択", "Detectando objetos": "オブジェクトを検出中", "Detecção de IA aplicada na Kobra X.": "AI 検出設定をプリンターに適用しました。", "Detecção de correia / perda de passo": "ベルト / 脱調検出", "Detecção de espaguete (IA)": "スパゲッティ検出 (AI)", "Detecção de objeto estranho na mesa": "ベッド異物検出", "Diagnóstico MQTT (payloads brutos)": "MQTT 診断（生ペイロード）", "Entrando no canal Agora...": "Agora チャンネルに参加中...", "Enviando comando para iniciar impressão...": "印刷開始コマンドを送信中...", "Envio concluído": "アップロード完了", "Estabelecendo transmissão...": "ストリームを確立中...", "Expondo camada": "レイヤー露光中", "Falha de sinalização.": "シグナリングに失敗しました。", "Fatiando": "スライス中", "Faça login na Anycubic Cloud antes de iniciar uma impressão.": "印刷を開始する前に Anycubic Cloud にサインインしてください。", "Faça login na Anycubic Cloud primeiro.": "最初に Anycubic Cloud にサインインしてください。", "Faça login para controlar.": "操作するにはサインインしてください。", "Faça login para usar a câmera.": "カメラを使うにはサインインしてください。", "Finalizando operação de filamento...": "フィラメント操作を終了中...", "ID do arquivo na nuvem não informado.": "クラウドファイル ID が指定されていません。", "Impressora já está imprimindo": "プリンターはすでに印刷中です", "Impressora não encontrada nesta conta.": "このアカウントにプリンターが見つかりません。", "Impressora offline": "プリンターはオフラインです", "Impressora offline na Anycubic Cloud.": "Anycubic Cloud 上でプリンターがオフラインです。", "Impressora offline na nuvem.": "クラウド上でプリンターがオフラインです。", "Impressão cancelada antes do início.": "開始前に印刷がキャンセルされました。", "Impressão pausada.": "印刷を一時停止しました。", "Impressão pendente cancelada.": "保留中の印刷をキャンセルしました。", "Iniciando impressão": "印刷を開始中", "Iniciar impressão deste arquivo": "このファイルの印刷を開始", "Limpando bocal": "ノズルをクリーニング中", "Limpando resíduos": "残渣を清掃中", "Login Anycubic Cloud necessário": "Anycubic Cloud ログインが必要です", "Movendo eixos": "軸を移動中", "Movendo filamento": "フィラメントを移動中", "Nenhum dado MQTT recebido ainda.": "MQTT データはまだ受信されていません。", "Nenhum pendrive USB respondeu (verifique se há um USB conectado na impressora).": "USB ドライブが応答しません（プリンターに接続されているか確認してください）。", "Nenhuma calibração selecionada.": "キャリブレーションが選択されていません。", "Nenhuma impressora selecionada.": "プリンターが選択されていません。", "Nenhuma impressão ativa encontrada nesta impressora.": "このプリンターにアクティブな印刷はありません。", "Nenhuma impressão ativa encontrada.": "アクティブな印刷が見つかりません。", "Nivelamento automático da mesa": "自動ベッドレベリング", "Nome do arquivo não informado.": "ファイル名が指定されていません。", "Não foi possível abrir o vídeo.": "ビデオストリームを開けませんでした。", "Não foi possível copiar a chave.": "キーをコピーできませんでした。", "Não foi possível iniciar a câmera.": "カメラを起動できませんでした。", "Opções aplicadas ao iniciar impressão de um arquivo salvo": "保存済みファイルの印刷開始時に適用されるオプション", "Origem de arquivo inválida.": "無効なファイルソースです。", "Origem de arquivos inválida.": "無効なファイルソースです。", "Pausar e retomar só funcionam quando a impressão já começou.": "一時停止と再開は印刷開始後にのみ使用できます。", "Preparando impressão": "印刷を準備中", "Pré-aquecendo": "予熱中", "Purgando bocal": "ノズルをパージ中", "Recarga automática": "自動リロード", "Reinicie o OrcaSlicer para ativar a nova versão.": "新バージョンを有効にするため OrcaSlicer を再起動してください。", "Reservando espaço na nuvem": "クラウド容量を確保中", "Resfriando bocal": "ノズルを冷却中", "Resfriando mesa": "ベッドを冷却中", "Retraindo filamento": "フィラメントをリトラクト中", "Secando filamento": "フィラメントを乾燥中", "Sem resposta da impressora via MQTT. Verifique se ela está online e tente Atualizar.": "プリンターから MQTT 応答がありません。オンラインか確認して更新してください。", "Sem vídeo Agora. Feche a câmera no app do celular e tente novamente.": "Agora 映像がありません。スマホアプリのカメラを閉じて再試行してください。", "Sem vídeo. Verifique se a câmera não está aberta no celular.": "映像がありません。スマホでカメラが開かれていないか確認してください。", "Sinalização encerrada.": "シグナリングが終了しました。", "Varredura de ressonância": "共振スキャン", "Ver/Imprimir/Excluir arquivos da impressora, pendrive USB e Nuvem": "プリンター・USB・クラウドのファイルを表示/印刷/削除", "Verificando arquivo": "ファイルを確認中", "será ativado automaticamente na próxima impressão.": "次回の印刷時に自動的に有効になります。", "Destaque 2D ao passar o mouse ativo para envios via OrcaSlicer": "OrcaSlicer アップロード時の 2D ホバー強調表示が有効です", "Passe o mouse ou clique na peça na mesa": "プレート上のパーツにホバーまたはクリック", "Carregando peças da placa...": "プレート上のオブジェクトを読み込み中...", "Consultando Anycubic Cloud e impressora...": "Anycubic Cloud とプリンターに照会中...", "Nenhuma peça disponível para pular neste trabalho.": "このジョブでスキップできるオブジェクトはありません。", "Salvar preset personalizado": "カスタムプリセットを保存", "Nome do preset (ex.: PA-CF)": "プリセット名（例: PA-CF）", "Salvar preset": "保存", "Remover preset": "プリセットを削除", "Compensação NTC 100K (hardware modificado)": "NTC 100K 補正（改造ハードウェア）", "Resistor em série (kΩ)": "直列抵抗 (kΩ)", "Beta NTC (K)": "NTC Beta値 (K)", "Aplicar": "適用", "Deixe 0 kΩ para ACE Pro original.": "純正 ACE Pro の場合は 0 kΩ のままにしてください。", "Compensação do termistor NTC salva.": "NTC サーミスタ補正を保存しました。", "Presets de secagem atualizados.": "乾燥プリセットを更新しました。"}};
+  var I18N_EXTRA = {"es": {"Impressora": "Impresora", "Trocar": "Cambiar", "Informações do dispositivo": "Información del dispositivo", "Modelo": "Modelo", "Uso total": "Uso total", "Sinal": "Señal", "Placa de impressão": "Placa de impresión", "Bocal": "Boquilla", "Arquivos salvos": "Archivos guardados", "Impressora · USB · Nuvem": "Impresora · USB · Nube", "Ponte ativa": "Puente activo", "Copiar API": "Copiar API", "Tema": "Tema", "Claro": "Claro", "Escuro": "Oscuro", "Idioma": "Idioma", "Nuvem (2 GB)": "Nube (2 GB)", "Não salvar": "No guardar", "Salvar": "Guardar", "Diagnóstico": "Diagnóstico", "Atualizar": "Actualizar", "Câmera": "Cámara", "Luz": "Luz", "Luz ON": "Luz ON", "Iniciar": "Iniciar", "Reconectar": "Reconectar", "Parar": "Detener", "Câmera desligada.": "Cámara apagada.", "Ao vivo": "En vivo", "Erro": "Error", "Ociosa": "Inactiva", "Imprimindo": "Imprimiendo", "Pausada": "Pausada", "Concluída": "Completada", "Tarefa de impressão": "Tarea de impresión", "Nenhuma impressão ativa": "Sin impresión activa", "Aguardando trabalho": "Esperando trabajo", "Controles disponíveis durante impressão.": "Controles disponibles durante la impresión.", "Camadas": "Capas", "Restante": "Restante", "Término": "Fin", "Filamento": "Filamento", "Pausar": "Pausar", "Retomar": "Reanudar", "Pular peças": "Omitir piezas", "Pular selecionadas": "Omitir seleccionadas", "Pulada": "Omitida", "Controle de impressão": "Control de impresión", "Mesa": "Cama", "Definir": "Aplicar", "Modo de Velocidade": "Modo de Velocidad", "Silencioso": "Silencioso", "Padrão": "Estándar", "Esporte": "Deporte", "Ventoinha": "Ventilador", "Assistência": "Asistencia", "Detecção IA": "Detección IA", "Calibração": "Calibración", "Gestão de materiais": "Gestión de materiales", "Mover Eixos": "Mover Ejes", "Extrusora": "Extrusor", "Disponível quando parada": "Disponible cuando está detenida", "Cancelar": "Cancelar", "Fechar": "Cerrar", "PEI Texturizada": "PEI Texturizada", "Low-Temp / Fria": "Baja Temp. / Fría", "PEI Lisa / Transfer": "PEI Lisa / Alta Temp.", "Configurações da mesa aquecida": "Configuración de cama caliente", "Configurações do bico": "Configuración de boquilla", "Selecionar impressora da conta": "Seleccionar impresora", "Conectar conta Anycubic Cloud": "Conectar cuenta Anycubic Cloud", "Entrar": "Iniciar sesión", "Desconectado": "Desconectado", "Verificando conta...": "Verificando cuenta...", "Aço endurecido": "Acero endurecido", "Latão": "Latón", "Em andamento": "En progreso", "Pronta para imprimir": "Lista para imprimir", "Assistência de impressão": "Asistencia de impresión", "Detecção de IA": "Detección IA", "Detecção de espaguete": "Detección de espagueti", "Detecção de objetos estranhos": "Detección de objetos extraños", "Detecção de fim de filamento": "Detección de fin de filamento", "Detecção de entupimento": "Detección de atasco", "Alimentação automática (ACE Pro)": "Alimentación automática (ACE Pro)", "Detecção de tensão da correia": "Detección de tensión de correa", "Calibração PID": "Calibración PID", "Nivelamento da mesa": "Nivelación de cama", "Compensação de Ressonância": "Compensación de resonancia", "Calibração de Fluxo": "Calibración de flujo", "Aplicar calibração no próximo envio": "Aplicar calibración en el próximo envío", "Iniciar Auto Leveling após trocar (desmarque se já está calibrada na máquina)": "Iniciar Auto Leveling al cambiar (desmarcar si ya está calibrada)", "Memória interna da impressora, USB e Nuvem Anycubic": "Memoria interna, USB y Nube Anycubic", "Pendrive (USB)": "USB", "Filtrar arquivos por nome...": "Filtrar archivos por nombre...", "Cores rápidas": "Colores rápidos", "Cor personalizada": "Color personalizado", "Material": "Material", "Visualização via nuvem sem interferir na impressão ativa.": "Vista en vivo sin interferir con la impresión.", "Transmissão ao vivo ativa.": "Transmisión en vivo activa.", "Feche a câmera no app do celular e tente novamente.": "Cierra la cámara en la app móvil e intenta de nuevo.", "Carregando peças da impressão...": "Cargando piezas de la impresión...", "Nenhuma peça disponível para pular nesta impressão.": "No hay piezas disponibles para omitir.", "Iniciar impressão": "Iniciar impresión", "Pronto para imprimir:": "Listo para imprimir:", "Plugin atualizado!": "¡Plugin actualizado!", "O monitoramento inicia automaticamente com a impressora selecionada.": "El monitoreo inicia automáticamente con la impresora seleccionada.", "Enviando...": "Enviando...", "Selecionar idioma": "Seleccionar idioma", "Carregando...": "Cargando...", "Selecione uma impressora.": "Selecciona una impresora.", "Trocando impressora...": "Cambiando impresora...", "Remover arquivo": "Eliminar archivo", "Sem impressora": "Sin impresora", "Falha no envio": "Error al enviar", "Ponte erro": "Error de puente", "Nenhuma peça identificada (ative Excluir objetos no OrcaSlicer).": "Ninguna pieza identificada (activa Excluir objetos en OrcaSlicer).", "Info do dispositivo": "Info del dispositivo", "PEI Lisa": "PEI Lisa", "Placa Fria": "Placa Fría", "0.4mm Aço end.": "0.4mm Acero end.", "0.4mm Latão": "0.4mm Latón", "Ponte offline": "Puente offline", "Ponte...": "Puente...", "Copiado!": "¡Copiado!", "Verificando...": "Verificando...", "Reiniciar": "Reiniciar", "Desligada": "Apagada", "Conectando...": "Conectando...", "Aguardando": "Esperando", "Pronta": "Lista", "Online": "En línea", "Offline": "Sin conexión", "Pular peças na mesa": "Omitir piezas en cama", "Confirmar": "Confirmar", "Limpar tudo": "Limpiar todo", "4 canais": "4 canales", "Em uso": "En uso", "Na tarefa": "En tarea", "Vazio": "Vacío", "Clique no filamento para selecionar": "Clic en un filamento para seleccionar", "Editar": "Editar", "Mover eixo": "Mover ejes", "Extrusor": "Extrusor", "Pronto": "Listo", "Bloqueado na impressão": "Bloqueado al imprimir", "Modo de velocidade": "Modo de velocidad", "Calibração pré-impressão ativa para o próximo envio do OrcaSlicer.": "Calibración previa activa para el próximo envío de OrcaSlicer.", "Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.": "Cambiar la placa en Info del dispositivo activa Auto Leveling automáticamente.", "Excluir": "Eliminar", "Imprimir": "Imprimir", "Imprimir agora": "Imprimir ahora", "Pré-impressão:": "Pre-impresión:", "Nivelamento": "Nivelación", "Ressonância": "Resonancia", "Fluxo": "Flujo", "Carregando arquivos...": "Cargando archivos...", "Buscando arquivos... aguarde alguns segundos.": "Buscando archivos... espera unos segundos.", "Nenhum arquivo encontrado aqui.": "No se encontraron archivos aquí.", "Nenhum arquivo corresponde ao filtro.": "Ningún archivo coincide con el filtro.", "Memória interna": "Memoria interna", "Pendrive USB": "Memoria USB", "Nuvem Anycubic": "Nube Anycubic", "Home todos os eixos": "Home todos los ejes", "Home todos os eixos (X, Y e Z)": "Home todos los ejes (X, Y y Z)", "Home X e Y": "Home X e Y", "Home Z": "Home Z", "Mover Y+": "Mover Y+", "Mover Y-": "Mover Y-", "Mover X-": "Mover X-", "Mover X+": "Mover X+", "Subir Z": "Subir Z", "Descer Z": "Bajar Z", "Movimento manual (Destravar motores)": "Movimiento manual (Desbloquear motores)", "Recuar filamento da extrusora": "Retraer filamento del extrusor", "Carregar / Extrudar canal selecionado": "Cargar / Extruir canal seleccionado", "Editar cor e material do filamento selecionado": "Editar color y material del filamento", "Ligar/Desligar luz da câmera": "Encender/Apagar luz de cámara", "Tela cheia": "Pantalla completa", "Forçar atualização da Anycubic Cloud": "Forzar actualización desde Anycubic Cloud", "Atualizar status, filamentos e trabalho da nuvem agora": "Actualizar estado, filamentos y trabajo ahora", "Trocar impressora": "Cambiar impresora", "Configurações da mesa aquecida / placa": "Configuración de cama / placa", "Configurações do bico (diâmetro e material)": "Configuración de boquilla (diámetro y material)", "Ver e imprimir arquivos salvos na impressora, USB ou Nuvem": "Ver e imprimir archivos en impresora, USB o Nube", "Copiar API Key da ponte local 127.0.0.1:5766": "Copiar API Key del puente local 127.0.0.1:5766", "Verificar atualizações do plugin no GitHub": "Buscar actualizaciones del plugin en GitHub", "Parar impressão": "Detener impresión", "Motores destravados para movimento manual.": "Motores desbloqueados para movimiento manual.", "Extrudindo filamento no bico...": "Extruyendo filamento en la boquilla...", "Recuando filamento na extrusora...": "Retrayendo filamento en el extrusor...", "Configurações salvas.": "Configuración guardada.", "Solicitação enviada para a impressora.": "Solicitud enviada a la impresora.", "Dados atualizados da Anycubic Cloud.": "Datos actualizados desde Anycubic Cloud.", "Atualizando dados da Anycubic Cloud...": "Actualizando datos de Anycubic Cloud...", "Lista de peças atualizada.": "Lista de piezas actualizada.", "Selecione pelo menos uma peça para pular.": "Selecciona al menos una pieza para omitir.", "A impressora está offline na nuvem.": "La impresora está sin conexión en la nube.", "A impressora está offline na Anycubic Cloud.": "La impresora está sin conexión en Anycubic Cloud.", "Movimentação bloqueada durante impressão ativa.": "Movimiento bloqueado durante impresión activa.", "Destravamento bloqueado durante impressão ativa.": "Desbloqueo bloqueado durante impresión activa.", "Controle de extrusor bloqueado durante impressão ativa.": "Control de extrusor bloqueado durante impresión activa.", "Modo de velocidade só pode ser alterado durante uma impressão.": "El modo de velocidad solo se puede cambiar durante una impresión.", "Branco": "Blanco", "Preto": "Negro", "Verde": "Verde", "Laranja": "Naranja", "Vermelho": "Rojo", "Azul": "Azul", "Amarelo": "Amarillo", "Dourado": "Dorado", "Cinza": "Gris", "Rosa": "Rosa", "Alvo": "Objetivo", "Aquecendo": "Calentando", "Aquecendo bocal": "Calentando boquilla", "Aquecendo mesa": "Calentando cama", "Nivelando mesa": "Nivelando cama", "Pausando...": "Pausando...", "Retomando...": "Reanudando...", "Parando...": "Deteniendo...", "Falhou / Parada": "Falló / Detenida", "Inativo": "Inactivo", "Sem sinal": "Sin señal", "Selecione uma impressora primeiro.": "Selecciona una impresora primero.", "Dados inválidos.": "Datos inválidos.", "Consulta já em andamento.": "Consulta ya en curso.", "PID Calibration": "Calibración PID", "Otimiza o controle de temperatura do bocal e da mesa para evitar flutuações.": "Optimiza el control de temperatura de la boquilla y la cama para evitar fluctuaciones.", "Resonance Compensation": "Compensación de Resonancia", "Mede e compensa vibrações mecânicas (Input Shaper) para maior precisão e velocidade.": "Mide y compensa las vibraciones mecánicas (Input Shaper) para mayor precisión y velocidad.", "Auto Leveling": "Nivelación Automática", "LeviQ 3.0 mede e compensa desvios da placa de impressão. Ativado automaticamente ao trocar a placa.": "LeviQ 3.0 mide y compensa las desviaciones de la placa. Se activa automáticamente al cambiar la placa.", "Active Noise Cancellation": "Cancelación Activa de Ruido", "Medição ativa de ruído dos motores para reduzir barulho durante a impressão.": "Medición activa del ruido de los motores para reducir el sonido durante la impresión.", "Configurações de Detecção IA": "Configuración de Detección IA", "Detecção de Espaguete": "Detección de Espagueti", "Monitora falhas de extrusão via câmera durante a impressão.": "Monitorea fallos de extrusión mediante la cámara durante la impresión.", "Detecção de Objetos Estranhos": "Detección de Objetos Extraños", "Verifica a mesa antes de iniciar a impressão.": "Verifica la cama antes de iniciar la impresión.", "Alerta de ruptura de filamento": "Alerta de rotura de filamento", "Alerta e pausa a impressão ao detectar fim ou ruptura de filamento, evitando impressão vazia.": "Alerta y pausa la impresión al detectar fin o rotura de filamento, evitando imprimir en vacío.", "Alerta de entupimento de filamento": "Alerta de atasco de filamento", "Alerta e pausa a impressão ao detectar obstrução anormal do bocal, evitando impressão vazia.": "Alerta y pausa la impresión al detectar una obstrucción anormal de la boquilla, evitando imprimir en vacío.", "Alimentação automática": "Alimentación automática", "Quando o filamento acabar, troca automaticamente para outro slot do mesmo tipo e cor para continuar a impressão.": "Cuando se acaba el filamento, cambia automáticamente a otra ranura del mismo material y color para continuar.", "Detecção de correia": "Detección de correa", "Monitora o estado da correia e alerta ao detectar folga, deslizamento ou anomalias.": "Monitorea el estado de la correa y alerta al detectar holgura, deslizamiento o anomalías.", "Câmera desligada. Clique em": "Cámara apagada. Haz clic en", "para abrir o vídeo ao vivo.": "para abrir el video en vivo.", "Secadora": "Secador", "Controlar secadora ACE Pro": "Controlar secador ACE Pro", "Secadora ACE Pro": "Secador ACE Pro", "Unidade": "Unidad", "Unidade ACE Pro": "Unidad ACE Pro", "Temperatura (°C)": "Temperatura (°C)", "Temperatura de secagem": "Temperatura de secado", "Parar secagem": "Detener secado", "Iniciar secagem": "Iniciar secado", "Comando de secagem rejeitado.": "Comando de secado rechazado.", "desligada": "apagada", "secando": "secando", "restam": "restan", "Região": "Región", "Região da nuvem": "Región de la nube", "Região da nuvem alterada para China Mainland.": "Región de la nube cambiada a China Mainland.", "Região da nuvem alterada para Global.": "Región de la nube cambiada a Global.", "Cole o token RS256 (eyJ...) ou linha do log aqui...": "Pega el token RS256 (eyJ...) o la línea del log aquí...", "A impressora não conseguiu listar os arquivos internos.": "La impresora no pudo listar los archivos internos.", "A impressão já está pausada.": "La impresión ya está en pausa.", "A impressão não está pausada.": "La impresión no está en pausa.", "A nuvem não retornou o ID da tarefa ativa.": "La nube no devolvió el ID de la tarea activa.", "A ponte local ainda está iniciando.": "El puente local aún se está iniciando.", "Abrindo câmera da impressora...": "Abriendo cámara de la impresora...", "Abrindo câmera...": "Abriendo cámara...", "Aguardando confirmação": "Esperando confirmación", "Ajustar velocidade da ventoinha (%)": "Ajustar velocidad del ventilador (%)", "Alimentando filamento": "Alimentando filamento", "Alternar idioma (Português / English)": "Cambiar idioma", "Ao selecionar uma placa diferente da última calibrada, o": "Al seleccionar una placa distinta a la última calibrada, el", "Aquecendo mesa e bocal": "Calentando cama y boquilla", "Assistência de impressão enviada para a Kobra X.": "Asistencia de impresión enviada a la impresora.", "Baixando arquivo": "Descargando archivo", "Cabeçote da extrusora": "Cabezal del extrusor", "Calibrando": "Calibrando", "Calibrando fluxo": "Calibrando flujo", "Calibrando offset Z": "Calibrando offset Z", "Calibração da impressora": "Calibración de impresora", "Calibração de fluxo": "Calibración de flujo", "Calibração programada para a próxima impressão (impressora ocupada).": "Calibración programada para la próxima impresión (impresora ocupada).", "Carregando impressoras...": "Cargando impresoras...", "Clique para alternar entre Não salvar na nuvem (temporário, economiza cota 2 GB) e Salvar na nuvem": "Clic para alternar entre No guardar en la nube (temporal, ahorra cuota de 2 GB) y Guardar en la nube", "Compensando eixo Z": "Compensando eje Z", "Compensando vibração": "Compensando vibración", "Compensação de ressonância (Input Shaping)": "Compensación de resonancia (Input Shaping)", "Conectando à câmera...": "Conectando a la cámara...", "Conexão Agora encerrada.": "Conexión Agora cerrada.", "Conexão perdida. Clique em Reconectar.": "Conexión perdida. Haz clic en Reconectar.", "Configurações da placa": "Configuración de placa", "Conta Anycubic": "Cuenta Anycubic", "Cor RGB inválida.": "Color RGB inválido.", "Cortando filamento": "Cortando filamento", "Câmera desligada. Clique em Iniciar para abrir o vídeo ao vivo.": "Cámara apagada. Haz clic en Iniciar para ver el video en vivo.", "Câmera indisponível.": "Cámara no disponible.", "Define se os G-codes enviados ficam salvos na nuvem Anycubic (2 GB) ou se são apagados após uso": "Define si los G-codes enviados se guardan en la nube Anycubic (2 GB) o se borran tras su uso", "Detectando objetos": "Detectando objetos", "Detecção de IA aplicada na Kobra X.": "Detección IA aplicada a la impresora.", "Detecção de correia / perda de passo": "Detección de correa / pérdida de pasos", "Detecção de espaguete (IA)": "Detección de espagueti (IA)", "Detecção de objeto estranho na mesa": "Detección de objeto extraño en cama", "Diagnóstico MQTT (payloads brutos)": "Diagnóstico MQTT (payloads sin procesar)", "Entrando no canal Agora...": "Uniéndose al canal Agora...", "Enviando comando para iniciar impressão...": "Enviando comando para iniciar impresión...", "Envio concluído": "Subida completada", "Estabelecendo transmissão...": "Estableciendo transmisión...", "Expondo camada": "Exponiendo capa", "Falha de sinalização.": "Error de señalización.", "Fatiando": "Laminando", "Faça login na Anycubic Cloud antes de iniciar uma impressão.": "Inicia sesión en Anycubic Cloud antes de iniciar una impresión.", "Faça login na Anycubic Cloud primeiro.": "Inicia sesión en Anycubic Cloud primero.", "Faça login para controlar.": "Inicia sesión para controlar.", "Faça login para usar a câmera.": "Inicia sesión para usar la cámara.", "Finalizando operação de filamento...": "Finalizando operación de filamento...", "ID do arquivo na nuvem não informado.": "No se proporcionó el ID del archivo en la nube.", "Impressora já está imprimindo": "La impresora ya está imprimiendo", "Impressora não encontrada nesta conta.": "Impresora no encontrada en esta cuenta.", "Impressora offline": "Impresora sin conexión", "Impressora offline na Anycubic Cloud.": "Impresora sin conexión en Anycubic Cloud.", "Impressora offline na nuvem.": "Impresora sin conexión en la nube.", "Impressão cancelada antes do início.": "Impresión cancelada antes de comenzar.", "Impressão pausada.": "Impresión pausada.", "Impressão pendente cancelada.": "Impresión pendiente cancelada.", "Iniciando impressão": "Iniciando impresión", "Iniciar impressão deste arquivo": "Iniciar impresión de este archivo", "Limpando bocal": "Limpiando boquilla", "Limpando resíduos": "Limpiando residuos", "Login Anycubic Cloud necessário": "Inicio de sesión en Anycubic Cloud requerido", "Movendo eixos": "Moviendo ejes", "Movendo filamento": "Moviendo filamento", "Nenhum dado MQTT recebido ainda.": "Aún no se recibieron datos MQTT.", "Nenhum pendrive USB respondeu (verifique se há um USB conectado na impressora).": "No respondió ninguna unidad USB (verifica que esté conectada a la impresora).", "Nenhuma calibração selecionada.": "Ninguna calibración seleccionada.", "Nenhuma impressora selecionada.": "Ninguna impresora seleccionada.", "Nenhuma impressão ativa encontrada nesta impressora.": "No se encontró impresión activa en esta impresora.", "Nenhuma impressão ativa encontrada.": "No se encontró impresión activa.", "Nivelamento automático da mesa": "Nivelación automática de cama", "Nome do arquivo não informado.": "Nombre de archivo no proporcionado.", "Não foi possível abrir o vídeo.": "No se pudo abrir el video.", "Não foi possível copiar a chave.": "No se pudo copiar la clave.", "Não foi possível iniciar a câmera.": "No se pudo iniciar la cámara.", "Opções aplicadas ao iniciar impressão de um arquivo salvo": "Opciones aplicadas al iniciar un archivo guardado", "Origem de arquivo inválida.": "Origen de archivo inválido.", "Origem de arquivos inválida.": "Origen de archivos inválido.", "Pausar e retomar só funcionam quando a impressão já começou.": "Pausar y reanudar solo funcionan una vez iniciada la impresión.", "Preparando impressão": "Preparando impresión", "Pré-aquecendo": "Precalentando", "Purgando bocal": "Purgando boquilla", "Recarga automática": "Recarga automática", "Reinicie o OrcaSlicer para ativar a nova versão.": "Reinicia OrcaSlicer para activar la nueva versión.", "Reservando espaço na nuvem": "Reservando espacio en la nube", "Resfriando bocal": "Enfriando boquilla", "Resfriando mesa": "Enfriando cama", "Retraindo filamento": "Retrayendo filamento", "Secando filamento": "Secando filamento", "Sem resposta da impressora via MQTT. Verifique se ela está online e tente Atualizar.": "Sin respuesta de la impresora por MQTT. Verifica que esté en línea y pulsa Actualizar.", "Sem vídeo Agora. Feche a câmera no app do celular e tente novamente.": "Sin video Agora. Cierra la cámara en la app móvil e inténtalo de nuevo.", "Sem vídeo. Verifique se a câmera não está aberta no celular.": "Sin video. Verifica que la cámara no esté abierta en el móvil.", "Sinalização encerrada.": "Señalización cerrada.", "Varredura de ressonância": "Barrido de resonancia", "Ver/Imprimir/Excluir arquivos da impressora, pendrive USB e Nuvem": "Ver/Imprimir/Eliminar archivos de impresora, USB y Nube", "Verificando arquivo": "Verificando archivo", "será ativado automaticamente na próxima impressão.": "se activará automáticamente en la próxima impresión.", "Destaque 2D ao passar o mouse ativo para envios via OrcaSlicer": "Resaltado 2D al pasar el cursor activo para subidas de OrcaSlicer", "Passe o mouse ou clique na peça na mesa": "Pasa el cursor o haz clic en una pieza de la cama", "Carregando peças da placa...": "Cargando piezas de la placa...", "Consultando Anycubic Cloud e impressora...": "Consultando Anycubic Cloud e impresora...", "Nenhuma peça disponível para pular neste trabalho.": "No hay piezas disponibles para omitir en este trabajo.", "Salvar preset personalizado": "Guardar ajuste personalizado", "Nome do preset (ex.: PA-CF)": "Nombre del ajuste (ej.: PA-CF)", "Salvar preset": "Guardar ajuste", "Remover preset": "Eliminar ajuste", "Compensação NTC 100K (hardware modificado)": "Compensación NTC 100K (hardware modificado)", "Resistor em série (kΩ)": "Resistencia en serie (kΩ)", "Beta NTC (K)": "Beta NTC (K)", "Aplicar": "Aplicar", "Deixe 0 kΩ para ACE Pro original.": "Deja 0 kΩ para ACE Pro original.", "Compensação do termistor NTC salva.": "Compensación del termistor NTC guardada.", "Presets de secagem atualizados.": "Ajustes de secado actualizados.", "Duração (h)": "Duración (h)", "Duração da secagem em horas": "Duración del secado en horas", "Secagem contínua (ilimitada)": "Secado continuo (ilimitado)", "Envia 1h e renova automaticamente a cada 30 min até você parar": "Envía 1h y renueva automáticamente cada 30 min hasta detener", "Nenhum preset salvo.": "No hay ajustes guardados.", "Salvar / substituir preset": "Guardar / reemplazar ajuste", "Restaurar padrões": "Restaurar predeterminados", "Presets padrão restaurados.": "Ajustes predeterminados restaurados.", "contínua": "continuo", "Termistor NTC": "Termistor NTC", "Configurar": "Configurar"}, "de": {"Impressora": "Drucker", "Trocar": "Wechseln", "Informações do dispositivo": "Geräteinformationen", "Modelo": "Modell", "Uso total": "Gesamtnutzung", "Sinal": "Signal", "Placa de impressão": "Druckplatte", "Bocal": "Düse", "Arquivos salvos": "Gespeicherte Dateien", "Impressora · USB · Nuvem": "Drucker · USB · Cloud", "Ponte ativa": "Bridge aktiv", "Copiar API": "API kopieren", "Tema": "Design", "Claro": "Hell", "Escuro": "Dunkel", "Idioma": "Sprache", "Nuvem (2 GB)": "Cloud (2 GB)", "Não salvar": "Nicht speichern", "Salvar": "Speichern", "Diagnóstico": "Diagnose", "Atualizar": "Aktualisieren", "Câmera": "Kamera", "Luz": "Licht", "Luz ON": "Licht AN", "Iniciar": "Starten", "Reconectar": "Neu verbinden", "Parar": "Stopp", "Câmera desligada.": "Kamera aus.", "Ao vivo": "Live", "Erro": "Fehler", "Ociosa": "Bereit", "Imprimindo": "Druckt", "Pausada": "Pausiert", "Concluída": "Fertig", "Tarefa de impressão": "Druckauftrag", "Nenhuma impressão ativa": "Kein aktiver Druck", "Aguardando trabalho": "Warte auf Auftrag", "Controles disponíveis durante impressão.": "Steuerung während des Drucks verfügbar.", "Camadas": "Schichten", "Restante": "Verbleibend", "Término": "Ende", "Filamento": "Filament", "Pausar": "Pause", "Retomar": "Fortsetzen", "Pular peças": "Objekte überspringen", "Pular selecionadas": "Auswahl überspringen", "Pulada": "Übersprungen", "Controle de impressão": "Drucksteuerung", "Mesa": "Heizbett", "Definir": "Setzen", "Modo de Velocidade": "Geschwindigkeit", "Silencioso": "Leise", "Padrão": "Standard", "Esporte": "Sport", "Ventoinha": "Lüfter", "Assistência": "Assistenz", "Detecção IA": "KI-Erkennung", "Calibração": "Kalibrierung", "Gestão de materiais": "Materialverwaltung", "Mover Eixos": "Achsen bewegen", "Extrusora": "Extruder", "Disponível quando parada": "Verfügbar im Leerlauf", "Cancelar": "Abbrechen", "Fechar": "Schließen", "PEI Texturizada": "Texturiertes PEI", "Low-Temp / Fria": "Kaltplatte", "PEI Lisa / Transfer": "Glattes PEI", "Configurações da mesa aquecida": "Heizbett-Einstellungen", "Configurações do bico": "Düsen-Einstellungen", "Selecionar impressora da conta": "Drucker auswählen", "Conectar conta Anycubic Cloud": "Anycubic Cloud verbinden", "Entrar": "Anmelden", "Desconectado": "Getrennt", "Verificando conta...": "Konto wird geprüft...", "Aço endurecido": "Gehärteter Stahl", "Latão": "Messing", "Em andamento": "Läuft", "Pronta para imprimir": "Druckbereit", "Assistência de impressão": "Druckassistenz", "Detecção de IA": "KI-Erkennung", "Detecção de espaguete": "Spaghetti-Erkennung", "Detecção de objetos estranhos": "Fremdkörper-Erkennung", "Detecção de fim de filamento": "Filamentende-Erkennung", "Detecção de entupimento": "Verstopfungs-Erkennung", "Alimentação automática (ACE Pro)": "Auto-Zufuhr (ACE Pro)", "Detecção de tensão da correia": "Riemenspannung-Erkennung", "Calibração PID": "PID-Kalibrierung", "Nivelamento da mesa": "Bettnivellierung", "Compensação de Ressonância": "Resonanzkompensation", "Calibração de Fluxo": "Flusskalibrierung", "Aplicar calibração no próximo envio": "Kalibrierung beim nächsten Druck anwenden", "Iniciar Auto Leveling após trocar (desmarque se já está calibrada na máquina)": "Auto-Leveling nach Wechsel starten (abwählen falls kalibriert)", "Memória interna da impressora, USB e Nuvem Anycubic": "Interner Speicher, USB und Anycubic Cloud", "Pendrive (USB)": "USB-Stick", "Filtrar arquivos por nome...": "Dateien nach Namen filtern...", "Cores rápidas": "Schnellfarben", "Cor personalizada": "Benutzerdefinierte Farbe", "Material": "Material", "Visualização via nuvem sem interferir na impressão ativa.": "Cloud-Livebild ohne Störung des aktiven Drucks.", "Transmissão ao vivo ativa.": "Livestream aktiv.", "Feche a câmera no app do celular e tente novamente.": "Kamera in der Handy-App schließen und erneut versuchen.", "Carregando peças da impressão...": "Lade Druckobjekte...", "Nenhuma peça disponível para pular nesta impressão.": "Keine überspringbaren Objekte verfügbar.", "Iniciar impressão": "Druck starten", "Pronto para imprimir:": "Bereit zum Drucken:", "Plugin atualizado!": "Plugin aktualisiert!", "O monitoramento inicia automaticamente com a impressora selecionada.": "Die Überwachung startet automatisch mit dem ausgewählten Drucker.", "Enviando...": "Wird gesendet...", "Selecionar idioma": "Sprache wählen", "Carregando...": "Wird geladen...", "Selecione uma impressora.": "Bitte einen Drucker auswählen.", "Trocando impressora...": "Drucker wird gewechselt...", "Remover arquivo": "Datei löschen", "Sem impressora": "Kein Drucker", "Falha no envio": "Senden fehlgeschlagen", "Ponte erro": "Bridge-Fehler", "Nenhuma peça identificada (ative Excluir objetos no OrcaSlicer).": "Keine Objekte erkannt (Objekte ausschließen in OrcaSlicer aktivieren).", "Info do dispositivo": "Geräteinfo", "PEI Lisa": "Glattes PEI", "Placa Fria": "Kaltplatte", "0.4mm Aço end.": "0.4mm Gehärtet", "0.4mm Latão": "0.4mm Messing", "Ponte offline": "Bridge offline", "Ponte...": "Bridge...", "Copiado!": "Kopiert!", "Verificando...": "Prüfe...", "Reiniciar": "Neustart", "Desligada": "Aus", "Conectando...": "Verbinde...", "Aguardando": "Wartet", "Pronta": "Bereit", "Online": "Online", "Offline": "Offline", "Pular peças na mesa": "Objekte auf Bett überspringen", "Confirmar": "Bestätigen", "Limpar tudo": "Alle löschen", "4 canais": "4 Kanäle", "Em uso": "In Benutzung", "Na tarefa": "Im Auftrag", "Vazio": "Leer", "Clique no filamento para selecionar": "Filament zum Auswählen anklicken", "Editar": "Bearbeiten", "Mover eixo": "Achsen bewegen", "Extrusor": "Extruder", "Pronto": "Bereit", "Bloqueado na impressão": "Während Druck gesperrt", "Modo de velocidade": "Geschwindigkeitsmodus", "Calibração pré-impressão ativa para o próximo envio do OrcaSlicer.": "Vorab-Kalibrierung für nächsten OrcaSlicer-Upload aktiv.", "Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.": "Wechseln der Platte in Geräteinfo aktiviert Auto-Leveling automatisch.", "Excluir": "Löschen", "Imprimir": "Drucken", "Imprimir agora": "Jetzt drucken", "Pré-impressão:": "Vor dem Druck:", "Nivelamento": "Nivellierung", "Ressonância": "Resonanz", "Fluxo": "Fluss", "Carregando arquivos...": "Lade Dateien...", "Buscando arquivos... aguarde alguns segundos.": "Suche Dateien... bitte warten.", "Nenhum arquivo encontrado aqui.": "Keine Dateien gefunden.", "Nenhum arquivo corresponde ao filtro.": "Keine Datei entspricht dem Filter.", "Memória interna": "Interner Speicher", "Pendrive USB": "USB-Stick", "Nuvem Anycubic": "Anycubic Cloud", "Home todos os eixos": "Alle Achsen Home", "Home todos os eixos (X, Y e Z)": "Alle Achsen Home (X, Y & Z)", "Home X e Y": "Home X & Y", "Home Z": "Home Z", "Mover Y+": "Y+ bewegen", "Mover Y-": "Y- bewegen", "Mover X-": "X- bewegen", "Mover X+": "X+ bewegen", "Subir Z": "Z+ bewegen", "Descer Z": "Z- bewegen", "Movimento manual (Destravar motores)": "Manuelle Bewegung (Motoren entsperren)", "Recuar filamento da extrusora": "Filament zurückziehen", "Carregar / Extrudar canal selecionado": "Gewählten Kanal laden / extrudieren", "Editar cor e material do filamento selecionado": "Farbe & Material bearbeiten", "Ligar/Desligar luz da câmera": "Kameralicht ein-/ausschalten", "Tela cheia": "Vollbild", "Forçar atualização da Anycubic Cloud": "Aktualisierung aus Anycubic Cloud erzwingen", "Atualizar status, filamentos e trabalho da nuvem agora": "Status, Filamente & Druckauftrag aktualisieren", "Trocar impressora": "Drucker wechseln", "Configurações da mesa aquecida / placa": "Heizbett- / Platteneinstellungen", "Configurações do bico (diâmetro e material)": "Düseneinstellungen (Durchmesser & Material)", "Ver e imprimir arquivos salvos na impressora, USB ou Nuvem": "Gespeicherte Dateien auf Drucker, USB oder Cloud anzeigen", "Copiar API Key da ponte local 127.0.0.1:5766": "API-Key der lokalen Bridge 127.0.0.1:5766 kopieren", "Verificar atualizações do plugin no GitHub": "Auf Plugin-Updates auf GitHub prüfen", "Parar impressão": "Druck stoppen", "Motores destravados para movimento manual.": "Motoren für manuelle Bewegung entsperrt.", "Extrudindo filamento no bico...": "Filament wird an der Düse extrudiert...", "Recuando filamento na extrusora...": "Filament wird zurückgezogen...", "Configurações salvas.": "Einstellungen gespeichert.", "Solicitação enviada para a impressora.": "Anfrage an Drucker gesendet.", "Dados atualizados da Anycubic Cloud.": "Daten aus Anycubic Cloud aktualisiert.", "Atualizando dados da Anycubic Cloud...": "Aktualisiere Anycubic Cloud-Daten...", "Lista de peças atualizada.": "Objektliste aktualisiert.", "Selecione pelo menos uma peça para pular.": "Wähle mindestens ein Objekt zum Überspringen.", "A impressora está offline na nuvem.": "Der Drucker ist in der Cloud offline.", "A impressora está offline na Anycubic Cloud.": "Der Drucker ist in Anycubic Cloud offline.", "Movimentação bloqueada durante impressão ativa.": "Achsenbewegung während aktivem Druck gesperrt.", "Destravamento bloqueado durante impressão ativa.": "Entsperren während aktivem Druck gesperrt.", "Controle de extrusor bloqueado durante impressão ativa.": "Extrudersteuerung während aktivem Druck gesperrt.", "Modo de velocidade só pode ser alterado durante uma impressão.": "Geschwindigkeitsmodus kann nur während eines Drucks geändert werden.", "Branco": "Weiß", "Preto": "Schwarz", "Verde": "Grün", "Laranja": "Orange", "Vermelho": "Rot", "Azul": "Blau", "Amarelo": "Gelb", "Dourado": "Gold", "Cinza": "Grau", "Rosa": "Rosa", "Alvo": "Ziel", "Aquecendo": "Heizt", "Aquecendo bocal": "Düse heizt", "Aquecendo mesa": "Bett heizt", "Nivelando mesa": "Bettnivellierung", "Pausando...": "Pausiere...", "Retomando...": "Setze fort...", "Parando...": "Stoppe...", "Falhou / Parada": "Fehlgeschlagen / Gestoppt", "Inativo": "Inaktiv", "Sem sinal": "Kein Signal", "Selecione uma impressora primeiro.": "Bitte zuerst einen Drucker wählen.", "Dados inválidos.": "Ungültige Daten.", "Consulta já em andamento.": "Abfrage läuft bereits.", "PID Calibration": "PID-Kalibrierung", "Otimiza o controle de temperatura do bocal e da mesa para evitar flutuações.": "Optimiert die Temperaturregelung von Düse und Heizbett gegen Schwankungen.", "Resonance Compensation": "Resonanzkompensation", "Mede e compensa vibrações mecânicas (Input Shaper) para maior precisão e velocidade.": "Misst und kompensiert mechanische Vibrationen (Input Shaper) für höhere Präzision und Geschwindigkeit.", "Auto Leveling": "Auto-Leveling", "LeviQ 3.0 mede e compensa desvios da placa de impressão. Ativado automaticamente ao trocar a placa.": "LeviQ 3.0 misst und kompensiert Abweichungen der Druckplatte. Wird beim Plattenwechsel automatisch aktiviert.", "Active Noise Cancellation": "Aktive Geräuschunterdrückung", "Medição ativa de ruído dos motores para reduzir barulho durante a impressão.": "Aktive Motorgeräusch-Kalibrierung zur Geräuschreduzierung während des Drucks.", "Configurações de Detecção IA": "KI-Erkennungseinstellungen", "Detecção de Espaguete": "Spaghetti-Erkennung", "Monitora falhas de extrusão via câmera durante a impressão.": "Überwacht Extrusionsfehler per Kamera während des Drucks.", "Detecção de Objetos Estranhos": "Fremdkörper-Erkennung", "Verifica a mesa antes de iniciar a impressão.": "Prüft das Heizbett vor dem Start des Drucks.", "Alerta de ruptura de filamento": "Filamentbruch-Warnung", "Alerta e pausa a impressão ao detectar fim ou ruptura de filamento, evitando impressão vazia.": "Warnt und pausiert den Druck bei Filamentende oder -bruch, um Leerdruck zu vermeiden.", "Alerta de entupimento de filamento": "Verstopfungs-Warnung", "Alerta e pausa a impressão ao detectar obstrução anormal do bocal, evitando impressão vazia.": "Warnt und pausiert den Druck bei abnormaler Düsenverstopfung, um Leerdruck zu vermeiden.", "Alimentação automática": "Auto-Zufuhr Backup", "Quando o filamento acabar, troca automaticamente para outro slot do mesmo tipo e cor para continuar a impressão.": "Wechselt bei leerem Filament automatisch auf einen anderen Slot mit gleichem Material und gleicher Farbe.", "Detecção de correia": "Riemenerkennung", "Monitora o estado da correia e alerta ao detectar folga, deslizamento ou anomalias.": "Überwacht den Riemenzustand und warnt bei Lockerung, Durchrutschen oder Anomalien.", "Câmera desligada. Clique em": "Kamera aus. Klicke auf", "para abrir o vídeo ao vivo.": "um das Live-Video zu öffnen.", "Secadora": "Trockner", "Controlar secadora ACE Pro": "ACE Pro Trockner steuern", "Secadora ACE Pro": "ACE Pro Trockner", "Unidade": "Einheit", "Unidade ACE Pro": "ACE Pro Einheit", "Temperatura (°C)": "Temperatur (°C)", "Temperatura de secagem": "Trocknungstemperatur", "Parar secagem": "Trocknung stoppen", "Iniciar secagem": "Trocknung starten", "Comando de secagem rejeitado.": "Trocknungsbefehl abgelehnt.", "desligada": "aus", "secando": "trocknet", "restam": "übrig", "Região": "Region", "Região da nuvem": "Cloud-Region", "Região da nuvem alterada para China Mainland.": "Cloud-Region auf China Mainland geändert.", "Região da nuvem alterada para Global.": "Cloud-Region auf Global geändert.", "Cole o token RS256 (eyJ...) ou linha do log aqui...": "RS256-Token (eyJ...) oder Log-Zeile hier einfügen...", "A impressora não conseguiu listar os arquivos internos.": "Der Drucker konnte die internen Dateien nicht auflisten.", "A impressão já está pausada.": "Der Druck ist bereits pausiert.", "A impressão não está pausada.": "Der Druck ist nicht pausiert.", "A nuvem não retornou o ID da tarefa ativa.": "Die Cloud hat keine aktive Auftrags-ID zurückgegeben.", "A ponte local ainda está iniciando.": "Die lokale Brücke startet noch.", "Abrindo câmera da impressora...": "Druckerkamera wird geöffnet...", "Abrindo câmera...": "Kamera wird geöffnet...", "Aguardando confirmação": "Warte auf Bestätigung", "Ajustar velocidade da ventoinha (%)": "Lüftergeschwindigkeit anpassen (%)", "Alimentando filamento": "Filament wird eingezogen", "Alternar idioma (Português / English)": "Sprache wechseln", "Ao selecionar uma placa diferente da última calibrada, o": "Bei Auswahl einer anderen Bauplatte als der zuletzt kalibrierten wird", "Aquecendo mesa e bocal": "Bett und Düse werden geheizt", "Assistência de impressão enviada para a Kobra X.": "Druckassistenz an den Drucker gesendet.", "Baixando arquivo": "Datei wird heruntergeladen", "Cabeçote da extrusora": "Extruderkopf", "Calibrando": "Kalibrierung läuft", "Calibrando fluxo": "Fluss wird kalibriert", "Calibrando offset Z": "Z-Offset wird kalibriert", "Calibração da impressora": "Druckerkalibrierung", "Calibração de fluxo": "Flusskalibrierung", "Calibração programada para a próxima impressão (impressora ocupada).": "Kalibrierung für den nächsten Druck geplant (Drucker beschäftigt).", "Carregando impressoras...": "Drucker werden geladen...", "Clique para alternar entre Não salvar na nuvem (temporário, economiza cota 2 GB) e Salvar na nuvem": "Klicken, um zwischen Nicht in der Cloud speichern (temporär, spart 2 GB) und In der Cloud speichern umzuschalten", "Compensando eixo Z": "Z-Achsen-Kompensation", "Compensando vibração": "Vibrationskompensation", "Compensação de ressonância (Input Shaping)": "Resonanzkompensation (Input Shaping)", "Conectando à câmera...": "Verbindung zur Kamera...", "Conexão Agora encerrada.": "Agora-Verbindung beendet.", "Conexão perdida. Clique em Reconectar.": "Verbindung verloren. Auf Neu verbinden klicken.", "Configurações da placa": "Bauplatten-Einstellungen", "Conta Anycubic": "Anycubic-Konto", "Cor RGB inválida.": "Ungültige RGB-Farbe.", "Cortando filamento": "Filament wird geschnitten", "Câmera desligada. Clique em Iniciar para abrir o vídeo ao vivo.": "Kamera aus. Auf Start klicken für Livebild.", "Câmera indisponível.": "Kamera nicht verfügbar.", "Define se os G-codes enviados ficam salvos na nuvem Anycubic (2 GB) ou se são apagados após uso": "Legt fest, ob hochgeladene G-Codes in der Anycubic Cloud (2 GB) bleiben oder gelöscht werden", "Detectando objetos": "Objekte werden erkannt", "Detecção de IA aplicada na Kobra X.": "KI-Erkennung auf Drucker angewendet.", "Detecção de correia / perda de passo": "Riemen- / Schrittverlusterkennung", "Detecção de espaguete (IA)": "Spaghetti-Erkennung (KI)", "Detecção de objeto estranho na mesa": "Fremdkörpererkennung auf dem Bett", "Diagnóstico MQTT (payloads brutos)": "MQTT-Diagnose (Rohdaten)", "Entrando no canal Agora...": "Trete Agora-Kanal bei...", "Enviando comando para iniciar impressão...": "Startbefehl für Druck wird gesendet...", "Envio concluído": "Upload abgeschlossen", "Estabelecendo transmissão...": "Stream wird aufgebaut...", "Expondo camada": "Schicht wird belichtet", "Falha de sinalização.": "Signalisierung fehlgeschlagen.", "Fatiando": "Slicing läuft", "Faça login na Anycubic Cloud antes de iniciar uma impressão.": "Melde dich vor dem Druckstart bei Anycubic Cloud an.", "Faça login na Anycubic Cloud primeiro.": "Melde dich zuerst bei Anycubic Cloud an.", "Faça login para controlar.": "Zum Steuern anmelden.", "Faça login para usar a câmera.": "Zum Nutzen der Kamera anmelden.", "Finalizando operação de filamento...": "Filamentvorgang wird beendet...", "ID do arquivo na nuvem não informado.": "Cloud-Datei-ID nicht angegeben.", "Impressora já está imprimindo": "Drucker druckt bereits", "Impressora não encontrada nesta conta.": "Drucker nicht in diesem Konto gefunden.", "Impressora offline": "Drucker offline", "Impressora offline na Anycubic Cloud.": "Drucker in Anycubic Cloud offline.", "Impressora offline na nuvem.": "Drucker in der Cloud offline.", "Impressão cancelada antes do início.": "Druck vor dem Start abgebrochen.", "Impressão pausada.": "Druck pausiert.", "Impressão pendente cancelada.": "Ausstehender Druck abgebrochen.", "Iniciando impressão": "Druck wird gestartet", "Iniciar impressão deste arquivo": "Druck dieser Datei starten", "Limpando bocal": "Düse wird gereinigt", "Limpando resíduos": "Rückstände werden entfernt", "Login Anycubic Cloud necessário": "Anycubic Cloud-Anmeldung erforderlich", "Movendo eixos": "Achsen werden bewegt", "Movendo filamento": "Filament wird bewegt", "Nenhum dado MQTT recebido ainda.": "Noch keine MQTT-Daten empfangen.", "Nenhum pendrive USB respondeu (verifique se há um USB conectado na impressora).": "Kein USB-Stick hat geantwortet (prüfe, ob einer am Drucker steckt).", "Nenhuma calibração selecionada.": "Keine Kalibrierung ausgewählt.", "Nenhuma impressora selecionada.": "Kein Drucker ausgewählt.", "Nenhuma impressão ativa encontrada nesta impressora.": "Kein aktiver Druck auf diesem Drucker gefunden.", "Nenhuma impressão ativa encontrada.": "Kein aktiver Druck gefunden.", "Nivelamento automático da mesa": "Automatische Bettnivellierung", "Nome do arquivo não informado.": "Dateiname nicht angegeben.", "Não foi possível abrir o vídeo.": "Videostream konnte nicht geöffnet werden.", "Não foi possível copiar a chave.": "Schlüssel konnte nicht kopiert werden.", "Não foi possível iniciar a câmera.": "Kamera konnte nicht gestartet werden.", "Opções aplicadas ao iniciar impressão de um arquivo salvo": "Optionen beim Start einer gespeicherten Datei", "Origem de arquivo inválida.": "Ungültige Dateiquelle.", "Origem de arquivos inválida.": "Ungültige Dateiquelle.", "Pausar e retomar só funcionam quando a impressão já começou.": "Pause und Fortsetzen funktionieren erst nach Druckbeginn.", "Preparando impressão": "Druck wird vorbereitet", "Pré-aquecendo": "Vorheizen", "Purgando bocal": "Düse wird gespült", "Recarga automática": "Automatischer Nachschub", "Reinicie o OrcaSlicer para ativar a nova versão.": "OrcaSlicer neu starten, um die neue Version zu aktivieren.", "Reservando espaço na nuvem": "Cloud-Speicher wird reserviert", "Resfriando bocal": "Düse kühlt ab", "Resfriando mesa": "Bett kühlt ab", "Retraindo filamento": "Filament wird zurückgezogen", "Secando filamento": "Filament wird getrocknet", "Sem resposta da impressora via MQTT. Verifique se ela está online e tente Atualizar.": "Keine MQTT-Antwort vom Drucker. Prüfe, ob er online ist, und klicke Aktualisieren.", "Sem vídeo Agora. Feche a câmera no app do celular e tente novamente.": "Kein Agora-Video. Kamera in der Handy-App schließen und erneut versuchen.", "Sem vídeo. Verifique se a câmera não está aberta no celular.": "Kein Video. Prüfe, ob die Kamera auf dem Handy geöffnet ist.", "Sinalização encerrada.": "Signalisierung beendet.", "Varredura de ressonância": "Resonanz-Sweep", "Ver/Imprimir/Excluir arquivos da impressora, pendrive USB e Nuvem": "Dateien auf Drucker, USB und Cloud anzeigen/drucken/löschen", "Verificando arquivo": "Datei wird geprüft", "será ativado automaticamente na próxima impressão.": "wird beim nächsten Druck automatisch aktiviert.", "Destaque 2D ao passar o mouse ativo para envios via OrcaSlicer": "2D-Hover-Hervorhebung aktiv für OrcaSlicer-Uploads", "Passe o mouse ou clique na peça na mesa": "Mit der Maus über ein Teil fahren oder klicken", "Carregando peças da placa...": "Objekte auf dem Bett werden geladen...", "Consultando Anycubic Cloud e impressora...": "Anycubic Cloud & Drucker werden abgefragt...", "Nenhuma peça disponível para pular neste trabalho.": "Keine überspringbaren Objekte in diesem Auftrag.", "Salvar preset personalizado": "Eigenes Preset speichern", "Nome do preset (ex.: PA-CF)": "Preset-Name (z. B. PA-CF)", "Salvar preset": "Preset speichern", "Remover preset": "Preset entfernen", "Compensação NTC 100K (hardware modificado)": "NTC-100K-Kompensation (modifizierte Hardware)", "Resistor em série (kΩ)": "Vorwiderstand (kΩ)", "Beta NTC (K)": "NTC Beta (K)", "Aplicar": "Übernehmen", "Deixe 0 kΩ para ACE Pro original.": "Auf 0 kΩ lassen für originales ACE Pro.", "Compensação do termistor NTC salva.": "NTC-Thermistor-Kompensation gespeichert.", "Presets de secagem atualizados.": "Trocknungs-Presets aktualisiert.", "Duração (h)": "Dauer (Std.)", "Duração da secagem em horas": "Trocknungsdauer in Stunden", "Secagem contínua (ilimitada)": "Dauertrocknung (unbegrenzt)", "Envia 1h e renova automaticamente a cada 30 min até você parar": "Sendet 1 Std. und verlängert alle 30 Min. automatisch bis zum Stopp", "Nenhum preset salvo.": "Keine Presets gespeichert.", "Salvar / substituir preset": "Preset speichern / ersetzen", "Restaurar padrões": "Standard wiederherstellen", "Presets padrão restaurados.": "Standard-Presets wiederhergestellt.", "contínua": "dauerhaft", "Termistor NTC": "NTC-Thermistor", "Configurar": "Einrichten"}, "fr": {"Impressora": "Imprimante", "Trocar": "Changer", "Informações do dispositivo": "Infos appareil", "Modelo": "Modèle", "Uso total": "Utilisation", "Sinal": "Signal", "Placa de impressão": "Plateau", "Bocal": "Buse", "Arquivos salvos": "Fichiers enregistrés", "Impressora · USB · Nuvem": "Imprimante · USB · Cloud", "Ponte ativa": "Pont actif", "Copiar API": "Copier API", "Tema": "Thème", "Claro": "Clair", "Escuro": "Sombre", "Idioma": "Langue", "Nuvem (2 GB)": "Cloud (2 Go)", "Não salvar": "Ne pas sauver", "Salvar": "Enregistrer", "Diagnóstico": "Diagnostic", "Atualizar": "Mettre à jour", "Câmera": "Caméra", "Luz": "Lumière", "Luz ON": "Lumière ON", "Iniciar": "Démarrer", "Reconectar": "Reconnecter", "Parar": "Arrêter", "Câmera desligada.": "Caméra éteinte.", "Ao vivo": "En direct", "Erro": "Erreur", "Ociosa": "Inactif", "Imprimindo": "Impression", "Pausada": "En pause", "Concluída": "Terminé", "Tarefa de impressão": "Tâche d'impression", "Nenhuma impressão ativa": "Aucune impression active", "Aguardando trabalho": "En attente", "Controles disponíveis durante impressão.": "Contrôles disponibles pendant l'impression.", "Camadas": "Couches", "Restante": "Restant", "Término": "Fin", "Filamento": "Filament", "Pausar": "Pause", "Retomar": "Reprendre", "Pular peças": "Ignorer objets", "Pular selecionadas": "Ignorer la sélection", "Pulada": "Ignoré", "Controle de impressão": "Contrôle d'impression", "Mesa": "Plateau", "Definir": "Appliquer", "Modo de Velocidade": "Vitesse", "Silencioso": "Silencieux", "Padrão": "Standard", "Esporte": "Sport", "Ventoinha": "Ventilateur", "Assistência": "Assistance", "Detecção IA": "Détection IA", "Calibração": "Calibration", "Gestão de materiais": "Gestion des filaments", "Mover Eixos": "Déplacer axes", "Extrusora": "Extrudeur", "Disponível quando parada": "Disponible à l'arrêt", "Cancelar": "Annuler", "Fechar": "Fermer", "PEI Texturizada": "PEI Texturé", "Low-Temp / Fria": "Basse Temp.", "PEI Lisa / Transfer": "PEI Lisse", "Configurações da mesa aquecida": "Paramètres du plateau", "Configurações do bico": "Paramètres de la buse", "Selecionar impressora da conta": "Choisir l'imprimante", "Conectar conta Anycubic Cloud": "Connecter Anycubic Cloud", "Entrar": "Connexion", "Desconectado": "Déconnecté", "Verificando conta...": "Vérification...", "Aço endurecido": "Acier trempé", "Latão": "Laiton", "Em andamento": "En cours", "Pronta para imprimir": "Prête à imprimer", "Assistência de impressão": "Assistance d'impression", "Detecção de IA": "Détection IA", "Detecção de espaguete": "Détection de spaghetti", "Detecção de objetos estranhos": "Détection d'objets étrangers", "Detecção de fim de filamento": "Détection fin de filament", "Detecção de entupimento": "Détection de bouchage", "Alimentação automática (ACE Pro)": "Chargement auto (ACE Pro)", "Detecção de tensão da correia": "Tension de courroie", "Calibração PID": "Calibration PID", "Nivelamento da mesa": "Nivellement du plateau", "Compensação de Ressonância": "Compensation de résonance", "Calibração de Fluxo": "Calibration du débit", "Aplicar calibração no próximo envio": "Appliquer au prochain envoi", "Iniciar Auto Leveling após trocar (desmarque se já está calibrada na máquina)": "Lancer Auto Leveling après changement (décocher si déjà calibré)", "Memória interna da impressora, USB e Nuvem Anycubic": "Mémoire interne, USB et Cloud Anycubic", "Pendrive (USB)": "Clé USB", "Filtrar arquivos por nome...": "Filtrer les fichiers par nom...", "Cores rápidas": "Couleurs rapides", "Cor personalizada": "Couleur personnalisée", "Material": "Matériau", "Visualização via nuvem sem interferir na impressão ativa.": "Vue cloud en direct sans perturber l'impression.", "Transmissão ao vivo ativa.": "Flux en direct actif.", "Feche a câmera no app do celular e tente novamente.": "Fermez la caméra sur l'app mobile et réessayez.", "Carregando peças da impressão...": "Chargement des objets...", "Nenhuma peça disponível para pular nesta impressão.": "Aucun objet disponible à ignorer.", "Iniciar impressão": "Démarrer l'impression", "Pronto para imprimir:": "Prêt à imprimer :", "Plugin atualizado!": "Plugin mis à jour !", "O monitoramento inicia automaticamente com a impressora selecionada.": "La surveillance démarre automatiquement avec l'imprimante sélectionnée.", "Enviando...": "Envoi en cours...", "Selecionar idioma": "Choisir la langue", "Carregando...": "Chargement...", "Selecione uma impressora.": "Sélectionnez une imprimante.", "Trocando impressora...": "Changement d'imprimante...", "Remover arquivo": "Supprimer le fichier", "Sem impressora": "Aucune imprimante", "Falha no envio": "Échec de l'envoi", "Ponte erro": "Erreur de pont", "Nenhuma peça identificada (ative Excluir objetos no OrcaSlicer).": "Aucun objet identifié (activez Exclure des objets dans OrcaSlicer).", "Info do dispositivo": "Infos appareil", "PEI Lisa": "PEI Lisse", "Placa Fria": "Plateau froid", "0.4mm Aço end.": "0.4mm Acier trempé", "0.4mm Latão": "0.4mm Laiton", "Ponte offline": "Pont hors ligne", "Ponte...": "Pont...", "Copiado!": "Copié !", "Verificando...": "Vérification...", "Reiniciar": "Redémarrer", "Desligada": "Éteinte", "Conectando...": "Connexion...", "Aguardando": "En attente", "Pronta": "Prête", "Online": "En ligne", "Offline": "Hors ligne", "Pular peças na mesa": "Ignorer objets sur plateau", "Confirmar": "Confirmer", "Limpar tudo": "Tout effacer", "4 canais": "4 canaux", "Em uso": "En cours", "Na tarefa": "Dans la tâche", "Vazio": "Vide", "Clique no filamento para selecionar": "Cliquez sur un filament pour choisir", "Editar": "Modifier", "Mover eixo": "Déplacer axes", "Extrusor": "Extrudeur", "Pronto": "Prêt", "Bloqueado na impressão": "Verrouillé en impression", "Modo de velocidade": "Mode de vitesse", "Calibração pré-impressão ativa para o próximo envio do OrcaSlicer.": "Calibration pré-impression active pour le prochain envoi OrcaSlicer.", "Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.": "Changer le plateau dans Infos appareil active l'Auto Leveling automatiquement.", "Excluir": "Supprimer", "Imprimir": "Imprimer", "Imprimir agora": "Imprimer maintenant", "Pré-impressão:": "Pré-impression :", "Nivelamento": "Nivellement", "Ressonância": "Résonance", "Fluxo": "Débit", "Carregando arquivos...": "Chargement des fichiers...", "Buscando arquivos... aguarde alguns segundos.": "Recherche des fichiers... veuillez patienter.", "Nenhum arquivo encontrado aqui.": "Aucun fichier trouvé ici.", "Nenhum arquivo corresponde ao filtro.": "Aucun fichier ne correspond au filtre.", "Memória interna": "Mémoire interne", "Pendrive USB": "Clé USB", "Nuvem Anycubic": "Cloud Anycubic", "Home todos os eixos": "Origine tous axes", "Home todos os eixos (X, Y e Z)": "Origine tous axes (X, Y & Z)", "Home X e Y": "Origine X & Y", "Home Z": "Origine Z", "Mover Y+": "Déplacer Y+", "Mover Y-": "Déplacer Y-", "Mover X-": "Déplacer X-", "Mover X+": "Déplacer X+", "Subir Z": "Monter Z", "Descer Z": "Descendre Z", "Movimento manual (Destravar motores)": "Mouvement manuel (Déverrouiller moteurs)", "Recuar filamento da extrusora": "Rétracter le filament", "Carregar / Extrudar canal selecionado": "Charger / Extruder le canal sélectionné", "Editar cor e material do filamento selecionado": "Modifier couleur et matériau", "Ligar/Desligar luz da câmera": "Allumer/Éteindre la lumière", "Tela cheia": "Plein écran", "Forçar atualização da Anycubic Cloud": "Forcer l'actualisation Anycubic Cloud", "Atualizar status, filamentos e trabalho da nuvem agora": "Actualiser état, filaments et tâche", "Trocar impressora": "Changer d'imprimante", "Configurações da mesa aquecida / placa": "Paramètres du plateau", "Configurações do bico (diâmetro e material)": "Paramètres de buse (diamètre et matériau)", "Ver e imprimir arquivos salvos na impressora, USB ou Nuvem": "Voir et imprimer fichiers sur imprimante, USB ou Cloud", "Copiar API Key da ponte local 127.0.0.1:5766": "Copier la clé API du pont local 127.0.0.1:5766", "Verificar atualizações do plugin no GitHub": "Vérifier les mises à jour sur GitHub", "Parar impressão": "Arrêter l'impression", "Motores destravados para movimento manual.": "Moteurs déverrouillés pour mouvement manuel.", "Extrudindo filamento no bico...": "Extrusion du filament...", "Recuando filamento na extrusora...": "Rétraction du filament...", "Configurações salvas.": "Paramètres enregistrés.", "Solicitação enviada para a impressora.": "Demande envoyée à l'imprimante.", "Dados atualizados da Anycubic Cloud.": "Données actualisées depuis Anycubic Cloud.", "Atualizando dados da Anycubic Cloud...": "Actualisation des données Anycubic Cloud...", "Lista de peças atualizada.": "Liste des objets mise à jour.", "Selecione pelo menos uma peça para pular.": "Sélectionnez au moins un objet à ignorer.", "A impressora está offline na nuvem.": "L'imprimante est hors ligne dans le cloud.", "A impressora está offline na Anycubic Cloud.": "L'imprimante est hors ligne sur Anycubic Cloud.", "Movimentação bloqueada durante impressão ativa.": "Mouvement bloqué pendant l'impression.", "Destravamento bloqueado durante impressão ativa.": "Déverrouillage bloqué pendant l'impression.", "Controle de extrusor bloqueado durante impressão ativa.": "Contrôle d'extrudeur bloqué pendant l'impression.", "Modo de velocidade só pode ser alterado durante uma impressão.": "Le mode de vitesse ne peut être changé que pendant une impression.", "Branco": "Blanc", "Preto": "Noir", "Verde": "Vert", "Laranja": "Orange", "Vermelho": "Rouge", "Azul": "Bleu", "Amarelo": "Jaune", "Dourado": "Doré", "Cinza": "Gris", "Rosa": "Rose", "Alvo": "Cible", "Aquecendo": "Chauffe", "Aquecendo bocal": "Chauffe buse", "Aquecendo mesa": "Chauffe plateau", "Nivelando mesa": "Nivellement plateau", "Pausando...": "Mise en pause...", "Retomando...": "Reprise...", "Parando...": "Arrêt...", "Falhou / Parada": "Échec / Arrêtée", "Inativo": "Inactif", "Sem sinal": "Sans signal", "Selecione uma impressora primeiro.": "Sélectionnez d'abord une imprimante.", "Dados inválidos.": "Données invalides.", "Consulta já em andamento.": "Requête déjà en cours.", "PID Calibration": "Calibration PID", "Otimiza o controle de temperatura do bocal e da mesa para evitar flutuações.": "Optimise le contrôle de température de la buse et du plateau pour éviter les fluctuations.", "Resonance Compensation": "Compensation de Résonance", "Mede e compensa vibrações mecânicas (Input Shaper) para maior precisão e velocidade.": "Mesure et compense les vibrations mécaniques (Input Shaper) pour plus de précision et de vitesse.", "Auto Leveling": "Nivellement Automatique", "LeviQ 3.0 mede e compensa desvios da placa de impressão. Ativado automaticamente ao trocar a placa.": "LeviQ 3.0 mesure et compense les écarts du plateau. Activé automatiquement lors du changement de plateau.", "Active Noise Cancellation": "Réduction Active du Bruit", "Medição ativa de ruído dos motores para reduzir barulho durante a impressão.": "Calibration active du bruit des moteurs pour réduire le bruit pendant l'impression.", "Configurações de Detecção IA": "Paramètres de Détection IA", "Detecção de Espaguete": "Détection de Spaghetti", "Monitora falhas de extrusão via câmera durante a impressão.": "Surveille les défauts d'extrusion par caméra pendant l'impression.", "Detecção de Objetos Estranhos": "Détection d'Objets Étrangers", "Verifica a mesa antes de iniciar a impressão.": "Vérifie le plateau avant de démarrer l'impression.", "Alerta de ruptura de filamento": "Alerte de rupture de filament", "Alerta e pausa a impressão ao detectar fim ou ruptura de filamento, evitando impressão vazia.": "Alerte et met en pause l'impression en cas de fin ou rupture de filament, évitant l'impression à vide.", "Alerta de entupimento de filamento": "Alerte de bouchage de filament", "Alerta e pausa a impressão ao detectar obstrução anormal do bocal, evitando impressão vazia.": "Alerte et met en pause l'impression en cas de bouchage anormal de la buse, évitant l'impression à vide.", "Alimentação automática": "Alimentation automatique", "Quando o filamento acabar, troca automaticamente para outro slot do mesmo tipo e cor para continuar a impressão.": "Lorsque le filament est épuisé, bascule automatiquement sur un autre emplacement de même matériau et couleur.", "Detecção de correia": "Détection de courroie", "Monitora o estado da correia e alerta ao detectar folga, deslizamento ou anomalias.": "Surveille l'état de la courroie et alerte en cas de relâchement, glissement ou anomalie.", "Câmera desligada. Clique em": "Caméra éteinte. Cliquez sur", "para abrir o vídeo ao vivo.": "pour ouvrir la vidéo en direct.", "Secadora": "Séchoir", "Controlar secadora ACE Pro": "Contrôler le séchoir ACE Pro", "Secadora ACE Pro": "Séchoir ACE Pro", "Unidade": "Unité", "Unidade ACE Pro": "Unité ACE Pro", "Temperatura (°C)": "Température (°C)", "Temperatura de secagem": "Température de séchage", "Parar secagem": "Arrêter le séchage", "Iniciar secagem": "Démarrer le séchage", "Comando de secagem rejeitado.": "Commande de séchage rejetée.", "desligada": "éteint", "secando": "séchage", "restam": "restant", "Região": "Région", "Região da nuvem": "Région du cloud", "Região da nuvem alterada para China Mainland.": "Région du cloud changée vers China Mainland.", "Região da nuvem alterada para Global.": "Région du cloud changée vers Global.", "Cole o token RS256 (eyJ...) ou linha do log aqui...": "Collez le jeton RS256 (eyJ...) ou la ligne du journal ici...", "A impressora não conseguiu listar os arquivos internos.": "L'imprimante n'a pas pu lister les fichiers internes.", "A impressão já está pausada.": "L'impression est déjà en pause.", "A impressão não está pausada.": "L'impression n'est pas en pause.", "A nuvem não retornou o ID da tarefa ativa.": "Le cloud n'a pas renvoyé l'ID de la tâche active.", "A ponte local ainda está iniciando.": "Le pont local est encore en cours de démarrage.", "Abrindo câmera da impressora...": "Ouverture de la caméra de l'imprimante...", "Abrindo câmera...": "Ouverture de la caméra...", "Aguardando confirmação": "En attente de confirmation", "Ajustar velocidade da ventoinha (%)": "Régler la vitesse du ventilateur (%)", "Alimentando filamento": "Chargement du filament", "Alternar idioma (Português / English)": "Changer de langue", "Ao selecionar uma placa diferente da última calibrada, o": "Lors de la sélection d'un plateau différent du dernier calibré,", "Aquecendo mesa e bocal": "Chauffe du plateau et de la buse", "Assistência de impressão enviada para a Kobra X.": "Assistance d'impression envoyée à l'imprimante.", "Baixando arquivo": "Téléchargement du fichier", "Cabeçote da extrusora": "Tête d'extrusion", "Calibrando": "Calibration en cours", "Calibrando fluxo": "Calibration du débit", "Calibrando offset Z": "Calibration du Z-offset", "Calibração da impressora": "Calibration de l'imprimante", "Calibração de fluxo": "Calibration du débit", "Calibração programada para a próxima impressão (impressora ocupada).": "Calibration planifiée pour la prochaine impression (imprimante occupée).", "Carregando impressoras...": "Chargement des imprimantes...", "Clique para alternar entre Não salvar na nuvem (temporário, economiza cota 2 GB) e Salvar na nuvem": "Cliquez pour basculer entre Ne pas enregistrer dans le cloud (temporaire, économise 2 Go) et Enregistrer dans le cloud", "Compensando eixo Z": "Compensation de l'axe Z", "Compensando vibração": "Compensation des vibrations", "Compensação de ressonância (Input Shaping)": "Compensation de résonance (Input Shaping)", "Conectando à câmera...": "Connexion à la caméra...", "Conexão Agora encerrada.": "Connexion Agora fermée.", "Conexão perdida. Clique em Reconectar.": "Connexion perdue. Cliquez sur Reconnecter.", "Configurações da placa": "Paramètres du plateau", "Conta Anycubic": "Compte Anycubic", "Cor RGB inválida.": "Couleur RVB invalide.", "Cortando filamento": "Coupe du filament", "Câmera desligada. Clique em Iniciar para abrir o vídeo ao vivo.": "Caméra éteinte. Cliquez sur Démarrer pour le direct.", "Câmera indisponível.": "Caméra indisponible.", "Define se os G-codes enviados ficam salvos na nuvem Anycubic (2 GB) ou se são apagados após uso": "Définit si les G-codes envoyés sont gardés dans le cloud Anycubic (2 Go) ou supprimés après usage", "Detectando objetos": "Détection d'objets", "Detecção de IA aplicada na Kobra X.": "Détection IA appliquée à l'imprimante.", "Detecção de correia / perda de passo": "Détection de courroie / perte de pas", "Detecção de espaguete (IA)": "Détection de spaghettis (IA)", "Detecção de objeto estranho na mesa": "Détection d'objet étranger sur le plateau", "Diagnóstico MQTT (payloads brutos)": "Diagnostic MQTT (données brutes)", "Entrando no canal Agora...": "Connexion au canal Agora...", "Enviando comando para iniciar impressão...": "Envoi de la commande de démarrage...", "Envio concluído": "Envoi terminé", "Estabelecendo transmissão...": "Établissement du flux...", "Expondo camada": "Exposition de la couche", "Falha de sinalização.": "Échec de signalisation.", "Fatiando": "Découpage en cours", "Faça login na Anycubic Cloud antes de iniciar uma impressão.": "Connectez-vous à Anycubic Cloud avant de lancer une impression.", "Faça login na Anycubic Cloud primeiro.": "Connectez-vous d'abord à Anycubic Cloud.", "Faça login para controlar.": "Connectez-vous pour contrôler.", "Faça login para usar a câmera.": "Connectez-vous pour utiliser la caméra.", "Finalizando operação de filamento...": "Finalisation de l'opération de filament...", "ID do arquivo na nuvem não informado.": "ID du fichier cloud non fourni.", "Impressora já está imprimindo": "L'imprimante imprime déjà", "Impressora não encontrada nesta conta.": "Imprimante introuvable sur ce compte.", "Impressora offline": "Imprimante hors ligne", "Impressora offline na Anycubic Cloud.": "Imprimante hors ligne sur Anycubic Cloud.", "Impressora offline na nuvem.": "Imprimante hors ligne dans le cloud.", "Impressão cancelada antes do início.": "Impression annulée avant le démarrage.", "Impressão pausada.": "Impression en pause.", "Impressão pendente cancelada.": "Impression en attente annulée.", "Iniciando impressão": "Démarrage de l'impression", "Iniciar impressão deste arquivo": "Lancer l'impression de ce fichier", "Limpando bocal": "Nettoyage de la buse", "Limpando resíduos": "Nettoyage des résidus", "Login Anycubic Cloud necessário": "Connexion Anycubic Cloud requise", "Movendo eixos": "Déplacement des axes", "Movendo filamento": "Déplacement du filament", "Nenhum dado MQTT recebido ainda.": "Aucune donnée MQTT reçue pour l'instant.", "Nenhum pendrive USB respondeu (verifique se há um USB conectado na impressora).": "Aucune clé USB n'a répondu (vérifiez qu'elle est branchée à l'imprimante).", "Nenhuma calibração selecionada.": "Aucune calibration sélectionnée.", "Nenhuma impressora selecionada.": "Aucune imprimante sélectionnée.", "Nenhuma impressão ativa encontrada nesta impressora.": "Aucune impression active trouvée sur cette imprimante.", "Nenhuma impressão ativa encontrada.": "Aucune impression active trouvée.", "Nivelamento automático da mesa": "Nivellement automatique du plateau", "Nome do arquivo não informado.": "Nom du fichier non fourni.", "Não foi possível abrir o vídeo.": "Impossible d'ouvrir le flux vidéo.", "Não foi possível copiar a chave.": "Impossible de copier la clé.", "Não foi possível iniciar a câmera.": "Impossible de démarrer la caméra.", "Opções aplicadas ao iniciar impressão de um arquivo salvo": "Options appliquées au lancement d'un fichier enregistré", "Origem de arquivo inválida.": "Source de fichier invalide.", "Origem de arquivos inválida.": "Source de fichiers invalide.", "Pausar e retomar só funcionam quando a impressão já começou.": "Pause et reprendre ne fonctionnent qu'après le début de l'impression.", "Preparando impressão": "Préparation de l'impression", "Pré-aquecendo": "Préchauffage", "Purgando bocal": "Purge de la buse", "Recarga automática": "Rechargement automatique", "Reinicie o OrcaSlicer para ativar a nova versão.": "Redémarrez OrcaSlicer pour activer la nouvelle version.", "Reservando espaço na nuvem": "Réservation d'espace cloud", "Resfriando bocal": "Refroidissement de la buse", "Resfriando mesa": "Refroidissement du plateau", "Retraindo filamento": "Rétraction du filament", "Secando filamento": "Séchage du filament", "Sem resposta da impressora via MQTT. Verifique se ela está online e tente Atualizar.": "Aucune réponse MQTT de l'imprimante. Vérifiez qu'elle est en ligne et actualisez.", "Sem vídeo Agora. Feche a câmera no app do celular e tente novamente.": "Pas de vidéo Agora. Fermez la caméra sur l'app mobile et réessayez.", "Sem vídeo. Verifique se a câmera não está aberta no celular.": "Pas de vidéo. Vérifiez que la caméra n'est pas ouverte sur le mobile.", "Sinalização encerrada.": "Signalisation fermée.", "Varredura de ressonância": "Balayage de résonance", "Ver/Imprimir/Excluir arquivos da impressora, pendrive USB e Nuvem": "Voir/Imprimer/Supprimer les fichiers imprimante, USB et Cloud", "Verificando arquivo": "Vérification du fichier", "será ativado automaticamente na próxima impressão.": "sera activé automatiquement à la prochaine impression.", "Destaque 2D ao passar o mouse ativo para envios via OrcaSlicer": "Surbrillance 2D au survol active pour les envois OrcaSlicer", "Passe o mouse ou clique na peça na mesa": "Survolez ou cliquez sur une pièce sur le plateau", "Carregando peças da placa...": "Chargement des pièces du plateau...", "Consultando Anycubic Cloud e impressora...": "Interrogation d'Anycubic Cloud et de l'imprimante...", "Nenhuma peça disponível para pular neste trabalho.": "Aucune pièce à ignorer pour ce travail.", "Salvar preset personalizado": "Enregistrer un préréglage personnalisé", "Nome do preset (ex.: PA-CF)": "Nom du préréglage (ex. PA-CF)", "Salvar preset": "Enregistrer", "Remover preset": "Supprimer le préréglage", "Compensação NTC 100K (hardware modificado)": "Compensation NTC 100K (matériel modifié)", "Resistor em série (kΩ)": "Résistance série (kΩ)", "Beta NTC (K)": "Bêta NTC (K)", "Aplicar": "Appliquer", "Deixe 0 kΩ para ACE Pro original.": "Laissez à 0 kΩ pour un ACE Pro d'origine.", "Compensação do termistor NTC salva.": "Compensation de thermistance NTC enregistrée.", "Presets de secagem atualizados.": "Préréglages de séchage mis à jour.", "Duração (h)": "Durée (h)", "Duração da secagem em horas": "Durée de séchage en heures", "Secagem contínua (ilimitada)": "Séchage continu (illimité)", "Envia 1h e renova automaticamente a cada 30 min até você parar": "Envoie 1h et renouvelle automatiquement toutes les 30 min jusqu'à l'arrêt", "Nenhum preset salvo.": "Aucun préréglage enregistré.", "Salvar / substituir preset": "Enregistrer / remplacer", "Restaurar padrões": "Restaurer par défaut", "Presets padrão restaurados.": "Préréglages par défaut restaurés.", "contínua": "continu", "Termistor NTC": "Thermistance NTC", "Configurar": "Configurer"}, "it": {"Impressora": "Stampante", "Trocar": "Cambia", "Informações do dispositivo": "Info dispositivo", "Modelo": "Modello", "Uso total": "Uso totale", "Sinal": "Segnale", "Placa de impressão": "Piatto di stampa", "Bocal": "Ugello", "Arquivos salvos": "File salvati", "Impressora · USB · Nuvem": "Stampante · USB · Cloud", "Ponte ativa": "Bridge attivo", "Copiar API": "Copia API", "Tema": "Tema", "Claro": "Chiaro", "Escuro": "Scuro", "Idioma": "Lingua", "Nuvem (2 GB)": "Cloud (2 GB)", "Não salvar": "Non salvare", "Salvar": "Salva", "Diagnóstico": "Diagnostica", "Atualizar": "Aggiorna", "Câmera": "Fotocamera", "Luz": "Luce", "Luz ON": "Luce ON", "Iniciar": "Avvia", "Reconectar": "Riconnetti", "Parar": "Stop", "Câmera desligada.": "Fotocamera spenta.", "Ao vivo": "Live", "Erro": "Errore", "Ociosa": "Inattiva", "Imprimindo": "In stampa", "Pausada": "In pausa", "Concluída": "Completata", "Tarefa de impressão": "Lavoro di stampa", "Nenhuma impressão ativa": "Nessuna stampa attiva", "Aguardando trabalho": "In attesa", "Controles disponíveis durante impressão.": "Controlli disponibili durante la stampa.", "Camadas": "Layer", "Restante": "Rimanente", "Término": "Fine", "Filamento": "Filamento", "Pausar": "Pausa", "Retomar": "Riprendi", "Pular peças": "Salta oggetti", "Pular selecionadas": "Salta selezionati", "Pulada": "Saltato", "Controle de impressão": "Controllo stampa", "Mesa": "Piatto", "Definir": "Imposta", "Modo de Velocidade": "Velocità", "Silencioso": "Silenzioso", "Padrão": "Standard", "Esporte": "Sport", "Ventoinha": "Ventola", "Assistência": "Assistenza", "Detecção IA": "Rilevamento IA", "Calibração": "Calibrazione", "Gestão de materiais": "Gestione materiali", "Mover Eixos": "Muovi assi", "Extrusora": "Estrusore", "Disponível quando parada": "Disponibile a riposo", "Cancelar": "Annulla", "Fechar": "Chiudi", "PEI Texturizada": "PEI Testurizzato", "Low-Temp / Fria": "Bassa Temp.", "PEI Lisa / Transfer": "PEI Liscio", "Configurações da mesa aquecida": "Impostazioni piatto", "Configurações do bico": "Impostazioni ugello", "Selecionar impressora da conta": "Seleziona stampante", "Conectar conta Anycubic Cloud": "Connetti Anycubic Cloud", "Entrar": "Accedi", "Desconectado": "Disconnesso", "Verificando conta...": "Verifica account...", "Aço endurecido": "Acciaio temprato", "Latão": "Ottone", "Em andamento": "In corso", "Pronta para imprimir": "Pronta per stampare", "Assistência de impressão": "Assistenza stampa", "Detecção de IA": "Rilevamento IA", "Detecção de espaguete": "Rilevamento spaghetti", "Detecção de objetos estranhos": "Rilevamento corpi estranei", "Detecção de fim de filamento": "Rilevamento fine filamento", "Detecção de entupimento": "Rilevamento intasamento", "Alimentação automática (ACE Pro)": "Alimentazione auto (ACE Pro)", "Detecção de tensão da correia": "Tensione cinghia", "Calibração PID": "Calibrazione PID", "Nivelamento da mesa": "Livellamento piatto", "Compensação de Ressonância": "Compensazione risonanza", "Calibração de Fluxo": "Calibrazione flusso", "Aplicar calibração no próximo envio": "Applica al prossimo invio", "Iniciar Auto Leveling após trocar (desmarque se já está calibrada na máquina)": "Avvia Auto Leveling dopo il cambio (deseleziona se già calibrato)", "Memória interna da impressora, USB e Nuvem Anycubic": "Memoria interna, USB e Cloud Anycubic", "Pendrive (USB)": "Chiavetta USB", "Filtrar arquivos por nome...": "Filtra file per nome...", "Cores rápidas": "Colori rapidi", "Cor personalizada": "Colore personalizzato", "Material": "Materiale", "Visualização via nuvem sem interferir na impressão ativa.": "Vista cloud live senza interferire con la stampa.", "Transmissão ao vivo ativa.": "Streaming live attivo.", "Feche a câmera no app do celular e tente novamente.": "Chiudi la fotocamera nell'app mobile e riprova.", "Carregando peças da impressão...": "Caricamento oggetti...", "Nenhuma peça disponível para pular nesta impressão.": "Nessun oggetto disponibile da saltare.", "Iniciar impressão": "Avvia stampa", "Pronto para imprimir:": "Pronto per la stampa:", "Plugin atualizado!": "Plugin aggiornato!", "O monitoramento inicia automaticamente com a impressora selecionada.": "Il monitoraggio si avvia automaticamente con la stampante selezionata.", "Enviando...": "Invio in corso...", "Selecionar idioma": "Seleziona lingua", "Carregando...": "Caricamento...", "Selecione uma impressora.": "Seleziona una stampante.", "Trocando impressora...": "Cambio stampante...", "Remover arquivo": "Elimina file", "Sem impressora": "Nessuna stampante", "Falha no envio": "Invio non riuscito", "Ponte erro": "Errore bridge", "Nenhuma peça identificada (ative Excluir objetos no OrcaSlicer).": "Nessun oggetto identificato (attiva Escludi oggetti in OrcaSlicer).", "Info do dispositivo": "Info dispositivo", "PEI Lisa": "PEI Liscio", "Placa Fria": "Piatto freddo", "0.4mm Aço end.": "0.4mm Acciaio temp.", "0.4mm Latão": "0.4mm Ottone", "Ponte offline": "Bridge offline", "Ponte...": "Bridge...", "Copiado!": "Copiato!", "Verificando...": "Verifica...", "Reiniciar": "Riavvia", "Desligada": "Spenta", "Conectando...": "Connessione...", "Aguardando": "In attesa", "Pronta": "Pronta", "Online": "Online", "Offline": "Offline", "Pular peças na mesa": "Salta oggetti sul piatto", "Confirmar": "Conferma", "Limpar tudo": "Cancella tutto", "4 canais": "4 canali", "Em uso": "In uso", "Na tarefa": "Nel lavoro", "Vazio": "Vuoto", "Clique no filamento para selecionar": "Clicca un filamento per selezionare", "Editar": "Modifica", "Mover eixo": "Muovi assi", "Extrusor": "Estrusore", "Pronto": "Pronto", "Bloqueado na impressão": "Bloccato in stampa", "Modo de velocidade": "Modalità velocità", "Calibração pré-impressão ativa para o próximo envio do OrcaSlicer.": "Calibrazione pre-stampa attiva per il prossimo invio OrcaSlicer.", "Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.": "Cambiare il piatto in Info dispositivo attiva automaticamente l'Auto Leveling.", "Excluir": "Elimina", "Imprimir": "Stampa", "Imprimir agora": "Stampa ora", "Pré-impressão:": "Pre-stampa:", "Nivelamento": "Livellamento", "Ressonância": "Risonanza", "Fluxo": "Flusso", "Carregando arquivos...": "Caricamento file...", "Buscando arquivos... aguarde alguns segundos.": "Ricerca file... attendi qualche secondo.", "Nenhum arquivo encontrado aqui.": "Nessun file trovato qui.", "Nenhum arquivo corresponde ao filtro.": "Nessun file corrisponde al filtro.", "Memória interna": "Memoria interna", "Pendrive USB": "Chiavetta USB", "Nuvem Anycubic": "Cloud Anycubic", "Home todos os eixos": "Home tutti gli assi", "Home todos os eixos (X, Y e Z)": "Home tutti gli assi (X, Y e Z)", "Home X e Y": "Home X e Y", "Home Z": "Home Z", "Mover Y+": "Muovi Y+", "Mover Y-": "Muovi Y-", "Mover X-": "Muovi X-", "Mover X+": "Muovi X+", "Subir Z": "Alza Z", "Descer Z": "Abbassa Z", "Movimento manual (Destravar motores)": "Movimento manuale (Sblocca motori)", "Recuar filamento da extrusora": "Ritira filamento", "Carregar / Extrudar canal selecionado": "Carica / Estrudi canale selezionato", "Editar cor e material do filamento selecionado": "Modifica colore e materiale", "Ligar/Desligar luz da câmera": "Accendi/Spegni luce fotocamera", "Tela cheia": "Schermo intero", "Forçar atualização da Anycubic Cloud": "Forza aggiornamento da Anycubic Cloud", "Atualizar status, filamentos e trabalho da nuvem agora": "Aggiorna stato, filamenti e lavoro ora", "Trocar impressora": "Cambia stampante", "Configurações da mesa aquecida / placa": "Impostazioni piatto riscaldato", "Configurações do bico (diâmetro e material)": "Impostazioni ugello (diametro e materiale)", "Ver e imprimir arquivos salvos na impressora, USB ou Nuvem": "Vedi e stampa file su stampante, USB o Cloud", "Copiar API Key da ponte local 127.0.0.1:5766": "Copia API Key del bridge locale 127.0.0.1:5766", "Verificar atualizações do plugin no GitHub": "Controlla aggiornamenti plugin su GitHub", "Parar impressão": "Ferma stampa", "Motores destravados para movimento manual.": "Motori sbloccati per movimento manuale.", "Extrudindo filamento no bico...": "Estrusione filamento...", "Recuando filamento na extrusora...": "Ritiro filamento...", "Configurações salvas.": "Impostazioni salvate.", "Solicitação enviada para a impressora.": "Richiesta inviata alla stampante.", "Dados atualizados da Anycubic Cloud.": "Dati aggiornati da Anycubic Cloud.", "Atualizando dados da Anycubic Cloud...": "Aggiornamento dati Anycubic Cloud...", "Lista de peças atualizada.": "Elenco oggetti aggiornato.", "Selecione pelo menos uma peça para pular.": "Seleziona almeno un oggetto da saltare.", "A impressora está offline na nuvem.": "La stampante è offline nel cloud.", "A impressora está offline na Anycubic Cloud.": "La stampante è offline su Anycubic Cloud.", "Movimentação bloqueada durante impressão ativa.": "Movimento bloccato durante la stampa.", "Destravamento bloqueado durante impressão ativa.": "Sblocco bloccato durante la stampa.", "Controle de extrusor bloqueado durante impressão ativa.": "Controllo estrusore bloccato durante la stampa.", "Modo de velocidade só pode ser alterado durante uma impressão.": "La modalità velocità può essere cambiata solo durante una stampa.", "Branco": "Bianco", "Preto": "Nero", "Verde": "Verde", "Laranja": "Arancione", "Vermelho": "Rosso", "Azul": "Blu", "Amarelo": "Giallo", "Dourado": "Oro", "Cinza": "Grigio", "Rosa": "Rosa", "Alvo": "Obiettivo", "Aquecendo": "Riscaldamento", "Aquecendo bocal": "Riscaldamento ugello", "Aquecendo mesa": "Riscaldamento piatto", "Nivelando mesa": "Livellamento piatto", "Pausando...": "In pausa...", "Retomando...": "Ripresa...", "Parando...": "Arresto...", "Falhou / Parada": "Fallita / Fermata", "Inativo": "Inattivo", "Sem sinal": "Nessun segnale", "Selecione uma impressora primeiro.": "Seleziona prima una stampante.", "Dados inválidos.": "Dati non validi.", "Consulta já em andamento.": "Richiesta già in corso.", "PID Calibration": "Calibrazione PID", "Otimiza o controle de temperatura do bocal e da mesa para evitar flutuações.": "Ottimizza il controllo della temperatura di ugello e piatto per evitare fluttuazioni.", "Resonance Compensation": "Compensazione Risonanza", "Mede e compensa vibrações mecânicas (Input Shaper) para maior precisão e velocidade.": "Misura e compensa le vibrazioni meccaniche (Input Shaper) per maggiore precisione e velocità.", "Auto Leveling": "Livellamento Automatico", "LeviQ 3.0 mede e compensa desvios da placa de impressão. Ativado automaticamente ao trocar a placa.": "LeviQ 3.0 misura e compensa le deviazioni del piatto. Attivato automaticamente al cambio piatto.", "Active Noise Cancellation": "Cancellazione Attiva del Rumore", "Medição ativa de ruído dos motores para reduzir barulho durante a impressão.": "Calibrazione attiva del rumore dei motori per ridurre il rumore durante la stampa.", "Configurações de Detecção IA": "Impostazioni Rilevamento IA", "Detecção de Espaguete": "Rilevamento Spaghetti", "Monitora falhas de extrusão via câmera durante a impressão.": "Monitora gli errori di estrusione tramite fotocamera durante la stampa.", "Detecção de Objetos Estranhos": "Rilevamento Corpi Estranei", "Verifica a mesa antes de iniciar a impressão.": "Controlla il piatto prima di avviare la stampa.", "Alerta de ruptura de filamento": "Avviso rottura filamento", "Alerta e pausa a impressão ao detectar fim ou ruptura de filamento, evitando impressão vazia.": "Avvisa e mette in pausa la stampa al termine o rottura del filamento, evitando la stampa a vuoto.", "Alerta de entupimento de filamento": "Avviso intasamento filamento", "Alerta e pausa a impressão ao detectar obstrução anormal do bocal, evitando impressão vazia.": "Avvisa e mette in pausa la stampa in caso di intasamento anomalo dell'ugello, evitando la stampa a vuoto.", "Alimentação automática": "Alimentazione automatica", "Quando o filamento acabar, troca automaticamente para outro slot do mesmo tipo e cor para continuar a impressão.": "Quando il filamento finisce, passa automaticamente a un altro slot dello stesso materiale e colore.", "Detecção de correia": "Rilevamento cinghia", "Monitora o estado da correia e alerta ao detectar folga, deslizamento ou anomalias.": "Monitora lo stato della cinghia e avvisa in caso di allentamento, slittamento o anomalie.", "Câmera desligada. Clique em": "Fotocamera spenta. Clicca su", "para abrir o vídeo ao vivo.": "per aprire il video live.", "Secadora": "Essiccatore", "Controlar secadora ACE Pro": "Controlla essiccatore ACE Pro", "Secadora ACE Pro": "Essiccatore ACE Pro", "Unidade": "Unità", "Unidade ACE Pro": "Unità ACE Pro", "Temperatura (°C)": "Temperatura (°C)", "Temperatura de secagem": "Temperatura di essiccazione", "Parar secagem": "Ferma essiccazione", "Iniciar secagem": "Avvia essiccazione", "Comando de secagem rejeitado.": "Comando di essiccazione rifiutato.", "desligada": "spento", "secando": "essiccazione", "restam": "rimasti", "Região": "Regione", "Região da nuvem": "Regione cloud", "Região da nuvem alterada para China Mainland.": "Regione cloud cambiata in China Mainland.", "Região da nuvem alterada para Global.": "Regione cloud cambiata in Global.", "Cole o token RS256 (eyJ...) ou linha do log aqui...": "Incolla il token RS256 (eyJ...) o la riga del log qui...", "A impressora não conseguiu listar os arquivos internos.": "La stampante non è riuscita a elencare i file interni.", "A impressão já está pausada.": "La stampa è già in pausa.", "A impressão não está pausada.": "La stampa non è in pausa.", "A nuvem não retornou o ID da tarefa ativa.": "Il cloud non ha restituito l'ID del lavoro attivo.", "A ponte local ainda está iniciando.": "Il bridge locale si sta ancora avviando.", "Abrindo câmera da impressora...": "Apertura fotocamera della stampante...", "Abrindo câmera...": "Apertura fotocamera...", "Aguardando confirmação": "In attesa di conferma", "Ajustar velocidade da ventoinha (%)": "Regola velocità ventola (%)", "Alimentando filamento": "Caricamento filamento", "Alternar idioma (Português / English)": "Cambia lingua", "Ao selecionar uma placa diferente da última calibrada, o": "Selezionando un piatto diverso dall'ultimo calibrato,", "Aquecendo mesa e bocal": "Riscaldamento piatto e ugello", "Assistência de impressão enviada para a Kobra X.": "Assistenza stampa inviata alla stampante.", "Baixando arquivo": "Download del file", "Cabeçote da extrusora": "Testina estrusore", "Calibrando": "Calibrazione in corso", "Calibrando fluxo": "Calibrazione flusso", "Calibrando offset Z": "Calibrazione Z-offset", "Calibração da impressora": "Calibrazione stampante", "Calibração de fluxo": "Calibrazione flusso", "Calibração programada para a próxima impressão (impressora ocupada).": "Calibrazione programmata per la prossima stampa (stampante occupata).", "Carregando impressoras...": "Caricamento stampanti...", "Clique para alternar entre Não salvar na nuvem (temporário, economiza cota 2 GB) e Salvar na nuvem": "Clicca per alternare tra Non salvare nel cloud (temporaneo, risparmia 2 GB) e Salva nel cloud", "Compensando eixo Z": "Compensazione asse Z", "Compensando vibração": "Compensazione vibrazioni", "Compensação de ressonância (Input Shaping)": "Compensazione risonanza (Input Shaping)", "Conectando à câmera...": "Connessione alla fotocamera...", "Conexão Agora encerrada.": "Connessione Agora chiusa.", "Conexão perdida. Clique em Reconectar.": "Connessione persa. Clicca su Riconnetti.", "Configurações da placa": "Impostazioni piatto", "Conta Anycubic": "Account Anycubic", "Cor RGB inválida.": "Colore RGB non valido.", "Cortando filamento": "Taglio filamento", "Câmera desligada. Clique em Iniciar para abrir o vídeo ao vivo.": "Fotocamera spenta. Clicca su Avvia per il video live.", "Câmera indisponível.": "Fotocamera non disponibile.", "Define se os G-codes enviados ficam salvos na nuvem Anycubic (2 GB) ou se são apagados após uso": "Scegli se mantenere i G-code nel cloud Anycubic (2 GB) o eliminarli dopo la stampa", "Detectando objetos": "Rilevamento oggetti", "Detecção de IA aplicada na Kobra X.": "Rilevamento IA applicato alla stampante.", "Detecção de correia / perda de passo": "Rilevamento cinghia / perdita passi", "Detecção de espaguete (IA)": "Rilevamento spaghetti (IA)", "Detecção de objeto estranho na mesa": "Rilevamento oggetti estranei sul piatto", "Diagnóstico MQTT (payloads brutos)": "Diagnostica MQTT (dati grezzi)", "Entrando no canal Agora...": "Accesso al canale Agora...", "Enviando comando para iniciar impressão...": "Invio comando di avvio stampa...", "Envio concluído": "Caricamento completato", "Estabelecendo transmissão...": "Avvio streaming...", "Expondo camada": "Esposizione strato", "Falha de sinalização.": "Segnalazione fallita.", "Fatiando": "Slicing in corso", "Faça login na Anycubic Cloud antes de iniciar uma impressão.": "Accedi ad Anycubic Cloud prima di avviare una stampa.", "Faça login na Anycubic Cloud primeiro.": "Accedi prima ad Anycubic Cloud.", "Faça login para controlar.": "Accedi per controllare.", "Faça login para usar a câmera.": "Accedi per usare la fotocamera.", "Finalizando operação de filamento...": "Finalizzazione operazione filamento...", "ID do arquivo na nuvem não informado.": "ID file cloud non fornito.", "Impressora já está imprimindo": "La stampante sta già stampando", "Impressora não encontrada nesta conta.": "Stampante non trovata su questo account.", "Impressora offline": "Stampante offline", "Impressora offline na Anycubic Cloud.": "Stampante offline su Anycubic Cloud.", "Impressora offline na nuvem.": "Stampante offline nel cloud.", "Impressão cancelada antes do início.": "Stampa annullata prima dell'avvio.", "Impressão pausada.": "Stampa in pausa.", "Impressão pendente cancelada.": "Stampa in sospeso annullata.", "Iniciando impressão": "Avvio stampa", "Iniciar impressão deste arquivo": "Avvia stampa di questo file", "Limpando bocal": "Pulizia ugello", "Limpando resíduos": "Pulizia residui", "Login Anycubic Cloud necessário": "Accesso Anycubic Cloud richiesto", "Movendo eixos": "Movimento assi", "Movendo filamento": "Movimento filamento", "Nenhum dado MQTT recebido ainda.": "Nessun dato MQTT ricevuto finora.", "Nenhum pendrive USB respondeu (verifique se há um USB conectado na impressora).": "Nessuna unità USB ha risposto (verifica che sia collegata alla stampante).", "Nenhuma calibração selecionada.": "Nessuna calibrazione selezionata.", "Nenhuma impressora selecionada.": "Nessuna stampante selezionata.", "Nenhuma impressão ativa encontrada nesta impressora.": "Nessuna stampa attiva trovata su questa stampante.", "Nenhuma impressão ativa encontrada.": "Nessuna stampa attiva trovata.", "Nivelamento automático da mesa": "Livellamento automatico del piatto", "Nome do arquivo não informado.": "Nome file non fornito.", "Não foi possível abrir o vídeo.": "Impossibile aprire il flusso video.", "Não foi possível copiar a chave.": "Impossibile copiare la chiave.", "Não foi possível iniciar a câmera.": "Impossibile avviare la fotocamera.", "Opções aplicadas ao iniciar impressão de um arquivo salvo": "Opzioni applicate all'avvio di un file salvato", "Origem de arquivo inválida.": "Origine file non valida.", "Origem de arquivos inválida.": "Origine file non valida.", "Pausar e retomar só funcionam quando a impressão já começou.": "Pausa e riprendi funzionano solo dopo l'avvio della stampa.", "Preparando impressão": "Preparazione stampa", "Pré-aquecendo": "Preriscaldamento", "Purgando bocal": "Spurgo ugello", "Recarga automática": "Ricarica automatica", "Reinicie o OrcaSlicer para ativar a nova versão.": "Riavvia OrcaSlicer per attivare la nuova versione.", "Reservando espaço na nuvem": "Prenotazione spazio cloud", "Resfriando bocal": "Raffreddamento ugello", "Resfriando mesa": "Raffreddamento piatto", "Retraindo filamento": "Ritrazione filamento", "Secando filamento": "Essiccazione filamento", "Sem resposta da impressora via MQTT. Verifique se ela está online e tente Atualizar.": "Nessuna risposta MQTT dalla stampante. Verifica che sia online e aggiorna.", "Sem vídeo Agora. Feche a câmera no app do celular e tente novamente.": "Nessun video Agora. Chiudi la fotocamera nell'app mobile e riprova.", "Sem vídeo. Verifique se a câmera não está aberta no celular.": "Nessun video. Verifica che la fotocamera non sia aperta sul telefono.", "Sinalização encerrada.": "Segnalazione chiusa.", "Varredura de ressonância": "Scansione risonanza", "Ver/Imprimir/Excluir arquivos da impressora, pendrive USB e Nuvem": "Vedi/Stampa/Elimina file su stampante, USB e Cloud", "Verificando arquivo": "Verifica file", "será ativado automaticamente na próxima impressão.": "verrà attivato automaticamente alla prossima stampa.", "Destaque 2D ao passar o mouse ativo para envios via OrcaSlicer": "Evidenziazione 2D al passaggio attiva per caricamenti OrcaSlicer", "Passe o mouse ou clique na peça na mesa": "Passa il mouse o clicca un pezzo sul piatto", "Carregando peças da placa...": "Caricamento pezzi sul piatto...", "Consultando Anycubic Cloud e impressora...": "Interrogazione Anycubic Cloud e stampante...", "Nenhuma peça disponível para pular neste trabalho.": "Nessun pezzo saltabile in questo lavoro.", "Salvar preset personalizado": "Salva preset personalizzato", "Nome do preset (ex.: PA-CF)": "Nome preset (es. PA-CF)", "Salvar preset": "Salva preset", "Remover preset": "Rimuovi preset", "Compensação NTC 100K (hardware modificado)": "Compensazione NTC 100K (hardware modificato)", "Resistor em série (kΩ)": "Resistore in serie (kΩ)", "Beta NTC (K)": "Beta NTC (K)", "Aplicar": "Applica", "Deixe 0 kΩ para ACE Pro original.": "Lascia 0 kΩ per ACE Pro originale.", "Compensação do termistor NTC salva.": "Compensazione termistore NTC salvata.", "Presets de secagem atualizados.": "Preset di essiccazione aggiornati.", "Duração (h)": "Durata (h)", "Duração da secagem em horas": "Durata di essiccazione in ore", "Secagem contínua (ilimitada)": "Essiccazione continua (illimitata)", "Envia 1h e renova automaticamente a cada 30 min até você parar": "Invia 1h e rinnova automaticamente ogni 30 min finché non fermi", "Nenhum preset salvo.": "Nessun preset salvato.", "Salvar / substituir preset": "Salva / sostituisci preset", "Restaurar padrões": "Ripristina predefiniti", "Presets padrão restaurados.": "Preset predefiniti ripristinati.", "contínua": "continua", "Termistor NTC": "Termistore NTC", "Configurar": "Configura"}, "zh": {"Impressora": "打印机", "Trocar": "切换", "Informações do dispositivo": "设备信息", "Modelo": "型号", "Uso total": "总使用量", "Sinal": "信号", "Placa de impressão": "打印板", "Bocal": "喷嘴", "Arquivos salvos": "已保存文件", "Impressora · USB · Nuvem": "本地 · U盘 · 云端", "Ponte ativa": "桥接已启用", "Copiar API": "复制 API", "Tema": "主题", "Claro": "浅色", "Escuro": "深色", "Idioma": "语言", "Nuvem (2 GB)": "云端 (2 GB)", "Não salvar": "不保存", "Salvar": "保存", "Diagnóstico": "诊断", "Atualizar": "更新", "Câmera": "摄像头", "Luz": "灯光", "Luz ON": "灯光开", "Iniciar": "启动", "Reconectar": "重连", "Parar": "停止", "Câmera desligada.": "摄像头已关闭。", "Ao vivo": "直播中", "Erro": "错误", "Ociosa": "空闲", "Imprimindo": "打印中", "Pausada": "已暂停", "Concluída": "已完成", "Tarefa de impressão": "打印任务", "Nenhuma impressão ativa": "无活动打印", "Aguardando trabalho": "等待任务", "Controles disponíveis durante impressão.": "打印期间可用控制。", "Camadas": "层数", "Restante": "剩余时间", "Término": "预计完成", "Filamento": "耗材", "Pausar": "暂停", "Retomar": "继续", "Pular peças": "跳过对象", "Pular selecionadas": "跳过所选", "Pulada": "已跳过", "Controle de impressão": "打印控制", "Mesa": "热床", "Definir": "设置", "Modo de Velocidade": "速度模式", "Silencioso": "静音", "Padrão": "标准", "Esporte": "运动", "Ventoinha": "风扇", "Assistência": "打印辅助", "Detecção IA": "AI 检测", "Calibração": "校准", "Gestão de materiais": "耗材管理", "Mover Eixos": "移动轴", "Extrusora": "挤出机", "Disponível quando parada": "空闲时可用", "Cancelar": "取消", "Fechar": "关闭", "PEI Texturizada": "纹理 PEI 板", "Low-Temp / Fria": "低温打印板", "PEI Lisa / Transfer": "光面 PEI 板", "Configurações da mesa aquecida": "热床设置", "Configurações do bico": "喷嘴设置", "Selecionar impressora da conta": "选择打印机", "Conectar conta Anycubic Cloud": "连接 Anycubic 云账号", "Entrar": "登录", "Desconectado": "未连接", "Verificando conta...": "正在检查账号...", "Aço endurecido": "硬化钢", "Latão": "黄铜", "Em andamento": "进行中", "Pronta para imprimir": "准备就绪", "Assistência de impressão": "打印辅助", "Detecção de IA": "AI 检测", "Detecção de espaguete": "炒面检测", "Detecção de objetos estranhos": "异物检测", "Detecção de fim de filamento": "断料检测", "Detecção de entupimento": "堵头检测", "Alimentação automática (ACE Pro)": "自动续料 (ACE Pro)", "Detecção de tensão da correia": "皮带张力检测", "Calibração PID": "PID 校准", "Nivelamento da mesa": "自动调平", "Compensação de Ressonância": "共振补偿", "Calibração de Fluxo": "流量校准", "Aplicar calibração no próximo envio": "下次发送时应用校准", "Iniciar Auto Leveling após trocar (desmarque se já está calibrada na máquina)": "更换后启动自动调平（若已校准可取消勾选）", "Memória interna da impressora, USB e Nuvem Anycubic": "打印机存储、U盘与 Anycubic 云端", "Pendrive (USB)": "U盘 (USB)", "Filtrar arquivos por nome...": "按名称筛选文件...", "Cores rápidas": "快速选色", "Cor personalizada": "自定义颜色", "Material": "材质", "Visualização via nuvem sem interferir na impressão ativa.": "云端实时预览，不干扰当前打印。", "Transmissão ao vivo ativa.": "实时画面已连接。", "Feche a câmera no app do celular e tente novamente.": "请关闭手机 App 中的摄像头后重试。", "Carregando peças da impressão...": "正在加载打印对象...", "Nenhuma peça disponível para pular nesta impressão.": "当前任务没有可跳过的对象。", "Iniciar impressão": "开始打印", "Pronto para imprimir:": "准备打印：", "Plugin atualizado!": "插件已更新！", "O monitoramento inicia automaticamente com a impressora selecionada.": "监控将随所选打印机自动启动。", "Enviando...": "发送中...", "Selecionar idioma": "选择语言", "Carregando...": "加载中...", "Selecione uma impressora.": "请选择一台打印机。", "Trocando impressora...": "正在切换打印机...", "Remover arquivo": "删除文件", "Sem impressora": "无打印机", "Falha no envio": "发送失败", "Ponte erro": "桥接错误", "Nenhuma peça identificada (ative Excluir objetos no OrcaSlicer).": "未识别到对象（请在 OrcaSlicer 中启用排除对象）。", "Info do dispositivo": "设备信息", "PEI Lisa": "光面 PEI", "Placa Fria": "低温板", "0.4mm Aço end.": "0.4mm 硬化钢", "0.4mm Latão": "0.4mm 黄铜", "Ponte offline": "桥接离线", "Ponte...": "桥接中...", "Copiado!": "已复制！", "Verificando...": "检查中...", "Reiniciar": "重启", "Desligada": "已关闭", "Conectando...": "连接中...", "Aguardando": "等待中", "Pronta": "就绪", "Online": "在线", "Offline": "离线", "Pular peças na mesa": "跳过热床上的对象", "Confirmar": "确认", "Limpar tudo": "全部清除", "4 canais": "4 通道", "Em uso": "使用中", "Na tarefa": "任务中", "Vazio": "空", "Clique no filamento para selecionar": "点击耗材以选择", "Editar": "编辑", "Mover eixo": "移动轴", "Extrusor": "挤出机", "Pronto": "就绪", "Bloqueado na impressão": "打印时已锁定", "Modo de velocidade": "速度模式", "Calibração pré-impressão ativa para o próximo envio do OrcaSlicer.": "下次 OrcaSlicer 上传时将启用打印前校准。", "Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.": "在设备信息中更换打印板会自动启用自动调平。", "Excluir": "删除", "Imprimir": "打印", "Imprimir agora": "立即打印", "Pré-impressão:": "打印前：", "Nivelamento": "调平", "Ressonância": "共振", "Fluxo": "流量", "Carregando arquivos...": "正在加载文件...", "Buscando arquivos... aguarde alguns segundos.": "正在获取文件...请稍候。", "Nenhum arquivo encontrado aqui.": "此处未找到文件。", "Nenhum arquivo corresponde ao filtro.": "没有符合筛选条件的文件。", "Memória interna": "内部存储", "Pendrive USB": "U盘", "Nuvem Anycubic": "Anycubic 云端", "Home todos os eixos": "全部轴回零", "Home todos os eixos (X, Y e Z)": "全部轴回零 (X, Y, Z)", "Home X e Y": "X/Y 轴回零", "Home Z": "Z 轴回零", "Mover Y+": "移动 Y+", "Mover Y-": "移动 Y-", "Mover X-": "移动 X-", "Mover X+": "移动 X+", "Subir Z": "上升 Z", "Descer Z": "下降 Z", "Movimento manual (Destravar motores)": "手动移动（解锁电机）", "Recuar filamento da extrusora": "退回耗材", "Carregar / Extrudar canal selecionado": "加载/挤出所选通道", "Editar cor e material do filamento selecionado": "编辑所选耗材颜色和材质", "Ligar/Desligar luz da câmera": "开关摄像头灯光", "Tela cheia": "全屏", "Forçar atualização da Anycubic Cloud": "强制从 Anycubic 云端刷新", "Atualizar status, filamentos e trabalho da nuvem agora": "立即刷新云端状态、耗材和任务", "Trocar impressora": "切换打印机", "Configurações da mesa aquecida / placa": "热床/打印板设置", "Configurações do bico (diâmetro e material)": "喷嘴设置（直径与材质）", "Ver e imprimir arquivos salvos na impressora, USB ou Nuvem": "浏览并打印打印机、U盘或云端文件", "Copiar API Key da ponte local 127.0.0.1:5766": "复制本地桥接 127.0.0.1:5766 的 API 密钥", "Verificar atualizações do plugin no GitHub": "在 GitHub 检查插件更新", "Parar impressão": "停止打印", "Motores destravados para movimento manual.": "电机已解锁，可手动移动。", "Extrudindo filamento no bico...": "正在喷嘴挤出耗材...", "Recuando filamento na extrusora...": "正在退回耗材...", "Configurações salvas.": "设置已保存。", "Solicitação enviada para a impressora.": "请求已发送至打印机。", "Dados atualizados da Anycubic Cloud.": "已从 Anycubic 云端刷新数据。", "Atualizando dados da Anycubic Cloud...": "正在刷新 Anycubic 云端数据...", "Lista de peças atualizada.": "对象列表已更新。", "Selecione pelo menos uma peça para pular.": "请至少选择一个要跳过的对象。", "A impressora está offline na nuvem.": "打印机在云端离线。", "A impressora está offline na Anycubic Cloud.": "打印机在 Anycubic 云端离线。", "Movimentação bloqueada durante impressão ativa.": "打印期间已锁定轴移动。", "Destravamento bloqueado durante impressão ativa.": "打印期间已锁定电机解锁。", "Controle de extrusor bloqueado durante impressão ativa.": "打印期间已锁定挤出机控制。", "Modo de velocidade só pode ser alterado durante uma impressão.": "仅可在打印期间更改速度模式。", "Branco": "白色", "Preto": "黑色", "Verde": "绿色", "Laranja": "橙色", "Vermelho": "红色", "Azul": "蓝色", "Amarelo": "黄色", "Dourado": "金色", "Cinza": "灰色", "Rosa": "粉色", "Alvo": "目标", "Aquecendo": "加热中", "Aquecendo bocal": "正在加热喷嘴", "Aquecendo mesa": "正在加热热床", "Nivelando mesa": "正在自动调平", "Pausando...": "正在暂停...", "Retomando...": "正在继续...", "Parando...": "正在停止...", "Falhou / Parada": "失败 / 已停止", "Inativo": "未激活", "Sem sinal": "无信号", "Selecione uma impressora primeiro.": "请先选择一台打印机。", "Dados inválidos.": "数据无效。", "Consulta já em andamento.": "查询已在进行中。", "PID Calibration": "PID 校准", "Otimiza o controle de temperatura do bocal e da mesa para evitar flutuações.": "优化喷嘴和热床的温度控制，防止温度波动。", "Resonance Compensation": "共振补偿", "Mede e compensa vibrações mecânicas (Input Shaper) para maior precisão e velocidade.": "测量并补偿机械振动（输入整形），提高打印精度和速度。", "Auto Leveling": "自动调平", "LeviQ 3.0 mede e compensa desvios da placa de impressão. Ativado automaticamente ao trocar a placa.": "LeviQ 3.0 测量并补偿打印板偏差。更换打印板时自动启用。", "Active Noise Cancellation": "主动降噪", "Medição ativa de ruído dos motores para reduzir barulho durante a impressão.": "主动校准电机噪音，降低打印时的运行声音。", "Configurações de Detecção IA": "AI 检测设置", "Detecção de Espaguete": "炒面检测", "Monitora falhas de extrusão via câmera durante a impressão.": "打印期间通过摄像头监测挤出故障。", "Detecção de Objetos Estranhos": "异物检测", "Verifica a mesa antes de iniciar a impressão.": "开始打印前检查打印板。", "Alerta de ruptura de filamento": "断料警报", "Alerta e pausa a impressão ao detectar fim ou ruptura de filamento, evitando impressão vazia.": "检测到缺料或断料时发出警报并暂停打印，防止空打。", "Alerta de entupimento de filamento": "堵头警报", "Alerta e pausa a impressão ao detectar obstrução anormal do bocal, evitando impressão vazia.": "检测到喷嘴异常堵塞时发出警报并暂停打印，防止空打。", "Alimentação automática": "自动续料", "Quando o filamento acabar, troca automaticamente para outro slot do mesmo tipo e cor para continuar a impressão.": "耗材用完时自动切换至同材质同颜色的另一料槽继续打印。", "Detecção de correia": "皮带检测", "Monitora o estado da correia e alerta ao detectar folga, deslizamento ou anomalias.": "监测皮带状态，检测到松动、打滑或异常时发出警报。", "Câmera desligada. Clique em": "摄像头已关闭。点击", "para abrir o vídeo ao vivo.": "打开实时视频。", "Secadora": "烘干箱", "Controlar secadora ACE Pro": "控制 ACE Pro 烘干", "Secadora ACE Pro": "ACE Pro 烘干箱", "Unidade": "设备", "Unidade ACE Pro": "ACE Pro 单元", "Temperatura (°C)": "温度 (°C)", "Temperatura de secagem": "烘干温度", "Parar secagem": "停止烘干", "Iniciar secagem": "开始烘干", "Comando de secagem rejeitado.": "烘干指令被拒绝。", "desligada": "已关闭", "secando": "烘干中", "restam": "剩余", "Região": "区域", "Região da nuvem": "云端区域", "Região da nuvem alterada para China Mainland.": "云端区域已切换为中国大陆。", "Região da nuvem alterada para Global.": "云端区域已切换为国际版。", "Cole o token RS256 (eyJ...) ou linha do log aqui...": "在此粘贴 RS256 令牌 (eyJ...) 或日志行...", "A impressora não conseguiu listar os arquivos internos.": "打印机无法列出内部文件。", "A impressão já está pausada.": "打印已处于暂停状态。", "A impressão não está pausada.": "打印未处于暂停状态。", "A nuvem não retornou o ID da tarefa ativa.": "云端未返回当前任务 ID。", "A ponte local ainda está iniciando.": "本地桥接仍在启动中。", "Abrindo câmera da impressora...": "正在打开打印机摄像头...", "Abrindo câmera...": "正在打开摄像头...", "Aguardando confirmação": "等待确认", "Ajustar velocidade da ventoinha (%)": "调整风扇转速 (%)", "Alimentando filamento": "正在进料", "Alternar idioma (Português / English)": "切换语言", "Ao selecionar uma placa diferente da última calibrada, o": "选择与上次校准不同的打印板时，", "Aquecendo mesa e bocal": "正在加热热床和喷嘴", "Assistência de impressão enviada para a Kobra X.": "已向打印机发送打印辅助设置。", "Baixando arquivo": "正在下载文件", "Cabeçote da extrusora": "挤出机喷头", "Calibrando": "正在校准", "Calibrando fluxo": "正在校准流量", "Calibrando offset Z": "正在校准 Z 偏移", "Calibração da impressora": "打印机校准", "Calibração de fluxo": "流量校准", "Calibração programada para a próxima impressão (impressora ocupada).": "已预约下次打印时执行校准（打印机正忙）。", "Carregando impressoras...": "正在加载打印机...", "Clique para alternar entre Não salvar na nuvem (temporário, economiza cota 2 GB) e Salvar na nuvem": "点击切换不保存到云端（临时文件，节省 2 GB 空间）或保存到云端", "Compensando eixo Z": "正在进行 Z 轴补偿", "Compensando vibração": "正在进行振动补偿", "Compensação de ressonância (Input Shaping)": "共振补偿 (Input Shaping)", "Conectando à câmera...": "正在连接摄像头...", "Conexão Agora encerrada.": "Agora 连接已关闭。", "Conexão perdida. Clique em Reconectar.": "连接已断开，请点击重新连接。", "Configurações da placa": "打印板设置", "Conta Anycubic": "Anycubic 账号", "Cor RGB inválida.": "无效的 RGB 颜色。", "Cortando filamento": "正在切断耗材", "Câmera desligada. Clique em Iniciar para abrir o vídeo ao vivo.": "摄像头已关闭。点击“启动”打开实时画面。", "Câmera indisponível.": "摄像头不可用。", "Define se os G-codes enviados ficam salvos na nuvem Anycubic (2 GB) ou se são apagados após uso": "选择上传的 G-code 是否保留在 Anycubic 云端（2 GB 空间）或打印后删除", "Detectando objetos": "正在检测模型", "Detecção de IA aplicada na Kobra X.": "已向打印机应用 AI 检测设置。", "Detecção de correia / perda de passo": "皮带/丢步检测", "Detecção de espaguete (IA)": "炒面检测 (AI)", "Detecção de objeto estranho na mesa": "热床异物检测", "Diagnóstico MQTT (payloads brutos)": "MQTT 诊断（原始数据）", "Entrando no canal Agora...": "正在加入 Agora 频道...", "Enviando comando para iniciar impressão...": "正在发送开始打印指令...", "Envio concluído": "上传完成", "Estabelecendo transmissão...": "正在建立视频流...", "Expondo camada": "正在曝光层", "Falha de sinalização.": "信令失败。", "Fatiando": "正在切片", "Faça login na Anycubic Cloud antes de iniciar uma impressão.": "开始打印前请先登录 Anycubic 云端。", "Faça login na Anycubic Cloud primeiro.": "请先登录 Anycubic 云端。", "Faça login para controlar.": "请登录后进行控制。", "Faça login para usar a câmera.": "请登录后使用摄像头。", "Finalizando operação de filamento...": "正在完成耗材操作...", "ID do arquivo na nuvem não informado.": "未提供云端文件 ID。", "Impressora já está imprimindo": "打印机正在打印中", "Impressora não encontrada nesta conta.": "此账号下未找到该打印机。", "Impressora offline": "打印机离线", "Impressora offline na Anycubic Cloud.": "打印机在 Anycubic 云端离线。", "Impressora offline na nuvem.": "打印机在云端离线。", "Impressão cancelada antes do início.": "打印在开始前已取消。", "Impressão pausada.": "打印已暂停。", "Impressão pendente cancelada.": "待处理打印已取消。", "Iniciando impressão": "正在开始打印", "Iniciar impressão deste arquivo": "开始打印此文件", "Limpando bocal": "正在清洁喷嘴", "Limpando resíduos": "正在清理残料", "Login Anycubic Cloud necessário": "需要登录 Anycubic 云端", "Movendo eixos": "正在移动轴", "Movendo filamento": "正在移动耗材", "Nenhum dado MQTT recebido ainda.": "尚未收到 MQTT 数据。", "Nenhum pendrive USB respondeu (verifique se há um USB conectado na impressora).": "未检测到 U 盘响应（请确认已插入打印机）。", "Nenhuma calibração selecionada.": "未选择任何校准项目。", "Nenhuma impressora selecionada.": "未选择打印机。", "Nenhuma impressão ativa encontrada nesta impressora.": "此打印机上未找到正在进行的打印。", "Nenhuma impressão ativa encontrada.": "未找到正在进行的打印。", "Nivelamento automático da mesa": "自动热床调平", "Nome do arquivo não informado.": "未提供文件名。", "Não foi possível abrir o vídeo.": "无法打开视频流。", "Não foi possível copiar a chave.": "无法复制密钥。", "Não foi possível iniciar a câmera.": "无法启动摄像头。", "Opções aplicadas ao iniciar impressão de um arquivo salvo": "启动已保存文件打印时应用的选项", "Origem de arquivo inválida.": "无效的文件来源。", "Origem de arquivos inválida.": "无效的文件来源。", "Pausar e retomar só funcionam quando a impressão já começou.": "只有在打印开始后才能暂停或恢复。", "Preparando impressão": "正在准备打印", "Pré-aquecendo": "正在预热", "Purgando bocal": "正在冲洗喷嘴", "Recarga automática": "自动续料", "Reinicie o OrcaSlicer para ativar a nova versão.": "请重启 OrcaSlicer 以启用新版本。", "Reservando espaço na nuvem": "正在预留云端空间", "Resfriando bocal": "正在冷却喷嘴", "Resfriando mesa": "正在冷却热床", "Retraindo filamento": "正在回抽耗材", "Secando filamento": "正在烘干耗材", "Sem resposta da impressora via MQTT. Verifique se ela está online e tente Atualizar.": "未收到打印机 MQTT 响应。请确认在线后点击刷新。", "Sem vídeo Agora. Feche a câmera no app do celular e tente novamente.": "无 Agora 视频画面。请在手机 App 关闭摄像头后重试。", "Sem vídeo. Verifique se a câmera não está aberta no celular.": "无视频画面。请确认手机端未打开摄像头。", "Sinalização encerrada.": "信令已关闭。", "Varredura de ressonância": "共振扫描", "Ver/Imprimir/Excluir arquivos da impressora, pendrive USB e Nuvem": "浏览/打印/删除打印机、U 盘和云端文件", "Verificando arquivo": "正在校验文件", "será ativado automaticamente na próxima impressão.": "将在下次打印时自动启用。", "Destaque 2D ao passar o mouse ativo para envios via OrcaSlicer": "已启用 OrcaSlicer 上传文件的 2D 悬停高亮", "Passe o mouse ou clique na peça na mesa": "悬停或点击热床上的模型", "Carregando peças da placa...": "正在加载热床模型...", "Consultando Anycubic Cloud e impressora...": "正在查询 Anycubic 云端与打印机...", "Nenhuma peça disponível para pular neste trabalho.": "当前任务没有可跳过的模型。", "Salvar preset personalizado": "保存自定义预设", "Nome do preset (ex.: PA-CF)": "预设名称（例如 PA-CF）", "Salvar preset": "保存预设", "Remover preset": "删除预设", "Compensação NTC 100K (hardware modificado)": "NTC 100K 补偿（改装硬件）", "Resistor em série (kΩ)": "串联电阻 (kΩ)", "Beta NTC (K)": "NTC Beta 值 (K)", "Aplicar": "应用", "Deixe 0 kΩ para ACE Pro original.": "原厂 ACE Pro 请保持为 0 kΩ。", "Compensação do termistor NTC salva.": "NTC 热敏电阻补偿已保存。", "Presets de secagem atualizados.": "烘干预设已更新。", "Duração (h)": "时长（小时）", "Duração da secagem em horas": "烘干时长（小时）", "Secagem contínua (ilimitada)": "持续烘干（不限时）", "Envia 1h e renova automaticamente a cada 30 min até você parar": "发送 1 小时并每 30 分钟自动续期，直到手动停止", "Nenhum preset salvo.": "暂无保存的预设。", "Salvar / substituir preset": "保存 / 替换预设", "Restaurar padrões": "恢复默认", "Presets padrão restaurados.": "已恢复默认预设。", "contínua": "持续", "Termistor NTC": "NTC 热敏电阻", "Configurar": "配置"}, "ru": {"Impressora": "Принтер", "Trocar": "Сменить", "Informações do dispositivo": "О устройстве", "Modelo": "Модель", "Uso total": "Наработка", "Sinal": "Сигнал", "Placa de impressão": "Пластина", "Bocal": "Сопло", "Arquivos salvos": "Файлы", "Impressora · USB · Nuvem": "Принтер · USB · Облако", "Ponte ativa": "Мост активен", "Copiar API": "Копир. API", "Tema": "Тема", "Claro": "Светлая", "Escuro": "Тёмная", "Idioma": "Язык", "Nuvem (2 GB)": "Облако (2 ГБ)", "Não salvar": "Не сохранять", "Salvar": "Сохранить", "Diagnóstico": "Диагностика", "Atualizar": "Обновить", "Câmera": "Камера", "Luz": "Свет", "Luz ON": "Свет ВКЛ", "Iniciar": "Старт", "Reconectar": "Переподкл.", "Parar": "Стоп", "Câmera desligada.": "Камера выключена.", "Ao vivo": "В эфире", "Erro": "Ошибка", "Ociosa": "Ожидание", "Imprimindo": "Печать", "Pausada": "Пауза", "Concluída": "Готово", "Tarefa de impressão": "Задание печати", "Nenhuma impressão ativa": "Нет активной печати", "Aguardando trabalho": "Ожидание задания", "Controles disponíveis durante impressão.": "Управление доступно во время печати.", "Camadas": "Слои", "Restante": "Осталось", "Término": "Окончание", "Filamento": "Филамент", "Pausar": "Пауза", "Retomar": "Продолжить", "Pular peças": "Пропустить детали", "Pular selecionadas": "Пропустить выбранные", "Pulada": "Пропущено", "Controle de impressão": "Управление печатью", "Mesa": "Стол", "Definir": "Задать", "Modo de Velocidade": "Скорость", "Silencioso": "Тихий", "Padrão": "Стандарт", "Esporte": "Спорт", "Ventoinha": "Обдув", "Assistência": "Помощь", "Detecção IA": "ИИ-контроль", "Calibração": "Калибровка", "Gestão de materiais": "Управление филаментом", "Mover Eixos": "Оси", "Extrusora": "Экструдер", "Disponível quando parada": "Доступно в простое", "Cancelar": "Отмена", "Fechar": "Закрыть", "PEI Texturizada": "Текстурированный PEI", "Low-Temp / Fria": "Холодный стол", "PEI Lisa / Transfer": "Гладкий PEI", "Configurações da mesa aquecida": "Настройки стола", "Configurações do bico": "Настройки сопла", "Selecionar impressora da conta": "Выбрать принтер", "Conectar conta Anycubic Cloud": "Войти в Anycubic Cloud", "Entrar": "Войти", "Desconectado": "Отключён", "Verificando conta...": "Проверка аккаунта...", "Aço endurecido": "Закалённая сталь", "Latão": "Латунь", "Em andamento": "В процессе", "Pronta para imprimir": "Готов к печати", "Assistência de impressão": "Помощь при печати", "Detecção de IA": "ИИ-контроль", "Detecção de espaguete": "Обнаружение спагетти", "Detecção de objetos estranhos": "Посторонние предметы", "Detecção de fim de filamento": "Датчик окончания филамента", "Detecção de entupimento": "Обнаружение засора", "Alimentação automática (ACE Pro)": "Автоподача (ACE Pro)", "Detecção de tensão da correia": "Натяжение ремня", "Calibração PID": "Калибровка PID", "Nivelamento da mesa": "Автоуровень стола", "Compensação de Ressonância": "Компенсация резонанса", "Calibração de Fluxo": "Калибровка потока", "Aplicar calibração no próximo envio": "Применить при следующей печати", "Iniciar Auto Leveling após trocar (desmarque se já está calibrada na máquina)": "Запустить автоуровень после смены (снимите, если уже откалибровано)", "Memória interna da impressora, USB e Nuvem Anycubic": "Внутренняя память, USB и облако Anycubic", "Pendrive (USB)": "USB-флешка", "Filtrar arquivos por nome...": "Фильтровать файлы по имени...", "Cores rápidas": "Быстрые цвета", "Cor personalizada": "Свой цвет", "Material": "Материал", "Visualização via nuvem sem interferir na impressão ativa.": "Облачное видео без влияния на печать.", "Transmissão ao vivo ativa.": "Прямая трансляция активна.", "Feche a câmera no app do celular e tente novamente.": "Закройте камеру в мобильном приложении и повторите.", "Carregando peças da impressão...": "Загрузка объектов печати...", "Nenhuma peça disponível para pular nesta impressão.": "Нет объектов для пропуска.", "Iniciar impressão": "Начать печать", "Pronto para imprimir:": "Готово к печати:", "Plugin atualizado!": "Плагин обновлён!", "O monitoramento inicia automaticamente com a impressora selecionada.": "Мониторинг запускается автоматически для выбранного принтера.", "Enviando...": "Отправка...", "Selecionar idioma": "Выбрать язык", "Carregando...": "Загрузка...", "Selecione uma impressora.": "Выберите принтер.", "Trocando impressora...": "Переключение принтера...", "Remover arquivo": "Удалить файл", "Sem impressora": "Нет принтера", "Falha no envio": "Ошибка отправки", "Ponte erro": "Ошибка моста", "Nenhuma peça identificada (ative Excluir objetos no OrcaSlicer).": "Объекты не найдены (включите Исключение объектов в OrcaSlicer).", "Info do dispositivo": "О устройстве", "PEI Lisa": "Гладкий PEI", "Placa Fria": "Холодный стол", "0.4mm Aço end.": "0.4мм Закал. сталь", "0.4mm Latão": "0.4мм Латунь", "Ponte offline": "Мост офлайн", "Ponte...": "Мост...", "Copiado!": "Скопировано!", "Verificando...": "Проверка...", "Reiniciar": "Перезапуск", "Desligada": "Выкл", "Conectando...": "Подключение...", "Aguardando": "Ожидание", "Pronta": "Готов", "Online": "Онлайн", "Offline": "Офлайн", "Pular peças na mesa": "Пропустить детали на столе", "Confirmar": "Подтвердить", "Limpar tudo": "Очистить всё", "4 canais": "4 канала", "Em uso": "Используется", "Na tarefa": "В задании", "Vazio": "Пусто", "Clique no filamento para selecionar": "Нажмите на филамент для выбора", "Editar": "Изменить", "Mover eixo": "Движение осей", "Extrusor": "Экструдер", "Pronto": "Готово", "Bloqueado na impressão": "Заблокировано при печати", "Modo de velocidade": "Режим скорости", "Calibração pré-impressão ativa para o próximo envio do OrcaSlicer.": "Предварительная калибровка активна для следующей отправки из OrcaSlicer.", "Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.": "Смена пластины в «О устройстве» автоматически включает автоуровень.", "Excluir": "Удалить", "Imprimir": "Печать", "Imprimir agora": "Печатать сейчас", "Pré-impressão:": "Перед печатью:", "Nivelamento": "Автоуровень", "Ressonância": "Резонанс", "Fluxo": "Поток", "Carregando arquivos...": "Загрузка файлов...", "Buscando arquivos... aguarde alguns segundos.": "Поиск файлов... подождите несколько секунд.", "Nenhum arquivo encontrado aqui.": "Файлы не найдены.", "Nenhum arquivo corresponde ao filtro.": "Нет файлов, соответствующих фильтру.", "Memória interna": "Внутренняя память", "Pendrive USB": "USB-флешка", "Nuvem Anycubic": "Облако Anycubic", "Home todos os eixos": "Домой все оси", "Home todos os eixos (X, Y e Z)": "Домой все оси (X, Y и Z)", "Home X e Y": "Домой X и Y", "Home Z": "Домой Z", "Mover Y+": "Двигать Y+", "Mover Y-": "Двигать Y-", "Mover X-": "Двигать X-", "Mover X+": "Двигать X+", "Subir Z": "Поднять Z", "Descer Z": "Опустить Z", "Movimento manual (Destravar motores)": "Ручное движение (Разблокировать моторы)", "Recuar filamento da extrusora": "Извлечь филамент", "Carregar / Extrudar canal selecionado": "Загрузить / выдавить выбранный канал", "Editar cor e material do filamento selecionado": "Изменить цвет и материал филамента", "Ligar/Desligar luz da câmera": "Вкл/Выкл свет камеры", "Tela cheia": "Полный экран", "Forçar atualização da Anycubic Cloud": "Принудительно обновить из Anycubic Cloud", "Atualizar status, filamentos e trabalho da nuvem agora": "Обновить статус, филаменты и задание", "Trocar impressora": "Сменить принтер", "Configurações da mesa aquecida / placa": "Настройки стола / пластины", "Configurações do bico (diâmetro e material)": "Настройки сопла (диаметр и материал)", "Ver e imprimir arquivos salvos na impressora, USB ou Nuvem": "Просмотр и печать файлов с принтера, USB или облака", "Copiar API Key da ponte local 127.0.0.1:5766": "Копировать API-ключ локального моста 127.0.0.1:5766", "Verificar atualizações do plugin no GitHub": "Проверить обновления плагина на GitHub", "Parar impressão": "Остановить печать", "Motores destravados para movimento manual.": "Моторы разблокированы для ручного перемещения.", "Extrudindo filamento no bico...": "Выдавливание филамента...", "Recuando filamento na extrusora...": "Извлечение филамента...", "Configurações salvas.": "Настройки сохранены.", "Solicitação enviada para a impressora.": "Запрос отправлен на принтер.", "Dados atualizados da Anycubic Cloud.": "Данные обновлены из Anycubic Cloud.", "Atualizando dados da Anycubic Cloud...": "Обновление данных Anycubic Cloud...", "Lista de peças atualizada.": "Список объектов обновлён.", "Selecione pelo menos uma peça para pular.": "Выберите хотя бы один объект для пропуска.", "A impressora está offline na nuvem.": "Принтер офлайн в облаке.", "A impressora está offline na Anycubic Cloud.": "Принтер офлайн в Anycubic Cloud.", "Movimentação bloqueada durante impressão ativa.": "Движение осей заблокировано во время печати.", "Destravamento bloqueado durante impressão ativa.": "Разблокировка моторов заблокирована во время печати.", "Controle de extrusor bloqueado durante impressão ativa.": "Управление экструдером заблокировано во время печати.", "Modo de velocidade só pode ser alterado durante uma impressão.": "Режим скорости можно менять только во время печати.", "Branco": "Белый", "Preto": "Чёрный", "Verde": "Зелёный", "Laranja": "Оранжевый", "Vermelho": "Красный", "Azul": "Синий", "Amarelo": "Жёлтый", "Dourado": "Золотой", "Cinza": "Серый", "Rosa": "Розовый", "Alvo": "Цель", "Aquecendo": "Нагрев", "Aquecendo bocal": "Нагрев сопла", "Aquecendo mesa": "Нагрев стола", "Nivelando mesa": "Выравнивание стола", "Pausando...": "Пауза...", "Retomando...": "Возобновление...", "Parando...": "Остановка...", "Falhou / Parada": "Ошибка / Остановлено", "Inativo": "Неактивно", "Sem sinal": "Нет сигнала", "Selecione uma impressora primeiro.": "Сначала выберите принтер.", "Dados inválidos.": "Неверные данные.", "Consulta já em andamento.": "Запрос уже выполняется.", "PID Calibration": "Калибровка PID", "Otimiza o controle de temperatura do bocal e da mesa para evitar flutuações.": "Оптимизирует контроль температуры сопла и стола для устранения колебаний.", "Resonance Compensation": "Компенсация резонанса", "Mede e compensa vibrações mecânicas (Input Shaper) para maior precisão e velocidade.": "Измеряет и компенсирует механические вибрации (Input Shaper) для большей точности и скорости.", "Auto Leveling": "Автовыравнивание", "LeviQ 3.0 mede e compensa desvios da placa de impressão. Ativado automaticamente ao trocar a placa.": "LeviQ 3.0 измеряет и компенсирует неровности стола. Включается автоматически при смене пластины.", "Active Noise Cancellation": "Активное шумоподавление", "Medição ativa de ruído dos motores para reduzir barulho durante a impressão.": "Активная калибровка шума двигателей для снижения шума во время печати.", "Configurações de Detecção IA": "Настройки ИИ-контроля", "Detecção de Espaguete": "Обнаружение спагетти", "Monitora falhas de extrusão via câmera durante a impressão.": "Отслеживает ошибки экструзии через камеру во время печати.", "Detecção de Objetos Estranhos": "Обнаружение посторонних предметов", "Verifica a mesa antes de iniciar a impressão.": "Проверяет стол перед началом печати.", "Alerta de ruptura de filamento": "Оповещение об обрыве филамента", "Alerta e pausa a impressão ao detectar fim ou ruptura de filamento, evitando impressão vazia.": "Предупреждает и приостанавливает печать при окончании или обрыве филамента.", "Alerta de entupimento de filamento": "Оповещение о засоре филамента", "Alerta e pausa a impressão ao detectar obstrução anormal do bocal, evitando impressão vazia.": "Предупреждает и приостанавливает печать при аномальном засоре сопла.", "Alimentação automática": "Автоподача (резерв)", "Quando o filamento acabar, troca automaticamente para outro slot do mesmo tipo e cor para continuar a impressão.": "Когда филамент заканчивается, автоматически переключается на другой слот с тем же материалом и цветом.", "Detecção de correia": "Контроль ремня", "Monitora o estado da correia e alerta ao detectar folga, deslizamento ou anomalias.": "Контролирует состояние ремня и предупреждает о провисании, проскальзывании или аномалиях.", "Câmera desligada. Clique em": "Камера выключена. Нажмите", "para abrir o vídeo ao vivo.": "чтобы открыть прямой эфир.", "Secadora": "Сушилка", "Controlar secadora ACE Pro": "Управление сушилкой ACE Pro", "Secadora ACE Pro": "Сушилка ACE Pro", "Unidade": "Блок", "Unidade ACE Pro": "Блок ACE Pro", "Temperatura (°C)": "Температура (°C)", "Temperatura de secagem": "Температура сушки", "Parar secagem": "Остановить сушку", "Iniciar secagem": "Начать сушку", "Comando de secagem rejeitado.": "Команда сушки отклонена.", "desligada": "выкл.", "secando": "сушка", "restam": "осталось", "Região": "Регион", "Região da nuvem": "Регион облака", "Região da nuvem alterada para China Mainland.": "Регион облака изменён на China Mainland.", "Região da nuvem alterada para Global.": "Регион облака изменён на Global.", "Cole o token RS256 (eyJ...) ou linha do log aqui...": "Вставьте токен RS256 (eyJ...) или строку журнала сюда...", "A impressora não conseguiu listar os arquivos internos.": "Принтеру не удалось получить список внутренних файлов.", "A impressão já está pausada.": "Печать уже приостановлена.", "A impressão não está pausada.": "Печать не приостановлена.", "A nuvem não retornou o ID da tarefa ativa.": "Облако не вернуло ID активного задания.", "A ponte local ainda está iniciando.": "Локальный мост ещё запускается.", "Abrindo câmera da impressora...": "Открытие камеры принтера...", "Abrindo câmera...": "Открытие камеры...", "Aguardando confirmação": "Ожидание подтверждения", "Ajustar velocidade da ventoinha (%)": "Настроить скорость вентилятора (%)", "Alimentando filamento": "Подача филамента", "Alternar idioma (Português / English)": "Переключить язык", "Ao selecionar uma placa diferente da última calibrada, o": "При выборе пластины, отличной от последней откалиброванной,", "Aquecendo mesa e bocal": "Нагрев стола и сопла", "Assistência de impressão enviada para a Kobra X.": "Настройки помощника печати отправлены на принтер.", "Baixando arquivo": "Загрузка файла", "Cabeçote da extrusora": "Головка экструдера", "Calibrando": "Калибровка", "Calibrando fluxo": "Калибровка потока", "Calibrando offset Z": "Калибровка смещения Z", "Calibração da impressora": "Калибровка принтера", "Calibração de fluxo": "Калибровка потока", "Calibração programada para a próxima impressão (impressora ocupada).": "Калибровка запланирована на следующую печать (принтер занят).", "Carregando impressoras...": "Загрузка принтеров...", "Clique para alternar entre Não salvar na nuvem (temporário, economiza cota 2 GB) e Salvar na nuvem": "Нажмите для переключения между Не сохранять в облако (экономия 2 ГБ) и Сохранять в облако", "Compensando eixo Z": "Компенсация оси Z", "Compensando vibração": "Компенсация вибрации", "Compensação de ressonância (Input Shaping)": "Компенсация резонанса (Input Shaping)", "Conectando à câmera...": "Подключение к камере...", "Conexão Agora encerrada.": "Соединение Agora закрыто.", "Conexão perdida. Clique em Reconectar.": "Соединение потеряно. Нажмите Переподключить.", "Configurações da placa": "Настройки пластины", "Conta Anycubic": "Аккаунт Anycubic", "Cor RGB inválida.": "Некорректный цвет RGB.", "Cortando filamento": "Обрезка филамента", "Câmera desligada. Clique em Iniciar para abrir o vídeo ao vivo.": "Камера выключена. Нажмите Старт для просмотра.", "Câmera indisponível.": "Камера недоступна.", "Define se os G-codes enviados ficam salvos na nuvem Anycubic (2 GB) ou se são apagados após uso": "Определяет, сохранять ли загруженные G-code в облаке Anycubic (2 ГБ) или удалять после печати", "Detectando objetos": "Обнаружение объектов", "Detecção de IA aplicada na Kobra X.": "Настройки ИИ-детекции применены к принтеру.", "Detecção de correia / perda de passo": "Контроль ремня / пропуска шагов", "Detecção de espaguete (IA)": "Детекция спагетти (ИИ)", "Detecção de objeto estranho na mesa": "Обнаружение посторонних предметов", "Diagnóstico MQTT (payloads brutos)": "Диагностика MQTT (сырые данные)", "Entrando no canal Agora...": "Подключение к каналу Agora...", "Enviando comando para iniciar impressão...": "Отправка команды запуска печати...", "Envio concluído": "Загрузка завершена", "Estabelecendo transmissão...": "Установка трансляции...", "Expondo camada": "Засветка слоя", "Falha de sinalização.": "Ошибка сигналинга.", "Fatiando": "Нарезка", "Faça login na Anycubic Cloud antes de iniciar uma impressão.": "Войдите в Anycubic Cloud перед запуском печати.", "Faça login na Anycubic Cloud primeiro.": "Сначала войдите в Anycubic Cloud.", "Faça login para controlar.": "Войдите для управления.", "Faça login para usar a câmera.": "Войдите для использования камеры.", "Finalizando operação de filamento...": "Завершение операции с филаментом...", "ID do arquivo na nuvem não informado.": "Не указан ID файла в облаке.", "Impressora já está imprimindo": "Принтер уже печатает", "Impressora não encontrada nesta conta.": "Принтер не найден в этом аккаунте.", "Impressora offline": "Принтер оффлайн", "Impressora offline na Anycubic Cloud.": "Принтер оффлайн в Anycubic Cloud.", "Impressora offline na nuvem.": "Принтер оффлайн в облаке.", "Impressão cancelada antes do início.": "Печать отменена до начала.", "Impressão pausada.": "Печать приостановлена.", "Impressão pendente cancelada.": "Ожидающая печать отменена.", "Iniciando impressão": "Запуск печати", "Iniciar impressão deste arquivo": "Начать печать этого файла", "Limpando bocal": "Очистка сопла", "Limpando resíduos": "Очистка остатков", "Login Anycubic Cloud necessário": "Требуется вход в Anycubic Cloud", "Movendo eixos": "Движение осей", "Movendo filamento": "Перемещение филамента", "Nenhum dado MQTT recebido ainda.": "Данные MQTT ещё не получены.", "Nenhum pendrive USB respondeu (verifique se há um USB conectado na impressora).": "USB-накопитель не ответил (проверьте подключение к принтеру).", "Nenhuma calibração selecionada.": "Калибровка не выбрана.", "Nenhuma impressora selecionada.": "Принтер не выбран.", "Nenhuma impressão ativa encontrada nesta impressora.": "На этом принтере нет активной печати.", "Nenhuma impressão ativa encontrada.": "Активная печать не найдена.", "Nivelamento automático da mesa": "Автовыравнивание стола", "Nome do arquivo não informado.": "Имя файла не указано.", "Não foi possível abrir o vídeo.": "Не удалось открыть видеопоток.", "Não foi possível copiar a chave.": "Не удалось скопировать ключ.", "Não foi possível iniciar a câmera.": "Не удалось запустить камеру.", "Opções aplicadas ao iniciar impressão de um arquivo salvo": "Параметры при запуске сохранённого файла", "Origem de arquivo inválida.": "Недопустимый источник файла.", "Origem de arquivos inválida.": "Недопустимый источник файлов.", "Pausar e retomar só funcionam quando a impressão já começou.": "Пауза и возобновление работают только после начала печати.", "Preparando impressão": "Подготовка печати", "Pré-aquecendo": "Преднагрев", "Purgando bocal": "Продувка сопла", "Recarga automática": "Автодозаправка", "Reinicie o OrcaSlicer para ativar a nova versão.": "Перезапустите OrcaSlicer для активации новой версии.", "Reservando espaço na nuvem": "Резервирование места в облаке", "Resfriando bocal": "Охлаждение сопла", "Resfriando mesa": "Охлаждение стола", "Retraindo filamento": "Ретракт филамента", "Secando filamento": "Сушка филамента", "Sem resposta da impressora via MQTT. Verifique se ela está online e tente Atualizar.": "Нет ответа MQTT от принтера. Проверьте, что он онлайн, и нажмите Обновить.", "Sem vídeo Agora. Feche a câmera no app do celular e tente novamente.": "Нет видео Agora. Закройте камеру в мобильном приложении и повторите.", "Sem vídeo. Verifique se a câmera não está aberta no celular.": "Нет видео. Убедитесь, что камера не открыта на телефоне.", "Sinalização encerrada.": "Сигналинг закрыт.", "Varredura de ressonância": "Сканирование резонанса", "Ver/Imprimir/Excluir arquivos da impressora, pendrive USB e Nuvem": "Просмотр/Печать/Удаление файлов принтера, USB и облака", "Verificando arquivo": "Проверка файла", "será ativado automaticamente na próxima impressão.": "будет автоматически включено при следующей печати.", "Destaque 2D ao passar o mouse ativo para envios via OrcaSlicer": "2D-подсветка при наведении активна для загрузок из OrcaSlicer", "Passe o mouse ou clique na peça na mesa": "Наведите или нажмите на деталь на столе", "Carregando peças da placa...": "Загрузка деталей со стола...", "Consultando Anycubic Cloud e impressora...": "Запрос к Anycubic Cloud и принтеру...", "Nenhuma peça disponível para pular neste trabalho.": "Нет деталей для пропуска в этом задании.", "Salvar preset personalizado": "Сохранить свой пресет", "Nome do preset (ex.: PA-CF)": "Название пресета (напр. PA-CF)", "Salvar preset": "Сохранить", "Remover preset": "Удалить пресет", "Compensação NTC 100K (hardware modificado)": "Компенсация NTC 100K (модифицированное железо)", "Resistor em série (kΩ)": "Последовательный резистор (кОм)", "Beta NTC (K)": "Beta NTC (K)", "Aplicar": "Применить", "Deixe 0 kΩ para ACE Pro original.": "Оставьте 0 кОм для штатного ACE Pro.", "Compensação do termistor NTC salva.": "Компенсация термистора NTC сохранена.", "Presets de secagem atualizados.": "Пресеты сушки обновлены.", "Duração (h)": "Длительность (ч)", "Duração da secagem em horas": "Длительность сушки в часах", "Secagem contínua (ilimitada)": "Непрерывная сушка (без лимита)", "Envia 1h e renova automaticamente a cada 30 min até você parar": "Отправляет 1 ч и автоматически продлевает каждые 30 мин до остановки", "Nenhum preset salvo.": "Нет сохранённых пресетов.", "Salvar / substituir preset": "Сохранить / заменить пресет", "Restaurar padrões": "Сбросить по умолчанию", "Presets padrão restaurados.": "Пресеты по умолчанию восстановлены.", "contínua": "непрер.", "Termistor NTC": "Термистор NTC", "Configurar": "Настроить"}, "ja": {"Impressora": "プリンター", "Trocar": "切替", "Informações do dispositivo": "デバイス情報", "Modelo": "モデル", "Uso total": "総使用量", "Sinal": "信号", "Placa de impressão": "ビルドプレート", "Bocal": "ノズル", "Arquivos salvos": "保存ファイル", "Impressora · USB · Nuvem": "本体 · USB · クラウド", "Ponte ativa": "ブリッジ有効", "Copiar API": "APIコピー", "Tema": "テーマ", "Claro": "ライト", "Escuro": "ダーク", "Idioma": "言語", "Nuvem (2 GB)": "クラウド (2 GB)", "Não salvar": "保存しない", "Salvar": "保存", "Diagnóstico": "診断", "Atualizar": "更新", "Câmera": "カメラ", "Luz": "ライト", "Luz ON": "ライトON", "Iniciar": "開始", "Reconectar": "再接続", "Parar": "停止", "Câmera desligada.": "カメラオフ。", "Ao vivo": "ライブ", "Erro": "エラー", "Ociosa": "待機中", "Imprimindo": "印刷中", "Pausada": "一時停止", "Concluída": "完了", "Tarefa de impressão": "印刷タスク", "Nenhuma impressão ativa": "アクティブな印刷なし", "Aguardando trabalho": "ジョブ待機中", "Controles disponíveis durante impressão.": "印刷中に操作可能です。", "Camadas": "レイヤー", "Restante": "残り時間", "Término": "終了予定", "Filamento": "フィラメント", "Pausar": "一時停止", "Retomar": "再開", "Pular peças": "オブジェクトスキップ", "Pular selecionadas": "選択をスキップ", "Pulada": "スキップ済", "Controle de impressão": "印刷コントロール", "Mesa": "ベッド", "Definir": "設定", "Modo de Velocidade": "速度モード", "Silencioso": "静音", "Padrão": "標準", "Esporte": "スポーツ", "Ventoinha": "ファン", "Assistência": "印刷アシスト", "Detecção IA": "AI検知", "Calibração": "キャリブレーション", "Gestão de materiais": "フィラメント管理", "Mover Eixos": "軸移動", "Extrusora": "エクストルーダー", "Disponível quando parada": "待機中のみ利用可能", "Cancelar": "キャンセル", "Fechar": "閉じる", "PEI Texturizada": "テクスチャPEI", "Low-Temp / Fria": "低温プレート", "PEI Lisa / Transfer": "スムースPEI", "Configurações da mesa aquecida": "ヒートベッド設定", "Configurações do bico": "ノズル設定", "Selecionar impressora da conta": "プリンターを選択", "Conectar conta Anycubic Cloud": "Anycubic Cloudに接続", "Entrar": "ログイン", "Desconectado": "未接続", "Verificando conta...": "アカウント確認中...", "Aço endurecido": "焼入れ鋼", "Latão": "真鍮", "Em andamento": "進行中", "Pronta para imprimir": "印刷準備完了", "Assistência de impressão": "印刷アシスト", "Detecção de IA": "AI検知", "Detecção de espaguete": "スパゲッティ検知", "Detecção de objetos estranhos": "異物検知", "Detecção de fim de filamento": "フィラメント切れ検知", "Detecção de entupimento": "ノズル詰まり検知", "Alimentação automática (ACE Pro)": "自動給紙 (ACE Pro)", "Detecção de tensão da correia": "ベルト張力検知", "Calibração PID": "PIDキャリブレーション", "Nivelamento da mesa": "ベッドレベリング", "Compensação de Ressonância": "共振補正", "Calibração de Fluxo": "フローキャリブレーション", "Aplicar calibração no próximo envio": "次回送信時にキャリブレーションを適用", "Iniciar Auto Leveling após trocar (desmarque se já está calibrada na máquina)": "交換後にオートレベリングを開始（校正済みの場合はオフ）", "Memória interna da impressora, USB e Nuvem Anycubic": "本体ストレージ・USB・Anycubicクラウド", "Pendrive (USB)": "USBメモリ", "Filtrar arquivos por nome...": "ファイル名で絞り込み...", "Cores rápidas": "クイックカラー", "Cor personalizada": "カスタムカラー", "Material": "素材", "Visualização via nuvem sem interferir na impressão ativa.": "印刷に影響せずクラウドライブ映像を表示。", "Transmissão ao vivo ativa.": "ライブ配信中。", "Feche a câmera no app do celular e tente novamente.": "スマホアプリのカメラを閉じて再試行してください。", "Carregando peças da impressão...": "印刷オブジェクトを読み込み中...", "Nenhuma peça disponível para pular nesta impressão.": "スキップ可能なオブジェクトはありません。", "Iniciar impressão": "印刷開始", "Pronto para imprimir:": "印刷準備完了:", "Plugin atualizado!": "プラグインが更新されました！", "O monitoramento inicia automaticamente com a impressora selecionada.": "選択したプリンターで監視が自動的に開始されます。", "Enviando...": "送信中...", "Selecionar idioma": "言語を選択", "Carregando...": "読み込み中...", "Selecione uma impressora.": "プリンターを選択してください。", "Trocando impressora...": "プリンターを切替中...", "Remover arquivo": "ファイルを削除", "Sem impressora": "プリンターなし", "Falha no envio": "送信失敗", "Ponte erro": "ブリッジエラー", "Nenhuma peça identificada (ative Excluir objetos no OrcaSlicer).": "オブジェクトが見つかりません（OrcaSlicerでオブジェクト除外を有効にしてください）。", "Info do dispositivo": "デバイス情報", "PEI Lisa": "スムースPEI", "Placa Fria": "低温プレート", "0.4mm Aço end.": "0.4mm 焼入れ鋼", "0.4mm Latão": "0.4mm 真鍮", "Ponte offline": "ブリッジオフライン", "Ponte...": "ブリッジ...", "Copiado!": "コピーしました！", "Verificando...": "確認中...", "Reiniciar": "再起動", "Desligada": "オフ", "Conectando...": "接続中...", "Aguardando": "待機中", "Pronta": "準備完了", "Online": "オンライン", "Offline": "オフライン", "Pular peças na mesa": "プレート上のオブジェクトをスキップ", "Confirmar": "確認", "Limpar tudo": "すべてクリア", "4 canais": "4 チャンネル", "Em uso": "使用中", "Na tarefa": "ジョブ内", "Vazio": "空", "Clique no filamento para selecionar": "フィラメントをクリックして選択", "Editar": "編集", "Mover eixo": "軸移動", "Extrusor": "エクストルーダー", "Pronto": "準備完了", "Bloqueado na impressão": "印刷中はロック", "Modo de velocidade": "速度モード", "Calibração pré-impressão ativa para o próximo envio do OrcaSlicer.": "次回のOrcaSlicer送信時に印刷前キャリブレーションが有効です。", "Trocar a placa em Info do dispositivo ativa o Auto Leveling automaticamente.": "デバイス情報でプレートを変更するとオートレベリングが自動で有効になります。", "Excluir": "削除", "Imprimir": "印刷", "Imprimir agora": "今すぐ印刷", "Pré-impressão:": "印刷前:", "Nivelamento": "レベリング", "Ressonância": "共振補正", "Fluxo": "フロー", "Carregando arquivos...": "ファイル読み込み中...", "Buscando arquivos... aguarde alguns segundos.": "ファイルを取得中...数秒お待ちください。", "Nenhum arquivo encontrado aqui.": "ファイルが見つかりません。", "Nenhum arquivo corresponde ao filtro.": "フィルターに一致するファイルがありません。", "Memória interna": "本体ストレージ", "Pendrive USB": "USBメモリ", "Nuvem Anycubic": "Anycubicクラウド", "Home todos os eixos": "全軸ホーム", "Home todos os eixos (X, Y e Z)": "全軸ホーム (X, Y, Z)", "Home X e Y": "X・Y軸ホーム", "Home Z": "Z軸ホーム", "Mover Y+": "Y+移動", "Mover Y-": "Y-移動", "Mover X-": "X-移動", "Mover X+": "X+移動", "Subir Z": "Z+移動", "Descer Z": "Z-移動", "Movimento manual (Destravar motores)": "手動移動（モーター解除）", "Recuar filamento da extrusora": "フィラメントを退避", "Carregar / Extrudar canal selecionado": "選択チャンネルをロード/押出", "Editar cor e material do filamento selecionado": "選択フィラメントの色と素材を編集", "Ligar/Desligar luz da câmera": "カメラライトのオン/オフ", "Tela cheia": "全画面", "Forçar atualização da Anycubic Cloud": "Anycubicクラウドから強制更新", "Atualizar status, filamentos e trabalho da nuvem agora": "ステータス・フィラメント・ジョブを今すぐ更新", "Trocar impressora": "プリンターを切替", "Configurações da mesa aquecida / placa": "ヒートベッド/プレート設定", "Configurações do bico (diâmetro e material)": "ノズル設定（径・素材）", "Ver e imprimir arquivos salvos na impressora, USB ou Nuvem": "本体・USB・クラウドの保存ファイルを表示・印刷", "Copiar API Key da ponte local 127.0.0.1:5766": "ローカルブリッジ 127.0.0.1:5766 のAPIキーをコピー", "Verificar atualizações do plugin no GitHub": "GitHubでプラグインの更新を確認", "Parar impressão": "印刷を停止", "Motores destravados para movimento manual.": "手動移動のためモーターを解除しました。", "Extrudindo filamento no bico...": "ノズルからフィラメントを押出中...", "Recuando filamento na extrusora...": "フィラメントを退避中...", "Configurações salvas.": "設定を保存しました。", "Solicitação enviada para a impressora.": "プリンターにリクエストを送信しました。", "Dados atualizados da Anycubic Cloud.": "Anycubicクラウドからデータを更新しました。", "Atualizando dados da Anycubic Cloud...": "Anycubicクラウドのデータを更新中...", "Lista de peças atualizada.": "オブジェクト一覧を更新しました。", "Selecione pelo menos uma peça para pular.": "スキップするオブジェクトを1つ以上選択してください。", "A impressora está offline na nuvem.": "プリンターはクラウド上でオフラインです。", "A impressora está offline na Anycubic Cloud.": "プリンターはAnycubic Cloud上でオフラインです。", "Movimentação bloqueada durante impressão ativa.": "印刷中は軸移動がロックされています。", "Destravamento bloqueado durante impressão ativa.": "印刷中はモーター解除がロックされています。", "Controle de extrusor bloqueado durante impressão ativa.": "印刷中はエクストルーダー操作がロックされています。", "Modo de velocidade só pode ser alterado durante uma impressão.": "速度モードは印刷中のみ変更できます。", "Branco": "白", "Preto": "黒", "Verde": "緑", "Laranja": "オレンジ", "Vermelho": "赤", "Azul": "青", "Amarelo": "黄", "Dourado": "ゴールド", "Cinza": "グレー", "Rosa": "ピンク", "Alvo": "目標", "Aquecendo": "加熱中", "Aquecendo bocal": "ノズル加熱中", "Aquecendo mesa": "ベッド加熱中", "Nivelando mesa": "ベッドレベリング中", "Pausando...": "一時停止中...", "Retomando...": "再開中...", "Parando...": "停止中...", "Falhou / Parada": "失敗 / 停止", "Inativo": "非アクティブ", "Sem sinal": "信号なし", "Selecione uma impressora primeiro.": "先にプリンターを選択してください。", "Dados inválidos.": "無効なデータです。", "Consulta já em andamento.": "クエリは既に実行中です。", "PID Calibration": "PIDキャリブレーション", "Otimiza o controle de temperatura do bocal e da mesa para evitar flutuações.": "ノズルとベッドの温度制御を最適化し、温度変動を防ぎます。", "Resonance Compensation": "共振補正", "Mede e compensa vibrações mecânicas (Input Shaper) para maior precisão e velocidade.": "機械的振動（インプットシェーパー）を測定・補正し、精度と速度を向上させます。", "Auto Leveling": "オートレベリング", "LeviQ 3.0 mede e compensa desvios da placa de impressão. Ativado automaticamente ao trocar a placa.": "LeviQ 3.0 がビルドプレートの傾きを測定・補正します。プレート変更時に自動で有効になります。", "Active Noise Cancellation": "アクティブノイズキャンセリング", "Medição ativa de ruído dos motores para reduzir barulho durante a impressão.": "モーターノイズを能動的に測定・補正し、印刷中の動作音を低減します。", "Configurações de Detecção IA": "AI検知設定", "Detecção de Espaguete": "スパゲッティ検知", "Monitora falhas de extrusão via câmera durante a impressão.": "印刷中にカメラで押出不良を監視します。", "Detecção de Objetos Estranhos": "異物検知", "Verifica a mesa antes de iniciar a impressão.": "印刷開始前にビルドプレートを確認します。", "Alerta de ruptura de filamento": "フィラメント切れアラート", "Alerta e pausa a impressão ao detectar fim ou ruptura de filamento, evitando impressão vazia.": "フィラメント切れや断線を検知すると通知して一時停止し、空印刷を防ぎます。", "Alerta de entupimento de filamento": "ノズル詰まりアラート", "Alerta e pausa a impressão ao detectar obstrução anormal do bocal, evitando impressão vazia.": "ノズルの異常な詰まりを検知すると通知して一時停止し、空印刷を防ぎます。", "Alimentação automática": "自動給紙バックアップ", "Quando o filamento acabar, troca automaticamente para outro slot do mesmo tipo e cor para continuar a impressão.": "フィラメントが切れると、同じ素材・色の別スロットへ自動で切り替えて印刷を継続します。", "Detecção de correia": "ベルト検知", "Monitora o estado da correia e alerta ao detectar folga, deslizamento ou anomalias.": "ベルトの状態を監視し、緩みや滑り、異常を検知すると通知します。", "Câmera desligada. Clique em": "カメラはオフです。", "para abrir o vídeo ao vivo.": "をクリックしてライブ映像を開きます。", "Secadora": "乾燥機", "Controlar secadora ACE Pro": "ACE Pro 乾燥を制御", "Secadora ACE Pro": "ACE Pro 乾燥機", "Unidade": "ユニット", "Unidade ACE Pro": "ACE Pro ユニット", "Temperatura (°C)": "温度 (°C)", "Temperatura de secagem": "乾燥温度", "Parar secagem": "乾燥を停止", "Iniciar secagem": "乾燥を開始", "Comando de secagem rejeitado.": "乾燥コマンドが拒否されました。", "desligada": "オフ", "secando": "乾燥中", "restam": "残り", "Região": "地域", "Região da nuvem": "クラウド地域", "Região da nuvem alterada para China Mainland.": "クラウド地域を中国本土に変更しました。", "Região da nuvem alterada para Global.": "クラウド地域をグローバルに変更しました。", "Cole o token RS256 (eyJ...) ou linha do log aqui...": "RS256トークン (eyJ...) またはログ行をここに貼り付け...", "A impressora não conseguiu listar os arquivos internos.": "プリンターが内部ファイルを一覧表示できませんでした。", "A impressão já está pausada.": "印刷はすでに一時停止中です。", "A impressão não está pausada.": "印刷は一時停止されていません。", "A nuvem não retornou o ID da tarefa ativa.": "クラウドからアクティブなジョブ ID が返されませんでした。", "A ponte local ainda está iniciando.": "ローカルブリッジはまだ起動中です。", "Abrindo câmera da impressora...": "プリンターのカメラを開いています...", "Abrindo câmera...": "カメラを開いています...", "Aguardando confirmação": "確認待ち", "Ajustar velocidade da ventoinha (%)": "ファン速度を調整 (%)", "Alimentando filamento": "フィラメントを供給中", "Alternar idioma (Português / English)": "言語を切り替え", "Ao selecionar uma placa diferente da última calibrada, o": "前回キャリブレーションと異なるプレートを選択すると、", "Aquecendo mesa e bocal": "ベッドとノズルを加熱中", "Assistência de impressão enviada para a Kobra X.": "印刷アシスト設定をプリンターに送信しました。", "Baixando arquivo": "ファイルをダウンロード中", "Cabeçote da extrusora": "エクストルーダーヘッド", "Calibrando": "キャリブレーション中", "Calibrando fluxo": "流量をキャリブレーション中", "Calibrando offset Z": "Z オフセットをキャリブレーション中", "Calibração da impressora": "プリンターキャリブレーション", "Calibração de fluxo": "流量キャリブレーション", "Calibração programada para a próxima impressão (impressora ocupada).": "次回の印刷時にキャリブレーションを予約しました（プリンター使用中）。", "Carregando impressoras...": "プリンターを読み込み中...", "Clique para alternar entre Não salvar na nuvem (temporário, economiza cota 2 GB) e Salvar na nuvem": "クリックしてクラウドに保存しない（一時・2 GB節約）と保存するを切り替え", "Compensando eixo Z": "Z 軸補正中", "Compensando vibração": "振動補正中", "Compensação de ressonância (Input Shaping)": "共振補正 (Input Shaping)", "Conectando à câmera...": "カメラに接続中...", "Conexão Agora encerrada.": "Agora 接続を終了しました。", "Conexão perdida. Clique em Reconectar.": "接続が切れました。「再接続」をクリックしてください。", "Configurações da placa": "ビルドプレート設定", "Conta Anycubic": "Anycubic アカウント", "Cor RGB inválida.": "無効な RGB カラーです。", "Cortando filamento": "フィラメントをカット中", "Câmera desligada. Clique em Iniciar para abrir o vídeo ao vivo.": "カメラはオフです。「開始」をクリックしてライブ映像を表示します。", "Câmera indisponível.": "カメラは利用できません。", "Define se os G-codes enviados ficam salvos na nuvem Anycubic (2 GB) ou se são apagados após uso": "アップロードした G-code を Anycubic Cloud（2 GB）に保存するか印刷後に削除するか選択", "Detectando objetos": "オブジェクトを検出中", "Detecção de IA aplicada na Kobra X.": "AI 検出設定をプリンターに適用しました。", "Detecção de correia / perda de passo": "ベルト / 脱調検出", "Detecção de espaguete (IA)": "スパゲッティ検出 (AI)", "Detecção de objeto estranho na mesa": "ベッド異物検出", "Diagnóstico MQTT (payloads brutos)": "MQTT 診断（生ペイロード）", "Entrando no canal Agora...": "Agora チャンネルに参加中...", "Enviando comando para iniciar impressão...": "印刷開始コマンドを送信中...", "Envio concluído": "アップロード完了", "Estabelecendo transmissão...": "ストリームを確立中...", "Expondo camada": "レイヤー露光中", "Falha de sinalização.": "シグナリングに失敗しました。", "Fatiando": "スライス中", "Faça login na Anycubic Cloud antes de iniciar uma impressão.": "印刷を開始する前に Anycubic Cloud にサインインしてください。", "Faça login na Anycubic Cloud primeiro.": "最初に Anycubic Cloud にサインインしてください。", "Faça login para controlar.": "操作するにはサインインしてください。", "Faça login para usar a câmera.": "カメラを使うにはサインインしてください。", "Finalizando operação de filamento...": "フィラメント操作を終了中...", "ID do arquivo na nuvem não informado.": "クラウドファイル ID が指定されていません。", "Impressora já está imprimindo": "プリンターはすでに印刷中です", "Impressora não encontrada nesta conta.": "このアカウントにプリンターが見つかりません。", "Impressora offline": "プリンターはオフラインです", "Impressora offline na Anycubic Cloud.": "Anycubic Cloud 上でプリンターがオフラインです。", "Impressora offline na nuvem.": "クラウド上でプリンターがオフラインです。", "Impressão cancelada antes do início.": "開始前に印刷がキャンセルされました。", "Impressão pausada.": "印刷を一時停止しました。", "Impressão pendente cancelada.": "保留中の印刷をキャンセルしました。", "Iniciando impressão": "印刷を開始中", "Iniciar impressão deste arquivo": "このファイルの印刷を開始", "Limpando bocal": "ノズルをクリーニング中", "Limpando resíduos": "残渣を清掃中", "Login Anycubic Cloud necessário": "Anycubic Cloud ログインが必要です", "Movendo eixos": "軸を移動中", "Movendo filamento": "フィラメントを移動中", "Nenhum dado MQTT recebido ainda.": "MQTT データはまだ受信されていません。", "Nenhum pendrive USB respondeu (verifique se há um USB conectado na impressora).": "USB ドライブが応答しません（プリンターに接続されているか確認してください）。", "Nenhuma calibração selecionada.": "キャリブレーションが選択されていません。", "Nenhuma impressora selecionada.": "プリンターが選択されていません。", "Nenhuma impressão ativa encontrada nesta impressora.": "このプリンターにアクティブな印刷はありません。", "Nenhuma impressão ativa encontrada.": "アクティブな印刷が見つかりません。", "Nivelamento automático da mesa": "自動ベッドレベリング", "Nome do arquivo não informado.": "ファイル名が指定されていません。", "Não foi possível abrir o vídeo.": "ビデオストリームを開けませんでした。", "Não foi possível copiar a chave.": "キーをコピーできませんでした。", "Não foi possível iniciar a câmera.": "カメラを起動できませんでした。", "Opções aplicadas ao iniciar impressão de um arquivo salvo": "保存済みファイルの印刷開始時に適用されるオプション", "Origem de arquivo inválida.": "無効なファイルソースです。", "Origem de arquivos inválida.": "無効なファイルソースです。", "Pausar e retomar só funcionam quando a impressão já começou.": "一時停止と再開は印刷開始後にのみ使用できます。", "Preparando impressão": "印刷を準備中", "Pré-aquecendo": "予熱中", "Purgando bocal": "ノズルをパージ中", "Recarga automática": "自動リロード", "Reinicie o OrcaSlicer para ativar a nova versão.": "新バージョンを有効にするため OrcaSlicer を再起動してください。", "Reservando espaço na nuvem": "クラウド容量を確保中", "Resfriando bocal": "ノズルを冷却中", "Resfriando mesa": "ベッドを冷却中", "Retraindo filamento": "フィラメントをリトラクト中", "Secando filamento": "フィラメントを乾燥中", "Sem resposta da impressora via MQTT. Verifique se ela está online e tente Atualizar.": "プリンターから MQTT 応答がありません。オンラインか確認して更新してください。", "Sem vídeo Agora. Feche a câmera no app do celular e tente novamente.": "Agora 映像がありません。スマホアプリのカメラを閉じて再試行してください。", "Sem vídeo. Verifique se a câmera não está aberta no celular.": "映像がありません。スマホでカメラが開かれていないか確認してください。", "Sinalização encerrada.": "シグナリングが終了しました。", "Varredura de ressonância": "共振スキャン", "Ver/Imprimir/Excluir arquivos da impressora, pendrive USB e Nuvem": "プリンター・USB・クラウドのファイルを表示/印刷/削除", "Verificando arquivo": "ファイルを確認中", "será ativado automaticamente na próxima impressão.": "次回の印刷時に自動的に有効になります。", "Destaque 2D ao passar o mouse ativo para envios via OrcaSlicer": "OrcaSlicer アップロード時の 2D ホバー強調表示が有効です", "Passe o mouse ou clique na peça na mesa": "プレート上のパーツにホバーまたはクリック", "Carregando peças da placa...": "プレート上のオブジェクトを読み込み中...", "Consultando Anycubic Cloud e impressora...": "Anycubic Cloud とプリンターに照会中...", "Nenhuma peça disponível para pular neste trabalho.": "このジョブでスキップできるオブジェクトはありません。", "Salvar preset personalizado": "カスタムプリセットを保存", "Nome do preset (ex.: PA-CF)": "プリセット名（例: PA-CF）", "Salvar preset": "保存", "Remover preset": "プリセットを削除", "Compensação NTC 100K (hardware modificado)": "NTC 100K 補正（改造ハードウェア）", "Resistor em série (kΩ)": "直列抵抗 (kΩ)", "Beta NTC (K)": "NTC Beta値 (K)", "Aplicar": "適用", "Deixe 0 kΩ para ACE Pro original.": "純正 ACE Pro の場合は 0 kΩ のままにしてください。", "Compensação do termistor NTC salva.": "NTC サーミスタ補正を保存しました。", "Presets de secagem atualizados.": "乾燥プリセットを更新しました。", "Duração (h)": "時間（時間）", "Duração da secagem em horas": "乾燥時間（時間）", "Secagem contínua (ilimitada)": "連続乾燥（無制限）", "Envia 1h e renova automaticamente a cada 30 min até você parar": "1時間を送信し、停止するまで30分ごとに自動延長します", "Nenhum preset salvo.": "保存されたプリセットはありません。", "Salvar / substituir preset": "プリセットを保存 / 置換", "Restaurar padrões": "デフォルトに戻す", "Presets padrão restaurados.": "デフォルトプリセットを復元しました。", "contínua": "連続", "Termistor NTC": "NTC サーミスタ", "Configurar": "設定"}};
 
   var I18N_DYN_EXTRA = {
     es: { stop: "Detener '$1' ahora? La impresión se cancelará definitivamente.", pause: "¿Pausar '$1'?", resume: "¿Reanudar '$1'?", plate: "$1 pieza(s) en la cama · $2 omitida(s)", skip: "¿Omitir $1 pieza(s) seleccionada(s)? Esto no se puede deshacer en esta impresión.", camErr: "Error de cámara ($1): ", target: "Objetivo ", channels: "$1 canales", editCh: "Editar Canal $1", editFil: "Editar Filamento — Canal $1", ch: "Canal $1", chActive: "Canal $1 (activo en boquilla)", chEmpty: "Canal $1: vacío (clic para seleccionar)", agoS: "hace $1s", agoM: "hace $1m", agoH: "hace $1h", localCloud: "$1 local · $2 nube", files: "$1 archivo(s)", dryerOff: "Secadora ACE Pro $1: apagada", dryerOn: "Secadora ACE Pro $1: secando $2", inside: " · interior $1", leftMin: " · quedan $1 min", estMin: "Tiempo estimado $1 min", estMins: "Tiempo estimado $1 minutos", fanSet: "Ventilador ajustado al $1%.", skipped: "Pieza(s) omitida(s): $1" },
@@ -14243,6 +14852,36 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
     if (_t0 && lang) {
     var _dynRules = [
+      [/^\\(máx\\. (\\d+)°C\\)$/, {
+        en: "(max. $1°C)",
+        es: "(máx. $1°C)",
+        de: "(max. $1°C)",
+        fr: "(max. $1°C)",
+        it: "(max. $1°C)",
+        zh: "（最高 $1°C）",
+        ru: "(макс. $1°C)",
+        ja: "（最大 $1°C）"
+      }],
+      [/^Secadora ACE Pro (\\d+) iniciada \\((\\d+)°C, contínua\\)\\.$/, {
+        en: "ACE Pro $1 dryer started ($2°C, continuous).",
+        es: "Secador ACE Pro $1 iniciado ($2°C, continuo).",
+        de: "ACE Pro $1 Trockner gestartet ($2°C, dauerhaft).",
+        fr: "Séchoir ACE Pro $1 démarré ($2°C, continu).",
+        it: "Essiccatore ACE Pro $1 avviato ($2°C, continua).",
+        zh: "ACE Pro $1 烘干已启动（$2°C，持续）。",
+        ru: "Сушилка ACE Pro $1 запущена ($2°C, непрерывно).",
+        ja: "ACE Pro $1 乾燥を開始しました（$2°C、連続）。"
+      }],
+      [/^Secadora ACE Pro (\\d+) iniciada \\((\\d+)°C, (\\d+(?:\\.\\d+)?h)\\)\\.$/, {
+        en: "ACE Pro $1 dryer started ($2°C, $3).",
+        es: "Secador ACE Pro $1 iniciado ($2°C, $3).",
+        de: "ACE Pro $1 Trockner gestartet ($2°C, $3).",
+        fr: "Séchoir ACE Pro $1 démarré ($2°C, $3).",
+        it: "Essiccatore ACE Pro $1 avviato ($2°C, $3).",
+        zh: "ACE Pro $1 烘干已启动（$2°C，$3）。",
+        ru: "Сушилка ACE Pro $1 запущена ($2°C, $3).",
+        ja: "ACE Pro $1 乾燥を開始しました（$2°C、$3）。"
+      }],
       [/^Secadora ACE Pro (\\d+) iniciada \\((\\d+)°C, (\\d+) min\\)\\.$/, {
         en: "ACE Pro $1 dryer started ($2°C, $3 min).",
         es: "Secador ACE Pro $1 iniciado ($2°C, $3 min).",
@@ -14938,6 +15577,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     if (I18N_EN[trimmed]) return pt.replace(trimmed, I18N_EN[trimmed]);
     var out = trimmed;
     out = out.replace(/^Alvo\\s+/, "Target ");
+    out = out.replace(/^\\(máx\\.\\s+(\\d+)°C\\)$/, "(max. $1°C)");
     out = out.replace(/Aço\\s+end\\.?/gi, "Hardened Steel");
     out = out.replace(/Aço\\s+Inox/gi, "Stainless Steel");
     out = out.replace(/Latão/gi, "Brass");
@@ -15269,7 +15909,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       });
     };
   }
-  ["slotModal", "diagModal", "assistModal", "aiModal", "calibModal", "plateModal", "nozzleModal", "filesModal"].forEach(function (id) {
+  ["slotModal", "diagModal", "assistModal", "aiModal", "calibModal", "plateModal", "nozzleModal", "filesModal", "skipObjectsModal", "aceDryModal", "aceNtcModal"].forEach(function (id) {
     $(id).onclick = function (e) { if (e.target === $(id)) closeModal(id); };
   });
   document.addEventListener("keydown", function (e) {
@@ -16753,6 +17393,20 @@ _price_jobs = {}
 _price_guard = threading.RLock()
 
 
+def _emit_pricing_event(payload):
+    if _active_page_ref:
+        try:
+            _active_page_ref.post_message(payload)
+        except Exception:
+            pass
+    bridge_obj = globals().get('BRIDGE')
+    if bridge_obj is not None:
+        try:
+            bridge_obj.push_device_event(payload)
+        except Exception:
+            pass
+
+
 def _price_scan(idx, path, token):
     try:
         with open(path,'rb') as stream:
@@ -16766,11 +17420,7 @@ def _price_scan(idx, path, token):
         if plate:
             plate['slicedAt'] = str(time.time_ns())
             _price_cache[idx] = plate
-    if _active_page_ref:
-        try:
-            _active_page_ref.post_message({'type':'pricing','event':'slice','session':_price_session})
-        except Exception:
-            pass
+    _emit_pricing_event({'type':'pricing','event':'slice','session':_price_session})
 
 _price_slicing = None
 _price_generation = 0
@@ -16825,8 +17475,7 @@ def price_event(event, ctx):
         return
     else:
         return
-    if _active_page_ref:
-        _active_page_ref.post_message({'type':'pricing','event':'slice','session':_price_session,'generation':_price_generation})
+    _emit_pricing_event({'type':'pricing','event':'slice','session':_price_session,'generation':_price_generation})
 
 
 def price_plate(idx, raw):
@@ -16929,6 +17578,402 @@ _PRICE_I18N = 'var priceLabels={"en": {"Precificação": "Pricing", "Voltar": "B
 # END GENERATED PRICING
 
 
+def _wb_poll_background():
+    """Shared lightweight background tick for Anycubic Cloud tab and Device tab."""
+    global _auto_update_started
+    if not _auto_update_started:
+        _auto_update_started = True
+        try:
+            check_for_updates_async(manual=False, delay=2.0, on_done=lambda: _active_page_ref._post_status() if _active_page_ref is not None else None)
+        except Exception:
+            pass
+    if WATCH_BACKGROUND:
+        try:
+            ensure_watch_thread()
+        except Exception:
+            pass
+    refresh_printer()
+    refresh_project()
+
+
+class _DevicePageShim:
+    """Minimal page-compatible target that delivers async events to the Device tab bridge."""
+
+    def post_message(self, payload):
+        BRIDGE.push_device_event(payload)
+
+    def _post_status(self):
+        BRIDGE.push_device_event(build_status())
+
+    def _open_start_print_window(self, pending):
+        _show_start_print_dialog(pending, page=_active_page_ref or self)
+
+    def _wb_command_async(self, kind, data):
+        _run_wb_command_async(self, kind, data)
+
+    def _webcam_async(self):
+        _run_webcam_async(self)
+
+    def _webcam_stop_async(self):
+        _run_webcam_stop_async(self)
+
+    def _list_printers_async(self):
+        _run_list_printers_async(self)
+
+    def _pick_printer_async(self, printer_id):
+        _run_pick_printer_async(self, printer_id)
+
+    def _control_async(self, action):
+        _run_control_async(self, action)
+
+
+_DEVICE_PAGE_SHIM = _DevicePageShim()
+
+
+def _dispatch_device_tab_message(data):
+    _dispatch_wb_page_message(_DEVICE_PAGE_SHIM, data, allow_pricing=True)
+
+
+def _run_wb_command_async(page, kind, data):
+    def worker():
+        try:
+            if kind == "wb_refresh_all":
+                is_silent = bool(data.get("silent"))
+                reason = str(data.get("reason") or ("auto" if is_silent else "manual"))
+                ok, msg = wb_refresh_snapshot(silent=is_silent, reason=reason)
+            elif kind == "wb_move_axis":
+                ok, msg = wb_move_axis(data.get("axis", 4), data.get("move_type", 2), data.get("distance", 0))
+            elif kind == "wb_unlock_motors":
+                ok, msg = wb_unlock_motors()
+            elif kind == "wb_set_temp":
+                ok, msg = wb_set_temperature(data.get("nozzle"), data.get("bed"))
+            elif kind == "wb_set_fan":
+                ok, msg = wb_set_fan(data.get("pct", 0))
+            elif kind == "wb_set_speed":
+                ok, msg = wb_set_speed_mode(data.get("mode", 2))
+            elif kind == "wb_set_light":
+                ok, msg = wb_set_light(bool(data.get("on")))
+            elif kind == "wb_extruder":
+                ok, msg = wb_extruder(data.get("action"), data.get("slot", 0))
+            elif kind == "wb_set_slot":
+                ok, msg = wb_set_slot(data.get("slot", 0), data.get("rgb"), data.get("material", "PLA"))
+            elif kind == "wb_set_drying":
+                ok, msg = wb_set_drying(
+                    data.get("box_index", 0),
+                    data.get("active", True),
+                    data.get("temp", 45),
+                    data.get("duration", 240),
+                    unlimited=bool(data.get("unlimited", False)),
+                )
+            elif kind == "wb_set_print_prefs":
+                ok, msg = wb_set_print_prefs(data)
+            elif kind == "wb_list_files":
+                ok, msg = wb_list_files(data.get("source", "local"))
+            elif kind == "wb_print_saved_file":
+                ok, msg = wb_print_saved_file(
+                    data.get("source", "local"),
+                    filename=data.get("filename", ""),
+                    file_id=data.get("file_id"),
+                    filepath=data.get("filepath", ""),
+                    options=data.get("options"),
+                )
+            elif kind == "wb_delete_saved_file":
+                ok, msg = wb_delete_saved_file(
+                    data.get("source", "local"),
+                    filename=data.get("filename", ""),
+                    file_id=data.get("file_id"),
+                    filepath=data.get("filepath", ""),
+                )
+            elif kind == "wb_query_skip_objects":
+                ok, msg = wb_query_skip_objects()
+            elif kind == "wb_skip_objects":
+                ok, msg = wb_skip_objects(data.get("parts") or [])
+            else:
+                ok, msg = False, "Comando desconhecido."
+        except Exception as exc:
+            ok, msg = False, "Erro no comando: %s" % exc
+        is_silent_refresh = (kind == "wb_refresh_all" and bool(data.get("silent")))
+        if ((not ok and not is_silent_refresh) or (ok and not is_silent_refresh and msg and kind not in ("wb_move_axis", "wb_set_fan", "wb_set_light", "wb_list_files", "wb_query_skip_objects"))):
+            STATE.set_notice(msg, error=not ok)
+        try:
+            page._post_status()
+        except Exception:
+            pass
+        if ok and kind in ("wb_extruder", "wb_set_temp", "wb_set_slot", "wb_set_drying"):
+            time.sleep(1.5)
+            if kind == "wb_set_drying":
+                wb_refresh_snapshot(silent=True, reason="dry")
+            else:
+                refresh_printer(force=True)
+            try:
+                page._post_status()
+            except Exception:
+                pass
+
+    threading.Thread(target=worker, name="anycubic-wb-cmd", daemon=True).start()
+
+
+def _run_webcam_async(page):
+    def worker():
+        try:
+            ok, message, config = webcam_start(page)
+        except Exception as exc:
+            ok, message, config = False, "Camera failed: %s" % exc, None
+        if ok and config:
+            try:
+                payload = {
+                    "type": "webcam",
+                    "state": "ready",
+                    "mode": config.get("mode", "kvs"),
+                    "first_frame_timeout": config.get(
+                        "first_frame_timeout",
+                        int(CAMERA_FIRST_FRAME_TIMEOUT * 1000)),
+                    "message": message,
+                }
+                if payload["mode"] == "kvs":
+                    payload["wss_url"] = config["wss_url"]
+                    payload["ice_servers"] = config["ice_servers"]
+                    payload["expires_in"] = config["expires_in"]
+                page.post_message(payload)
+            except Exception:
+                pass
+        else:
+            STATE.set_notice(message, error=True)
+            try:
+                page.post_message({
+                    "type": "webcam",
+                    "state": "error",
+                    "error": message,
+                })
+            except Exception:
+                pass
+        try:
+            page._post_status()
+        except Exception:
+            pass
+
+    threading.Thread(target=worker, name="anycubic-webcam", daemon=True).start()
+
+
+def _run_webcam_stop_async(page):
+    def worker():
+        try:
+            webcam_stop()
+        except Exception:
+            pass
+        try:
+            page._post_status()
+        except Exception:
+            pass
+
+    threading.Thread(target=worker, name="anycubic-webcam-stop", daemon=True).start()
+
+
+def _run_list_printers_async(page):
+    def worker():
+        try:
+            items = list_printers()
+            page.post_message({"type": "printers", "items": items})
+        except Exception as exc:
+            page.post_message({"type": "printers", "items": [],
+                               "error": "Could not load printers: %s" % exc})
+
+    threading.Thread(target=worker, name="anycubic-printers", daemon=True).start()
+
+
+def _run_pick_printer_async(page, printer_id):
+    def worker():
+        with STATE.lock:
+            prev_id = (STATE.printer or {}).get("id")
+            cam_was_on = STATE.camera_state in ("starting", "connecting", "viewing", "live")
+        switched_device = (prev_id is None) or (str(prev_id) != str(printer_id))
+        if cam_was_on or switched_device:
+            try:
+                webcam_stop()
+            except Exception:
+                pass
+            try:
+                page.post_message({"type": "webcam", "state": "idle"})
+            except Exception:
+                pass
+        if switched_device:
+            try:
+                stop_monitoring()
+            except Exception:
+                pass
+        try:
+            printer = select_printer_by_id(printer_id)
+        except Exception as exc:
+            page.post_message({"type": "printers", "items": [],
+                               "error": "Could not load printers: %s" % exc})
+            return
+        if printer is None:
+            page.post_message({"type": "printers", "items": [],
+                               "error": "That printer is no longer on this account."})
+            return
+        name = printer.get("name") or "printer"
+        ok, message = start_monitoring_for_selection()
+        STATE.set_notice("Selected %s. %s" % (name, message), error=not ok)
+        page.post_message({"type": "printers", "items": [], "closed": True})
+        page._post_status()
+        if cam_was_on and ok and printer.get("device_status") == 1:
+            page._webcam_async()
+
+    threading.Thread(target=worker, name="anycubic-pick", daemon=True).start()
+
+
+def _run_control_async(page, action):
+    def worker():
+        try:
+            ok, message = control_print(action, confirmed=True)
+        except Exception as exc:
+            ok = False
+            message = "%s failed: %s" % (CONTROL_VERBS.get(action, "Control"), exc)
+        STATE.set_notice(message, error=not ok)
+        try:
+            page.post_message(build_status())
+        except Exception:
+            pass
+
+    threading.Thread(target=worker, name="anycubic-control", daemon=True).start()
+
+
+def _dispatch_wb_page_message(page, data, allow_pricing=True):
+    kind = data.get("type")
+    if kind == "pricing" and allow_pricing:
+        try:
+            price_dispatch(page, data)
+        except Exception:
+            page.post_message({"type": "pricing", "request": data.get("request"), "error": "StorageError"})
+        return
+    if kind == "wb_open_start_dialog":
+        pending = STATE.get_pending_print()
+        if pending is not None:
+            page._open_start_print_window(pending)
+        return
+    if kind == "wb_cancel_pending_print":
+        STATE.clear_pending_print()
+        STATE.set_notice("Impressão pendente cancelada.")
+        page._post_status()
+        return
+    if kind == "wb_check_update":
+        check_for_updates_async(manual=True, on_done=page._post_status)
+        return
+    if kind == "wb_autodetect_login":
+        def _auto_detect_worker():
+            is_en = str(_get_wb_print_prefs().get("language") or "pt") == "en"
+            tok = _find_anycubic_log_token()
+            if not tok:
+                STATE.set_notice(
+                    "Token not found in Anycubic Slicer Next logs. Open Anycubic Slicer Next, sign in, and try again (or paste the token in the box)."
+                    if is_en else
+                    "Token não encontrado nos logs do Anycubic Slicer Next. Abra o Anycubic Slicer Next, faça login e tente novamente (ou cole o token no campo).",
+                    error=True,
+                    persistent=True,
+                )
+                page._post_status()
+                return
+            STATE.set_notice(
+                "Token detected! Signing in to Anycubic Cloud..."
+                if is_en else
+                "Token detectado! Conectando à Anycubic Cloud..."
+            )
+            page._post_status()
+            login_async(tok)
+        threading.Thread(target=_auto_detect_worker, name="anycubic-autodetect-login", daemon=True).start()
+        return
+    if kind == "wb_login_token":
+        tok = str(data.get("token") or "").strip()
+        if tok:
+            is_en = str(_get_wb_print_prefs().get("language") or "pt") == "en"
+            STATE.set_notice("Signing in to Anycubic Cloud..." if is_en else "Conectando à Anycubic Cloud...")
+            page._post_status()
+            login_async(tok)
+        return
+    if kind == "select_printer":
+        _run_list_printers_async(page)
+        return
+    if kind == "pick_printer":
+        printer_id = data.get("id")
+        if printer_id is not None:
+            _run_pick_printer_async(page, printer_id)
+        return
+    if kind in ("pause_print", "resume_print", "stop_print"):
+        action = kind.split("_", 1)[0]
+        if data.get("confirm") is not True:
+            STATE.set_notice(
+                "%s requires confirmation. Nothing was sent." % CONTROL_VERBS[action],
+                error=True,
+            )
+            page._post_status()
+            return
+        _run_control_async(page, action)
+        return
+    if kind in ("webcam_start", "webcam_reconnect"):
+        _run_webcam_async(page)
+        return
+    if kind in ("webcam_stop", "webcam_failed"):
+        _run_webcam_stop_async(page)
+        return
+    if kind == "webcam_agora_offer":
+        sdp = data.get("sdp") or ""
+        if not sdp:
+            page.post_message({
+                "type": "webcam",
+                "state": "error",
+                "error": "The dashboard did not send a camera offer.",
+            })
+            return
+        ok, message = webcam_agora_offer(sdp)
+        if not ok:
+            page.post_message({
+                "type": "webcam",
+                "state": "error",
+                "error": message,
+            })
+        return
+    if kind == "webcam_agora_frame":
+        webcam_agora_feed(data.get("data") or "")
+        return
+    if kind == "webcam_viewing":
+        webcam_mark_viewing()
+        page._post_status()
+        return
+    if kind in ("wb_move_axis", "wb_unlock_motors", "wb_set_temp", "wb_set_fan", "wb_set_speed", "wb_set_light", "wb_extruder", "wb_set_slot", "wb_set_drying", "wb_refresh_all", "wb_set_print_prefs", "wb_list_files", "wb_print_saved_file", "wb_delete_saved_file", "wb_query_skip_objects", "wb_skip_objects"):
+        _run_wb_command_async(page, kind, data)
+        return
+
+
+def _active_printer_uses_wb_bridge():
+    """Return True when OrcaSlicer's active printer points to this Workbench bridge.
+
+    Falls back to True only when the host does not expose preset_bundle().
+    """
+    try:
+        host = getattr(orca, "host", None)
+        if host is None or not hasattr(host, "preset_bundle"):
+            return True
+        bundle = host.preset_bundle()
+        if bundle is None:
+            return True
+        raw_host = str(bundle.full_config_value("print_host") or "").strip().lower()
+    except Exception:
+        return True
+    if not raw_host:
+        return False
+    cand = raw_host if "://" in raw_host else ("http://" + raw_host)
+    try:
+        parsed = urlparse(cand)
+        hostname = (parsed.hostname or "").strip().lower()
+        port = parsed.port
+    except Exception:
+        return False
+    if hostname not in ("127.0.0.1", "localhost", "::1"):
+        return False
+    active_port = int(getattr(BRIDGE, "port", BRIDGE_PORT) or BRIDGE_PORT)
+    return port in (active_port, BRIDGE_PORT)
+
+
 class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
     """Main-window 'Anycubic Cloud' tab: live printer dashboard."""
 
@@ -16952,16 +17997,17 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
         try:
             ev_slice_done = getattr(orca.LifecycleEvent, "GCodeExportFinished", None)
             if event == ev_slice_done and getattr(ctx, "code", None) == orca.LifecycleEvtCode.Ok:
-                page_ref = self
-                def _post_slice_refresh():
-                    time.sleep(0.5)
-                    ok_r, _ = wb_refresh_snapshot(silent=True, reason="slice")
-                    if ok_r:
-                        try:
-                            page_ref._post_status()
-                        except Exception:
-                            pass
-                threading.Thread(target=_post_slice_refresh, name="wb-post-slice-refresh", daemon=True).start()
+                if _active_printer_uses_wb_bridge():
+                    page_ref = self
+                    def _post_slice_refresh():
+                        time.sleep(0.5)
+                        ok_r, _ = wb_refresh_snapshot(silent=True, reason="slice")
+                        if ok_r:
+                            try:
+                                page_ref._post_status()
+                            except Exception:
+                                pass
+                    threading.Thread(target=_post_slice_refresh, name="wb-post-slice-refresh", daemon=True).start()
         except Exception:
             pass
 
@@ -17013,82 +18059,11 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
                 start_bridge()
             except Exception:
                 pass
-            if not getattr(self, "_auto_update_started", False):
-                self._auto_update_started = True
-                try:
-                    check_for_updates_async(manual=False, delay=2.0, on_done=self._post_status)
-                except Exception:
-                    pass
-            if WATCH_BACKGROUND:
-                try:
-                    ensure_watch_thread()
-                except Exception:
-                    pass
-            refresh_printer()
-            refresh_project()
+            _wb_poll_background()
             pending = STATE.claim_pending_popup()
             if pending is not None:
                 self._open_start_print_window(pending)
             self._post_status()
-            return
-
-        if kind == "wb_open_start_dialog":
-            pending = STATE.get_pending_print()
-            if pending is not None:
-                self._open_start_print_window(pending)
-            return
-
-        if kind == "wb_cancel_pending_print":
-            STATE.clear_pending_print()
-            STATE.set_notice("Impressão pendente cancelada.")
-            self._post_status()
-            return
-
-        if kind == "wb_check_update":
-            check_for_updates_async(manual=True, on_done=self._post_status)
-            return
-
-        if kind == "wb_autodetect_login":
-            def _auto_detect_worker():
-                is_en = str(_get_wb_print_prefs().get("language") or "pt") == "en"
-                tok = _find_anycubic_log_token()
-                if not tok:
-                    STATE.set_notice(
-                        "Token not found in Anycubic Slicer Next logs. Open Anycubic Slicer Next, sign in, and try again (or paste the token in the box)."
-                        if is_en else
-                        "Token não encontrado nos logs do Anycubic Slicer Next. Abra o Anycubic Slicer Next, faça login e tente novamente (ou cole o token no campo).",
-                        error=True,
-                        persistent=True,
-                    )
-                    self._post_status()
-                    return
-                STATE.set_notice(
-                    "Token detected! Signing in to Anycubic Cloud..."
-                    if is_en else
-                    "Token detectado! Conectando à Anycubic Cloud..."
-                )
-                self._post_status()
-                login_async(tok)
-            threading.Thread(target=_auto_detect_worker, name="anycubic-autodetect-login", daemon=True).start()
-            return
-
-        if kind == "wb_login_token":
-            tok = str(data.get("token") or "").strip()
-            if tok:
-                is_en = str(_get_wb_print_prefs().get("language") or "pt") == "en"
-                STATE.set_notice("Signing in to Anycubic Cloud..." if is_en else "Conectando à Anycubic Cloud...")
-                self._post_status()
-                login_async(tok)
-            return
-
-        if kind == "select_printer":
-            self._list_printers_async()
-            return
-
-        if kind == "pick_printer":
-            printer_id = data.get("id")
-            if printer_id is not None:
-                self._pick_printer_async(printer_id)
             return
 
         if kind == "refresh_files":
@@ -17103,261 +18078,29 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
             self._upload_async(data.get("path") or "", bool(data.get("start")))
             return
 
-        if kind in ("pause_print", "resume_print", "stop_print"):
-            action = kind.split("_", 1)[0]
-            if data.get("confirm") is not True:
-                STATE.set_notice(
-                    "%s requires confirmation. Nothing was sent." % CONTROL_VERBS[action],
-                    error=True,
-                )
-                self._post_status()
-                return
-            self._control_async(action)
-            return
-
-        if kind in ("webcam_start", "webcam_reconnect"):
-            self._webcam_async()
-            return
-
-        if kind in ("webcam_stop", "webcam_failed"):
-            self._webcam_stop_async()
-            return
-
-        if kind == "webcam_agora_offer":
-            sdp = data.get("sdp") or ""
-            if not sdp:
-                self.post_message({
-                    "type": "webcam",
-                    "state": "error",
-                    "error": "The dashboard did not send a camera offer.",
-                })
-                return
-            ok, message = webcam_agora_offer(sdp)
-            if not ok:
-                self.post_message({
-                    "type": "webcam",
-                    "state": "error",
-                    "error": message,
-                })
-            return
-
-        if kind == "webcam_agora_frame":
-            webcam_agora_feed(data.get("data") or "")
-            return
-
-        if kind == "webcam_viewing":
-            webcam_mark_viewing()
-            self._post_status()
-            return
-
-        if kind in ("wb_move_axis", "wb_unlock_motors", "wb_set_temp", "wb_set_fan", "wb_set_speed", "wb_set_light", "wb_extruder", "wb_set_slot", "wb_set_drying", "wb_refresh_all", "wb_set_print_prefs", "wb_list_files", "wb_print_saved_file", "wb_delete_saved_file", "wb_query_skip_objects", "wb_skip_objects"):
-            self._wb_command_async(kind, data)
-            return
+        _dispatch_wb_page_message(self, data, allow_pricing=True)
 
     # ---- start print confirmation dialog (UI thread) -----------------------
 
     def _open_start_print_window(self, pending):
         _show_start_print_dialog(pending, page=self)
 
-
     # ---- async work (on_message runs on the UI thread: never block it) ------
 
     def _wb_command_async(self, kind, data):
-        page = self
-
-        def worker():
-            try:
-                if kind == "wb_refresh_all":
-                    is_silent = bool(data.get("silent"))
-                    reason = str(data.get("reason") or ("auto" if is_silent else "manual"))
-                    ok, msg = wb_refresh_snapshot(silent=is_silent, reason=reason)
-                elif kind == "wb_move_axis":
-                    ok, msg = wb_move_axis(data.get("axis", 4), data.get("move_type", 2), data.get("distance", 0))
-                elif kind == "wb_unlock_motors":
-                    ok, msg = wb_unlock_motors()
-                elif kind == "wb_set_temp":
-                    ok, msg = wb_set_temperature(data.get("nozzle"), data.get("bed"))
-                elif kind == "wb_set_fan":
-                    ok, msg = wb_set_fan(data.get("pct", 0))
-                elif kind == "wb_set_speed":
-                    ok, msg = wb_set_speed_mode(data.get("mode", 2))
-                elif kind == "wb_set_light":
-                    ok, msg = wb_set_light(bool(data.get("on")))
-                elif kind == "wb_extruder":
-                    ok, msg = wb_extruder(data.get("action"), data.get("slot", 0))
-                elif kind == "wb_set_slot":
-                    ok, msg = wb_set_slot(data.get("slot", 0), data.get("rgb"), data.get("material", "PLA"))
-                elif kind == "wb_set_drying":
-                    ok, msg = wb_set_drying(
-                        data.get("box_index", 0),
-                        data.get("active", True),
-                        data.get("temp", 45),
-                        data.get("duration", 240),
-                    )
-                elif kind == "wb_set_print_prefs":
-                    ok, msg = wb_set_print_prefs(data)
-                elif kind == "wb_list_files":
-                    ok, msg = wb_list_files(data.get("source", "local"))
-                elif kind == "wb_print_saved_file":
-                    ok, msg = wb_print_saved_file(
-                        data.get("source", "local"),
-                        filename=data.get("filename", ""),
-                        file_id=data.get("file_id"),
-                        filepath=data.get("filepath", ""),
-                        options=data.get("options"),
-                    )
-                elif kind == "wb_delete_saved_file":
-                    ok, msg = wb_delete_saved_file(
-                        data.get("source", "local"),
-                        filename=data.get("filename", ""),
-                        file_id=data.get("file_id"),
-                        filepath=data.get("filepath", ""),
-                    )
-                elif kind == "wb_query_skip_objects":
-                    ok, msg = wb_query_skip_objects()
-                elif kind == "wb_skip_objects":
-                    ok, msg = wb_skip_objects(data.get("parts") or [])
-                else:
-                    ok, msg = False, "Comando desconhecido."
-            except Exception as exc:
-                ok, msg = False, "Erro no comando: %s" % exc
-            # Do not flash banner/toast on every routine jog/temp/fan/light/list click or silent auto-refresh unless it fails
-            is_silent_refresh = (kind == "wb_refresh_all" and bool(data.get("silent")))
-            if ((not ok and not is_silent_refresh) or (ok and not is_silent_refresh and msg and kind not in ("wb_move_axis", "wb_set_fan", "wb_set_light", "wb_list_files", "wb_query_skip_objects"))):
-                STATE.set_notice(msg, error=not ok)
-            # Push immediate optimistic update to the UI before any delayed cloud refresh
-            try:
-                page._post_status()
-            except Exception:
-                pass
-            if ok and kind in ("wb_extruder", "wb_set_temp", "wb_set_slot", "wb_set_drying"):
-                time.sleep(1.5)
-                if kind == "wb_set_drying":
-                    wb_refresh_snapshot(silent=True, reason="dry")
-                else:
-                    refresh_printer(force=True)
-                try:
-                    page._post_status()
-                except Exception:
-                    pass
-
-        threading.Thread(target=worker, name="anycubic-wb-cmd", daemon=True).start()
+        _run_wb_command_async(self, kind, data)
 
     def _webcam_async(self):
-        """Open the camera on a worker thread, then hand the viewer config to the page."""
-        page = self
-
-        def worker():
-            try:
-                ok, message, config = webcam_start(page)
-            except Exception as exc:
-                ok, message, config = False, "Camera failed: %s" % exc, None
-            if ok and config:
-                try:
-                    payload = {
-                        "type": "webcam",
-                        "state": "ready",
-                        "mode": config.get("mode", "kvs"),
-                        "first_frame_timeout": config.get(
-                            "first_frame_timeout",
-                            int(CAMERA_FIRST_FRAME_TIMEOUT * 1000)),
-                        "message": message,
-                    }
-                    if payload["mode"] == "kvs":
-                        payload["wss_url"] = config["wss_url"]
-                        payload["ice_servers"] = config["ice_servers"]
-                        payload["expires_in"] = config["expires_in"]
-                    page.post_message(payload)
-                except Exception:
-                    pass
-            else:
-                STATE.set_notice(message, error=True)
-                try:
-                    page.post_message({
-                        "type": "webcam",
-                        "state": "error",
-                        "error": message,
-                    })
-                except Exception:
-                    pass
-            try:
-                page._post_status()
-            except Exception:
-                pass
-
-        threading.Thread(
-            target=worker, name="anycubic-webcam", daemon=True).start()
+        _run_webcam_async(self)
 
     def _webcam_stop_async(self):
-        page = self
-
-        def worker():
-            try:
-                webcam_stop()
-            except Exception:
-                pass
-            try:
-                page._post_status()
-            except Exception:
-                pass
-
-        threading.Thread(
-            target=worker, name="anycubic-webcam-stop", daemon=True).start()
+        _run_webcam_stop_async(self)
 
     def _list_printers_async(self):
-        page = self
-
-        def worker():
-            try:
-                items = list_printers()
-                page.post_message({"type": "printers", "items": items})
-            except Exception as exc:
-                page.post_message({"type": "printers", "items": [],
-                                   "error": "Could not load printers: %s" % exc})
-
-        threading.Thread(target=worker, name="anycubic-printers", daemon=True).start()
+        _run_list_printers_async(self)
 
     def _pick_printer_async(self, printer_id):
-        page = self
-
-        def worker():
-            with STATE.lock:
-                prev_id = (STATE.printer or {}).get("id")
-                cam_was_on = STATE.camera_state in ("starting", "connecting", "viewing", "live")
-            switched_device = (prev_id is None) or (str(prev_id) != str(printer_id))
-            if cam_was_on or switched_device:
-                try:
-                    webcam_stop()
-                except Exception:
-                    pass
-                try:
-                    page.post_message({"type": "webcam", "state": "idle"})
-                except Exception:
-                    pass
-            if switched_device:
-                try:
-                    stop_monitoring()
-                except Exception:
-                    pass
-            try:
-                printer = select_printer_by_id(printer_id)
-            except Exception as exc:
-                page.post_message({"type": "printers", "items": [],
-                                   "error": "Could not load printers: %s" % exc})
-                return
-            if printer is None:
-                page.post_message({"type": "printers", "items": [],
-                                   "error": "That printer is no longer on this account."})
-                return
-            name = printer.get("name") or "printer"
-            ok, message = start_monitoring_for_selection()
-            STATE.set_notice("Selected %s. %s" % (name, message), error=not ok)
-            page.post_message({"type": "printers", "items": [], "closed": True})
-            page._post_status()
-            if cam_was_on and ok and printer.get("device_status") == 1:
-                page._webcam_async()
-
-        threading.Thread(target=worker, name="anycubic-pick", daemon=True).start()
+        _run_pick_printer_async(self, printer_id)
 
     def _post_files(self, force=False):
         try:
@@ -17477,23 +18220,7 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
         threading.Thread(target=worker, name="anycubic-upload", daemon=True).start()
 
     def _control_async(self, action):
-        """Send a pause/resume/stop order on a worker thread."""
-        page = self
-
-        def worker():
-            try:
-                ok, message = control_print(action, confirmed=True)
-            except Exception as exc:
-                ok = False
-                message = "%s failed: %s" % (CONTROL_VERBS.get(action, "Control"), exc)
-            STATE.set_notice(message, error=not ok)
-            try:
-                page.post_message(build_status())
-            except Exception:
-                pass
-
-        threading.Thread(
-            target=worker, name="anycubic-control", daemon=True).start()
+        _run_control_async(self, action)
 
     def _post_status(self):
         try:
@@ -17925,7 +18652,7 @@ class AnycubicCloudPlugin(orca.base):
                 fs_read=fs_read,
                 network_http=[
                     "https://cloud-universe.anycubic.com",
-                    "https://cloud-universe.anycubic.cn",
+                    "https://cloud-platform.anycubicloud.com",
                     "https://workbentch.s3.us-east-2.amazonaws.com",
                     "https://workbench.s3.us-east-2.amazonaws.com",
                     "https://raw.githubusercontent.com",
@@ -17936,7 +18663,7 @@ class AnycubicCloudPlugin(orca.base):
                 network_socket=[
                     "('', 0)",
                     "('mqtt-universe.anycubic.com', 8883)",
-                    "('mqtt-universe.anycubic.cn', 8883)",
+                    "('mqtt.anycubicloud.com', 8883)",
                     "('127.0.0.1', 5766)",
                 ],
                 threading=True,

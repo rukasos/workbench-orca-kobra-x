@@ -1,7 +1,25 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.7** em `2026-12-24`).
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.7** (`2026-12-24`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.8** em `2026-12-26`).
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.8** (`2026-12-26`).
+
+---
+
+## [1.7.8] — 2026-12-26
+
+### English
+- **Native printer error popup:** Opens automatically on any tab (`Prepare`, `Preview`, `Device`, `Anycubic Cloud`) when MQTT reports a printer error, featuring 33 Anycubic error codes translated across all 9 languages, 60 s dedupe, per-session mute, and recent error history inside **Diagnostics → MQTT**.
+- **Cancel-on-printer sync fix:** Fixed prints getting stuck as **Paused** while the printer was already **Live/Idle** after canceling on the printer touchscreen. Cancelled job IDs are now suppressed per printer (`30 min`) so stale cloud polling cannot resurrect them, and residual `paused`/`stopped` states clear cleanly while keeping temperatures live.
+- **External spool (holder) option:** Added an **External spool (holder)** checkbox in the **Start Print** dialog for single-filament prints with no tool changes (all 9 languages). It auto-checks when all ACE slots are empty (e.g. ACE 2 Pro off) and sends `ams_info: null` so TPU prints cleanly from the holder.
+- **China Mainland (`cn`) upload & connection fixes:** Fixed `HTTP 403 SignatureDoesNotMatch` on Huawei Cloud OBS / S3 V2 presigned PUT uploads by sending empty `Content-Type: ""` (and checking `q-header-list` for Tencent Cloud COS) while keeping `application/octet-stream` for SigV4. Added OBS/COS hosts to permissions, routed uploads and Agora handshake through `_urlopen_cloud()` with `seek(0)` on SSL retry, preserved disk preferences on `HS512` login, cleared old MQTT/job on region switch, and broadened CN phone/account identity parsing.
+- **Unlimited drying persistence:** Saved active unlimited drying sessions to disk so restarting OrcaSlicer resumes auto-renewal automatically (every `30 min` or when remaining time hits `<= 30 min`), while safely clearing the session if the dryer already stopped (`status == 0`).
+
+### Português (BR)
+- **Popup nativo de erro da impressora:** Abre automaticamente em qualquer aba (`Preparar`, `Visualizar`, `Dispositivo`, `Anycubic Cloud`) com 33 códigos Anycubic traduzidos nos 9 idiomas, dedupe de `60 s`, opção de silenciar na sessão e histórico em **Diagnóstico → MQTT**.
+- **Correção ao cancelar direto na impressora:** Corrigido o status preso em **Pausada** mesmo com a impressora **Ao vivo/Livre** após cancelar na tela da impressora. O plugin agora ignora o `project_id` cancelado por impressora (`30 min`), limpa estados residuais mantendo temperaturas e libera imediatamente um novo envio.
+- **Carretel externo (suporte) no `Start Print`:** Nova opção para impressões de 1 filamento sem trocas (9 idiomas), auto-marcada quando todos os slots do ACE estão vazios (ex.: ACE 2 Pro desligado), enviando `ams_info: None` para imprimir TPU pelo suporte.
+- **Pacote completo China Mainland (`cn`):** Corrigido `403 SignatureDoesNotMatch` no upload Huawei Cloud OBS / S3 V2 enviando `Content-Type: ""` (e checando `q-header-list` no Tencent Cloud COS), mantendo `application/octet-stream` no SigV4. Adicionados buckets OBS/COS às permissões, `_urlopen_cloud()` + `seek(0)` em upload/Agora, preservação de preferências no login `HS512`, limpeza de MQTT/job ao trocar região e campos extras de telefone/conta.
+- **Persistência da secagem ilimitada:** Sessões ativas agora são salvas em disco e retomadas ao reiniciar o OrcaSlicer (renovando a cada `30 min` ou quando faltar `<= 30 min`), descartando com segurança se a secadora já tiver desligado (`status == 0`).
 
 ---
 

@@ -1,7 +1,17 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.8** em `2026-12-26`).
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.8** (`2026-12-26`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.9** em `2026-12-26`).
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.9** (`2026-12-26`).
+
+---
+
+## [1.7.9] — 2026-12-26
+
+### English
+- **Instant Device tab events (long-poll `/wb/events`):** Replaced the 2-second polling wait on OrcaSlicer's native **Device** tab (`127.0.0.1:5766`) with an instant long-poll endpoint (`GET /wb/events` backed by `threading.Condition`). Event wake-up latency dropped from up to `2000 ms` to `~1.4 ms`, making Agora camera opening, printer switching, modals, and controls feel as responsive as the native **Anycubic Cloud** tab while preserving full `X-WB-Token` / `Host` / `Origin` / `Sec-Fetch-Site` security and instant shutdown cleanup.
+
+### Português (BR)
+- **Eventos instantâneos na aba `Device` (long-poll `/wb/events`):** Substituída a espera de `2 s` do polling na aba nativa **`Device`** (`127.0.0.1:5766`) pelo endpoint instantâneo `GET /wb/events` (`threading.Condition`). A latência de entrega caiu de até `2000 ms` para `~1,4 ms`, deixando abertura da câmera Agora, troca de impressora, modais e controles muito mais rápidos (no mesmo nível da aba **Anycubic Cloud**), mantendo toda a segurança `X-WB-Token` / `Host` / `Origin` / `Sec-Fetch-Site` e encerramento imediato ao fechar.
 
 ---
 

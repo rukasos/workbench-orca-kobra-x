@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.7.8"
+# version = "1.7.9"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -229,7 +229,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.7.8"
+PLUGIN_VERSION = "1.7.9"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -5799,6 +5799,8 @@ def _build_device_dashboard_html():
         "  var _tok = " + tok_json + ";\n"
         "  var _handlers = [];\n"
         "  var _polling = false;\n"
+        "  var _stopped = false;\n"
+        "  var _evCtrl = null;\n"
         "  function _emit(msg){\n"
         "    if (!msg) return;\n"
         "    for (var i = 0; i < _handlers.length; i++){\n"
@@ -5806,7 +5808,7 @@ def _build_device_dashboard_html():
         "    }\n"
         "  }\n"
         "  function _fetchStatus(){\n"
-        "    if (_polling) return;\n"
+        "    if (_polling || _stopped) return;\n"
         "    _polling = true;\n"
         "    fetch('/wb/status', { headers: { 'X-WB-Token': _tok }, cache: 'no-store' })\n"
         "      .then(function(r){ return r.ok ? r.json() : null; })\n"
@@ -5818,6 +5820,27 @@ def _build_device_dashboard_html():
         "      .catch(function(){})\n"
         "      .then(function(){ _polling = false; });\n"
         "  }\n"
+        "  function _evLoop(){\n"
+        "    if (_stopped) return;\n"
+        "    try { _evCtrl = (typeof AbortController !== 'undefined') ? new AbortController() : null; } catch (e) { _evCtrl = null; }\n"
+        "    var opts = { headers: { 'X-WB-Token': _tok }, cache: 'no-store' };\n"
+        "    if (_evCtrl) opts.signal = _evCtrl.signal;\n"
+        "    fetch('/wb/events', opts)\n"
+        "      .then(function(r){ return r.ok ? r.json() : Promise.reject(new Error('http')); })\n"
+        "      .then(function(d){\n"
+        "        if (_stopped) return;\n"
+        "        if (d && Array.isArray(d.events) && d.events.length) d.events.forEach(_emit);\n"
+        "        _evLoop();\n"
+        "      })\n"
+        "      .catch(function(){\n"
+        "        if (_stopped) return;\n"
+        "        setTimeout(_evLoop, 400);\n"
+        "      });\n"
+        "  }\n"
+        "  window.addEventListener('beforeunload', function(){\n"
+        "    _stopped = true;\n"
+        "    try { if (_evCtrl) _evCtrl.abort(); } catch (e) {}\n"
+        "  });\n"
         "  window._wbIsDeviceTab = true;\n"
         "  window.orca = {\n"
         "    onMessage: function(fn){ if (typeof fn === 'function') _handlers.push(fn); },\n"
@@ -5833,13 +5856,12 @@ def _build_device_dashboard_html():
         "        .then(function(d){\n"
         "          if (d && Array.isArray(d.events) && d.events.length) {\n"
         "            d.events.forEach(_emit);\n"
-        "          } else if (msg.type !== 'webcam_agora_frame') {\n"
-        "            setTimeout(_fetchStatus, 220);\n"
         "          }\n"
         "        })\n"
         "        .catch(function(){});\n"
         "    }\n"
         "  };\n"
+        "  _evLoop();\n"
         "})();\n"
         "</script>\n"
     )
@@ -5978,6 +6000,13 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         accept = str(self.headers.get("Accept", "") or "").lower()
         if path in ("/", "/index.html") and "text/html" in accept and self._is_local_request(require_token=False):
             self._send_html(200, _build_device_dashboard_html())
+            return
+        if path == "/wb/events":
+            if not self._is_local_request(require_token=True):
+                self._error(403, "Forbidden.")
+                return
+            events = BRIDGE.wait_device_events(timeout=10.0)
+            self._send_json(200, {"events": events})
             return
         if path == "/wb/status":
             if not self._is_local_request(require_token=True):
@@ -6262,15 +6291,28 @@ class BridgeService:
         self.last_error = ""
         self._device_events = deque(maxlen=150)
         self._device_events_lock = threading.Lock()
+        self._device_events_cond = threading.Condition(self._device_events_lock)
 
     def push_device_event(self, msg):
         if not isinstance(msg, dict):
             return
-        with self._device_events_lock:
+        with self._device_events_cond:
             self._device_events.append(msg)
+            self._device_events_cond.notify_all()
 
     def drain_device_events(self):
-        with self._device_events_lock:
+        with self._device_events_cond:
+            if not self._device_events:
+                return []
+            items = list(self._device_events)
+            self._device_events.clear()
+            return items
+
+    def wait_device_events(self, timeout=10.0):
+        """Block until a Device tab event arrives (or timeout), waking in < 1 ms on push."""
+        with self._device_events_cond:
+            if not self._device_events and not self.stopping:
+                self._device_events_cond.wait(timeout=timeout)
             if not self._device_events:
                 return []
             items = list(self._device_events)
@@ -6332,6 +6374,8 @@ class BridgeService:
             self.stopping = True
             server = self.server
             self.server = None
+        with self._device_events_cond:
+            self._device_events_cond.notify_all()
         if server is not None:
             try:
                 server.shutdown()

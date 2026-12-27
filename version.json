@@ -1,6 +1,6 @@
 {
-    "version":  "1.7.8",
-    "sha256":  "d1a40918b5607dccfde88510c874a714401a3f05f2c32bf9191f2aa88b2de9eb",
-    "updated_at":  "2026-12-26T23:57:10Z",
-    "notes":  "Printer error popup, cancel-on-printer sync fix, external spool option, China Mainland OBS/COS upload fixes, and unlimited drying persistence"
+    "version":  "1.7.9",
+    "sha256":  "9dcaeb73f4f8106c1be6262dc88e0ac6480f074dc44892cf08f3d5a92f31449f",
+    "updated_at":  "2026-12-27T00:16:43Z",
+    "notes":  "Instant Device tab events via long-poll /wb/events (faster camera, printer switching, and controls)"
 }

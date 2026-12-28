@@ -1,7 +1,23 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.9** em `2026-12-26`).
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.9** (`2026-12-26`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.10** em `2026-12-26`).
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.10** (`2026-12-26`).
+
+---
+
+## [1.7.10] — 2026-12-26
+
+### English
+- **Fixed Device tab freezing after long sessions:** Added `AbortController` timeouts to `/wb/status` (`6 s`), `/wb/events` (`8 s`), and `/wb/cmd` (`15 s`) so a single stalled request can never lock `_polling` forever. Paused `/wb/events` automatically when the tab is hidden (`visibilitychange`) and added `pagehide` cleanup.
+- **Single active long-poll + server hardening:** Added client-ID supersede on `GET /wb/events?cid=...` (wakes and retires old tab connections in `< 1 ms` so OrcaSlicer tab reloads cannot exhaust WebView2's 6-connection limit), reduced idle wait to `5 s`, increased `_BridgeHTTPServer.request_queue_size` to `64` (was Windows default `5`), and set `_BridgeHandler.timeout = 15.0`.
+- **Fixed camera stuck on "Opening..." and Reconnect button:** Added a `25 s` start watchdog in `camStart()`, reconciled stuck `starting` state against `d.camera`, and wired **Reconnect** to a dedicated `camReconnect()` that resets even when stuck in `starting` or `connecting`.
+- **Reduced 2-second DOM churn:** Skipped rewriting `#signinBlock` when language has not changed and skipped rebuilding `#diagErrorsList` when error history is unchanged.
+
+### Português (BR)
+- **Correção da aba `Device` travando após uso prolongado:** Adicionados timeouts via `AbortController` em `/wb/status` (`6 s`), `/wb/events` (`8 s`) e `/wb/cmd` (`15 s`) para que uma única requisição travada nunca congele `_polling` para sempre. O `/wb/events` agora pausa quando a aba fica oculta (`visibilitychange`) e encerra também em `pagehide`.
+- **Long-poll único + robustez do servidor local:** Adicionado supersede por `cid` em `GET /wb/events?cid=...` (encerra conexões antigas em `< 1 ms` para que recargas da aba nunca esgotem o limite de 6 conexões do WebView2), espera ociosa reduzida para `5 s`, `request_queue_size = 64` (antes era o padrão `5` do Windows) e `_BridgeHandler.timeout = 15.0`.
+- **Correção da câmera presa em "Abrindo..." e botão `Reconectar`:** Adicionado watchdog de `25 s` em `camStart()`, reconciliação automática do estado `starting` com `d.camera`, e nova função `camReconnect()` no botão **Reconectar** para destravar mesmo quando presa em `starting` ou `connecting`.
+- **Menor uso de CPU/DOM a cada 2 s:** Evitada a reescrita de `#signinBlock` quando o idioma não mudou e do `#diagErrorsList` quando a lista de erros não mudou.
 
 ---
 

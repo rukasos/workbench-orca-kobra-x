@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.7.9"
+# version = "1.7.10"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -74,7 +74,7 @@ import time
 import uuid
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import orca
 
@@ -229,7 +229,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.7.9"
+PLUGIN_VERSION = "1.7.10"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -5797,20 +5797,45 @@ def _build_device_dashboard_html():
         "(function(){\n"
         "  if (window.orca && window.orca.postMessage) return;\n"
         "  var _tok = " + tok_json + ";\n"
+        "  var _cid = 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);\n"
         "  var _handlers = [];\n"
         "  var _polling = false;\n"
         "  var _stopped = false;\n"
+        "  var _evInFlight = false;\n"
         "  var _evCtrl = null;\n"
+        "  var _evRetry = null;\n"
         "  function _emit(msg){\n"
         "    if (!msg) return;\n"
         "    for (var i = 0; i < _handlers.length; i++){\n"
         "      try { _handlers[i](msg); } catch (e) {}\n"
         "    }\n"
         "  }\n"
+        "  function _fetchWithTimeout(url, opts, ms){\n"
+        "    var ctrl = null, timer = null;\n"
+        "    opts = Object.assign({}, opts || {});\n"
+        "    try { ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null; } catch (e) { ctrl = null; }\n"
+        "    if (ctrl) {\n"
+        "      opts.signal = ctrl.signal;\n"
+        "      timer = setTimeout(function(){ try { ctrl.abort(); } catch (e) {} }, ms);\n"
+        "    }\n"
+        "    return fetch(url, opts).then(function(r){\n"
+        "      if (timer) clearTimeout(timer);\n"
+        "      return r;\n"
+        "    }, function(err){\n"
+        "      if (timer) clearTimeout(timer);\n"
+        "      throw err;\n"
+        "    });\n"
+        "  }\n"
+        "  function _stopEvLoop(){\n"
+        "    if (_evRetry) { clearTimeout(_evRetry); _evRetry = null; }\n"
+        "    try { if (_evCtrl) _evCtrl.abort(); } catch (e) {}\n"
+        "    _evCtrl = null;\n"
+        "    _evInFlight = false;\n"
+        "  }\n"
         "  function _fetchStatus(){\n"
         "    if (_polling || _stopped) return;\n"
         "    _polling = true;\n"
-        "    fetch('/wb/status', { headers: { 'X-WB-Token': _tok }, cache: 'no-store' })\n"
+        "    _fetchWithTimeout('/wb/status', { headers: { 'X-WB-Token': _tok }, cache: 'no-store' }, 6000)\n"
         "      .then(function(r){ return r.ok ? r.json() : null; })\n"
         "      .then(function(d){\n"
         "        if (!d) return;\n"
@@ -5821,25 +5846,48 @@ def _build_device_dashboard_html():
         "      .then(function(){ _polling = false; });\n"
         "  }\n"
         "  function _evLoop(){\n"
-        "    if (_stopped) return;\n"
-        "    try { _evCtrl = (typeof AbortController !== 'undefined') ? new AbortController() : null; } catch (e) { _evCtrl = null; }\n"
+        "    if (_stopped || _evInFlight || document.hidden) return;\n"
+        "    _evInFlight = true;\n"
+        "    var ctrl = null, timer = null;\n"
+        "    try { ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null; } catch (e) { ctrl = null; }\n"
+        "    _evCtrl = ctrl;\n"
         "    var opts = { headers: { 'X-WB-Token': _tok }, cache: 'no-store' };\n"
-        "    if (_evCtrl) opts.signal = _evCtrl.signal;\n"
-        "    fetch('/wb/events', opts)\n"
-        "      .then(function(r){ return r.ok ? r.json() : Promise.reject(new Error('http')); })\n"
+        "    if (ctrl) {\n"
+        "      opts.signal = ctrl.signal;\n"
+        "      timer = setTimeout(function(){ try { ctrl.abort(); } catch (e) {} }, 8000);\n"
+        "    }\n"
+        "    fetch('/wb/events?cid=' + encodeURIComponent(_cid), opts)\n"
+        "      .then(function(r){\n"
+        "        if (timer) clearTimeout(timer);\n"
+        "        return r.ok ? r.json() : Promise.reject(new Error('http'));\n"
+        "      })\n"
         "      .then(function(d){\n"
+        "        _evInFlight = false;\n"
+        "        if (_evCtrl === ctrl) _evCtrl = null;\n"
         "        if (_stopped) return;\n"
         "        if (d && Array.isArray(d.events) && d.events.length) d.events.forEach(_emit);\n"
-        "        _evLoop();\n"
+        "        if (d && d.superseded) return;\n"
+        "        if (!document.hidden) _evLoop();\n"
         "      })\n"
         "      .catch(function(){\n"
-        "        if (_stopped) return;\n"
-        "        setTimeout(_evLoop, 400);\n"
+        "        if (timer) clearTimeout(timer);\n"
+        "        _evInFlight = false;\n"
+        "        if (_evCtrl === ctrl) _evCtrl = null;\n"
+        "        if (_stopped || document.hidden) return;\n"
+        "        if (_evRetry) clearTimeout(_evRetry);\n"
+        "        _evRetry = setTimeout(function(){ _evRetry = null; _evLoop(); }, 400);\n"
         "      });\n"
         "  }\n"
-        "  window.addEventListener('beforeunload', function(){\n"
+        "  function _shutdown(){\n"
         "    _stopped = true;\n"
-        "    try { if (_evCtrl) _evCtrl.abort(); } catch (e) {}\n"
+        "    _stopEvLoop();\n"
+        "  }\n"
+        "  window.addEventListener('beforeunload', _shutdown);\n"
+        "  window.addEventListener('pagehide', _shutdown);\n"
+        "  document.addEventListener('visibilitychange', function(){\n"
+        "    if (_stopped) return;\n"
+        "    if (document.hidden) { _stopEvLoop(); }\n"
+        "    else { _fetchStatus(); _evLoop(); }\n"
         "  });\n"
         "  window._wbIsDeviceTab = true;\n"
         "  window.orca = {\n"
@@ -5848,11 +5896,11 @@ def _build_device_dashboard_html():
         "      if (typeof msg === 'string') { try { msg = JSON.parse(msg); } catch (e) { return; } }\n"
         "      if (!msg || typeof msg !== 'object') return;\n"
         "      if (msg.type === 'poll') { _fetchStatus(); return; }\n"
-        "      fetch('/wb/cmd', {\n"
+        "      _fetchWithTimeout('/wb/cmd', {\n"
         "        method: 'POST',\n"
         "        headers: { 'Content-Type': 'application/json', 'X-WB-Token': _tok },\n"
         "        body: JSON.stringify(msg)\n"
-        "      }).then(function(r){ return r.ok ? r.json() : null; })\n"
+        "      }, 15000).then(function(r){ return r.ok ? r.json() : null; })\n"
         "        .then(function(d){\n"
         "          if (d && Array.isArray(d.events) && d.events.length) {\n"
         "            d.events.forEach(_emit);\n"
@@ -5876,6 +5924,7 @@ class _BridgeHandler(BaseHTTPRequestHandler):
 
     server_version = "AnycubicBridge/1.0"
     protocol_version = "HTTP/1.1"
+    timeout = 15.0
 
     def log_message(self, fmt, *args):
         # The bridge is intentionally quiet; errors reach the dashboard.
@@ -6005,8 +6054,10 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             if not self._is_local_request(require_token=True):
                 self._error(403, "Forbidden.")
                 return
-            events = BRIDGE.wait_device_events(timeout=10.0)
-            self._send_json(200, {"events": events})
+            qs = parse_qs(urlparse(self.path).query or "")
+            cid = str((qs.get("cid") or [""])[0] or "").strip()[:48]
+            events, superseded = BRIDGE.wait_device_events(timeout=5.0, client_id=cid or None)
+            self._send_json(200, {"events": events, "superseded": bool(superseded)})
             return
         if path == "/wb/status":
             if not self._is_local_request(require_token=True):
@@ -6265,6 +6316,7 @@ class _BridgeHandler(BaseHTTPRequestHandler):
 class _BridgeHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 64
 
     def server_bind(self):
         # HTTPServer.server_bind() calls socket.getfqdn(), which performs a
@@ -6292,6 +6344,8 @@ class BridgeService:
         self._device_events = deque(maxlen=150)
         self._device_events_lock = threading.Lock()
         self._device_events_cond = threading.Condition(self._device_events_lock)
+        self._device_ev_cid = None
+        self._device_ev_epoch = 0
 
     def push_device_event(self, msg):
         if not isinstance(msg, dict):
@@ -6308,16 +6362,26 @@ class BridgeService:
             self._device_events.clear()
             return items
 
-    def wait_device_events(self, timeout=10.0):
-        """Block until a Device tab event arrives (or timeout), waking in < 1 ms on push."""
+    def wait_device_events(self, timeout=5.0, client_id=None):
+        """Block until a Device tab event arrives, waking in < 1 ms on push or tab supersede."""
         with self._device_events_cond:
+            if client_id is not None:
+                if client_id != self._device_ev_cid:
+                    self._device_ev_cid = client_id
+                    self._device_ev_epoch += 1
+                    self._device_events_cond.notify_all()
+                my_epoch = self._device_ev_epoch
+            else:
+                my_epoch = None
             if not self._device_events and not self.stopping:
                 self._device_events_cond.wait(timeout=timeout)
+            if my_epoch is not None and my_epoch != self._device_ev_epoch:
+                return [], True
             if not self._device_events:
-                return []
+                return [], False
             items = list(self._device_events)
             self._device_events.clear()
-            return items
+            return items, False
 
     def start(self, port=None):
         wanted = BRIDGE_PORT if port is None else int(port)
@@ -12984,6 +13048,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   var camPC = null;
   var camWS = null;
   var camTimer = null;
+  var camStartedAt = 0;
   var camState = "idle";
   var camPendingCandidates = [];
   var camAG = null;
@@ -13530,12 +13595,26 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     $("camError").style.display = "block"; updateCameraControls();
     if (!wasError) B.postMessage({ type: "webcam_failed" });
   }
+  function _armCamStartTimer() {
+    if (camTimer) { clearTimeout(camTimer); camTimer = null; }
+    camTimer = setTimeout(function () {
+      if (camState === "starting") camFail("Não foi possível iniciar a câmera.");
+    }, 25000);
+  }
   function camStart() {
     if (camState === "starting" || camState === "connecting") return;
-    camCleanup(); camState = "starting"; camSetBadge("Abrindo...", "warn");
+    camCleanup(); camState = "starting"; camStartedAt = Date.now();
+    camSetBadge("Abrindo...", "warn");
     camSetPlaceholder("Abrindo câmera da impressora...");
     $("camPlaceholder").style.display = "flex"; $("camError").style.display = "none"; $("camStats").textContent = "";
-    updateCameraControls(); B.postMessage({ type: "webcam_start" });
+    updateCameraControls(); _armCamStartTimer(); B.postMessage({ type: "webcam_start" });
+  }
+  function camReconnect() {
+    camCleanup(); camState = "starting"; camStartedAt = Date.now();
+    camSetBadge("Abrindo...", "warn");
+    camSetPlaceholder("Abrindo câmera da impressora...");
+    $("camPlaceholder").style.display = "flex"; $("camError").style.display = "none"; $("camStats").textContent = "";
+    updateCameraControls(); _armCamStartTimer(); B.postMessage({ type: "webcam_reconnect" });
   }
   function camStop(silent) {
     var wasActive = camState !== "idle"; camCleanup();
@@ -13726,6 +13805,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     if (d.print_prefs) renderPrintPrefs(d.print_prefs);
     updateControlsState();
     updateCameraControls();
+    if (camState === "starting" && camStartedAt && (Date.now() - camStartedAt) > 6000 && d.camera) {
+      if (d.camera.state === "error") camFail(d.camera.error || "Não foi possível iniciar a câmera.");
+      else if (d.camera.state === "idle") camIdle();
+    }
 
     var printer = d.printer || {};
     $("printerName").textContent = printer.name || "Sem impressora";
@@ -13936,39 +14019,43 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     var errListEl = $("diagErrorsList");
     if (errListEl) {
       var errItems = (d.errors && Array.isArray(d.errors.items)) ? d.errors.items : [];
-      errListEl.innerHTML = "";
-      if (!errItems.length) {
-        var emptyDiv = document.createElement("div");
-        emptyDiv.className = "muted";
-        emptyDiv.style.fontSize = "11.5px";
-        emptyDiv.textContent = (typeof translateText === "function") ? translateText("Nenhum erro registrado.", currentLang) : "Nenhum erro registrado.";
-        errListEl.appendChild(emptyDiv);
-      } else {
-        errItems.forEach(function (it) {
-          var row = document.createElement("div");
-          row.style.cssText = "padding:7px 9px; border-radius:6px; border:1px solid rgba(239,68,68,0.35); background:rgba(239,68,68,0.08); font-size:11.5px;";
-          var top = document.createElement("div");
-          top.style.cssText = "display:flex; justify-content:space-between; gap:8px; font-weight:600; color:#fca5a5;";
-          var left = document.createElement("span");
-          left.textContent = (it.code || "ERR") + " · " + (it.printer_name || "");
-          var right = document.createElement("span");
-          right.style.cssText = "color:var(--fg-muted); font-weight:400;";
-          right.textContent = it.time_str || "";
-          top.appendChild(left);
-          top.appendChild(right);
-          var titleDiv = document.createElement("div");
-          titleDiv.style.cssText = "color:var(--fg); margin-top:2px;";
-          titleDiv.textContent = it.title || "";
-          row.appendChild(top);
-          row.appendChild(titleDiv);
-          if (it.tip) {
-            var tipDiv = document.createElement("div");
-            tipDiv.style.cssText = "color:var(--fg-muted); margin-top:2px; font-size:11px;";
-            tipDiv.textContent = it.tip;
-            row.appendChild(tipDiv);
-          }
-          errListEl.appendChild(row);
-        });
+      var errSig = JSON.stringify(errItems);
+      if (errSig !== window._lastDiagErrSig) {
+        window._lastDiagErrSig = errSig;
+        errListEl.innerHTML = "";
+        if (!errItems.length) {
+          var emptyDiv = document.createElement("div");
+          emptyDiv.className = "muted";
+          emptyDiv.style.fontSize = "11.5px";
+          emptyDiv.textContent = (typeof translateText === "function") ? translateText("Nenhum erro registrado.", currentLang) : "Nenhum erro registrado.";
+          errListEl.appendChild(emptyDiv);
+        } else {
+          errItems.forEach(function (it) {
+            var row = document.createElement("div");
+            row.style.cssText = "padding:7px 9px; border-radius:6px; border:1px solid rgba(239,68,68,0.35); background:rgba(239,68,68,0.08); font-size:11.5px;";
+            var top = document.createElement("div");
+            top.style.cssText = "display:flex; justify-content:space-between; gap:8px; font-weight:600; color:#fca5a5;";
+            var left = document.createElement("span");
+            left.textContent = (it.code || "ERR") + " · " + (it.printer_name || "");
+            var right = document.createElement("span");
+            right.style.cssText = "color:var(--fg-muted); font-weight:400;";
+            right.textContent = it.time_str || "";
+            top.appendChild(left);
+            top.appendChild(right);
+            var titleDiv = document.createElement("div");
+            titleDiv.style.cssText = "color:var(--fg); margin-top:2px;";
+            titleDiv.textContent = it.title || "";
+            row.appendChild(top);
+            row.appendChild(titleDiv);
+            if (it.tip) {
+              var tipDiv = document.createElement("div");
+              tipDiv.style.cssText = "color:var(--fg-muted); margin-top:2px; font-size:11px;";
+              tipDiv.textContent = it.tip;
+              row.appendChild(tipDiv);
+            }
+            errListEl.appendChild(row);
+          });
+        }
       }
     }
 
@@ -16493,17 +16580,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         }
       };
       var _si = _SI[lang] || _SI.en;
-      if ($("signinTitle")) $("signinTitle").textContent = _si.title;
-      var _regLbl = document.querySelector('label[for="cloudRegionSelect"]');
-      if (_regLbl) _regLbl.textContent = _si.region;
-      if ($("btnAutoDetectLogin")) $("btnAutoDetectLogin").textContent = _si.auto;
-      if ($("signinSteps")) $("signinSteps").innerHTML = _si.steps;
-      if ($("quickTokenInput")) $("quickTokenInput").placeholder = _si.ph;
-      if ($("btnQuickLogin")) $("btnQuickLogin").textContent = _si.login;
-      if ($("signinManualSummary")) $("signinManualSummary").textContent = _si.msum;
-      if ($("signinManualBody")) {
-        var macCmd = "grep -rhoE &#39;eyJhbGciOiJSUzI1NiIs[A-Za-z0-9_-]+\\\\.[A-Za-z0-9_-]+\\\\.[A-Za-z0-9_-]+&#39; ~/Library/Application\\\\ Support/AnycubicSlicerNext/log/ | tail -n 1 | pbcopy";
-        $("signinManualBody").innerHTML = _si.mwin + '<br>' + _si.mmac + '<br><code style="display:block; margin:4px 0; padding:5px 7px; background:var(--surface-2); border-radius:5px; user-select:all; word-break:break-all;">' + macCmd + '</code>' + _si.mend;
+      if (window._lastSigninLang !== lang) {
+        window._lastSigninLang = lang;
+        if ($("signinTitle")) $("signinTitle").textContent = _si.title;
+        var _regLbl = document.querySelector('label[for="cloudRegionSelect"]');
+        if (_regLbl) _regLbl.textContent = _si.region;
+        if ($("btnAutoDetectLogin")) $("btnAutoDetectLogin").textContent = _si.auto;
+        if ($("signinSteps")) $("signinSteps").innerHTML = _si.steps;
+        if ($("quickTokenInput")) $("quickTokenInput").placeholder = _si.ph;
+        if ($("btnQuickLogin")) $("btnQuickLogin").textContent = _si.login;
+        if ($("signinManualSummary")) $("signinManualSummary").textContent = _si.msum;
+        if ($("signinManualBody")) {
+          var macCmd = "grep -rhoE &#39;eyJhbGciOiJSUzI1NiIs[A-Za-z0-9_-]+\\\\.[A-Za-z0-9_-]+\\\\.[A-Za-z0-9_-]+&#39; ~/Library/Application\\\\ Support/AnycubicSlicerNext/log/ | tail -n 1 | pbcopy";
+          $("signinManualBody").innerHTML = _si.mwin + '<br>' + _si.mmac + '<br><code style="display:block; margin:4px 0; padding:5px 7px; background:var(--surface-2); border-radius:5px; user-select:all; word-break:break-all;">' + macCmd + '</code>' + _si.mend;
+        }
       }
       var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null, false);
       var node;
@@ -16640,7 +16730,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   });
 
   $("btnCamStart").onclick = camStart;
-  $("btnCamReconnect").onclick = camStart;
+  $("btnCamReconnect").onclick = camReconnect;
   $("btnCamStop").onclick = function () { camStop(false); };
   window.addEventListener("beforeunload", function () {
     if (camState !== "idle") { camCleanup(); B.postMessage({ type: "webcam_stop" }); }

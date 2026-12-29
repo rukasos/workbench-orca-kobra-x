@@ -114,6 +114,8 @@ def price_plate(idx, raw):
                         for v,k in re.findall(r'([\d.]+)\s*([dhms])',meta['time_str'])))
     if not seconds:
         raise ValueError('duration')
+    swap_extra = int(meta.get('swap_extra_sec') or 0)
+    seconds += swap_extra
     # Split only the existing Workbench estimate, by incoming tool volume.
     if meta['purge_g']:
         matrix = [float(x) for x in values('flush_volumes_matrix')]
@@ -132,6 +134,7 @@ def price_plate(idx, raw):
             m['purge'] = meta['purge_g']*w/sum(shares)
     objects = set(re.findall(rb'^;\s*(?:start )?printing object .*? id:(\d+) copy (\d+)',raw,re.M))
     return dict(index=idx, hours=seconds//3600, minutes=seconds//60%60, seconds=seconds%60,
+                swap_extra_sec=swap_extra,
                 copies=1, parts=max(1,len(objects)), materials=materials, thumbnail=meta['thumbnail'],
                 uncertain=len(materials)>1 and meta['purge_g'] is None)
 

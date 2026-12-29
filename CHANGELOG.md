@@ -1,7 +1,21 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.10** em `2026-12-26`).
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.10** (`2026-12-26`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.11** em `2026-12-28`).
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.11** (`2026-12-28`).
+
+---
+
+## [1.7.11] — 2026-12-28
+
+### English
+- **Fixed `Estimated Time: 0s` in Anycubic Cloud / mobile app:** `_parse_gcode_metadata()` now parses `time_str` into `time_sec`, and `_wrap_gcode_as_3mf()` writes the real total duration (`time_sec + swap_extra_sec`) into `Metadata/slice_info.config` (`prediction`).
+- **Realistic multi-color filament-change time estimate (`Start Print` + Pricing):** When the slicer profile leaves `machine_load_filament_time`, `machine_unload_filament_time`, and `machine_tool_change_time` at `0`, the plugin now estimates extra swap time from real tool changes and flush volume (`33 s/swap + purge_mm3 / 11 mm³/s` calibrated on Kobra X, `42 s/swap` on Bowden ACE Pro printers). Shown in `Start Print` across all 9 languages (`Time: 8h 25m 9s (+~4h 9m swaps ≈ 12h 34m)`) and included automatically in `pricing/bridge.py` machine-hour cost. Profiles that already define swap times are never double-counted.
+- **Populated `Parameter Info` in `.gcode.3mf`:** `_wrap_gcode_as_3mf()` now copies print settings (`printer_model`, `nozzle_diameter`, `layer_height`, `wall_loops`, `sparse_infill_density`, `enable_support`, temps, speeds, filament types/colors) from the G-code footer into `Metadata/project_settings.config` while keeping all 9 validated flush keys untouched.
+
+### Português (BR)
+- **Correção de `Estimated Time: 0s` no app Anycubic:** `_parse_gcode_metadata()` agora preenche `time_sec` a partir de `time_str`, e `_wrap_gcode_as_3mf()` grava a duração total real (`time_sec + swap_extra_sec`) em `prediction` no `Metadata/slice_info.config`.
+- **Estimativa realista de tempo de trocas (`Start Print` + Precificador):** Quando o perfil do fatiador deixa `machine_load_filament_time`, `machine_unload_filament_time` e `machine_tool_change_time` em `0`, o plugin estima o tempo extra a partir das trocas e volume real de purga (`33 s/troca + purge_mm3 / 11 mm³/s` calibrado na Kobra X, `42 s/troca` em ACE Pro Bowden). Exibido nos 9 idiomas no popup **Iniciar impressão** (`Tempo: 8h 25m 9s (+~4h 9m trocas ≈ 12h 34m)`) e somado automaticamente em `pricing/bridge.py` para hora-máquina. Perfis que já definem tempo de troca não são somados duas vezes.
+- **`Parameter Info` preenchido no `.gcode.3mf`:** `_wrap_gcode_as_3mf()` agora copia parâmetros de fatiamento (`printer_model`, `nozzle_diameter`, `layer_height`, `wall_loops`, `sparse_infill_density`, `enable_support`, temperaturas, velocidades, tipos/cores) do rodapé do G-code para `Metadata/project_settings.config`, mantendo intactas as 9 chaves validadas de purga.
 
 ---
 

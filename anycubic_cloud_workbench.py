@@ -8,7 +8,7 @@
 # name = "Anycubic Cloud Workbench"
 # description = "Bancada Anycubic Cloud para Kobra X no OrcaSlicer: câmera ao vivo, miniatura 3D, 4 filamentos, controle térmico/velocidade/eixos e ponte remota."
 # author = "Anycubic Cloud Print Contributors"
-# version = "1.7.10"
+# version = "1.7.11"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -229,7 +229,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "1.7.10"
+PLUGIN_VERSION = "1.7.11"
 
 # Auto-updater: checks the dedicated public plugin repo on startup (and on
 # manual request) so friends/other PCs receive new versions automatically
@@ -4669,8 +4669,35 @@ def _wrap_gcode_as_3mf(gcode_bytes, gcode_name):
             "flush_volumes_matrix": flush_mat,
             "flush_volumes_vector": flush_vec,
         }
+        # Populate Parameter Info fields from G-code footer without touching the 9 flush keys above
+        _param_keys = (
+            "printer_model", "nozzle_diameter", "layer_height", "initial_layer_print_height",
+            "wall_loops", "top_shell_layers", "bottom_shell_layers",
+            "sparse_infill_density", "sparse_infill_pattern",
+            "enable_support", "support_type",
+            "nozzle_temperature", "nozzle_temperature_initial_layer",
+            "hot_plate_temp", "hot_plate_temp_initial_layer", "curr_bed_type",
+            "enable_prime_tower", "prime_tower_width",
+            "outer_wall_speed", "inner_wall_speed", "sparse_infill_speed", "initial_layer_speed",
+            "filament_type", "filament_colour",
+        )
+        for _pk in _param_keys:
+            if _pk in proj_cfg:
+                continue
+            _pm = re.search(r"(?m)^;\s*" + re.escape(_pk) + r"\s*=\s*([^\r\n]+)", tail)
+            if not _pm:
+                continue
+            _pv = _pm.group(1).strip().strip('"')
+            if not _pv:
+                continue
+            if _pk in ("nozzle_diameter", "nozzle_temperature", "nozzle_temperature_initial_layer", "hot_plate_temp", "hot_plate_temp_initial_layer"):
+                proj_cfg[_pk] = [x.strip() for x in _pv.split(",") if x.strip()]
+            elif _pk in ("filament_type", "filament_colour"):
+                proj_cfg[_pk] = [x.strip() for x in _pv.split(";") if x.strip()]
+            else:
+                proj_cfg[_pk] = _pv
         weight_g = meta.get("weight_g") or 0.0
-        time_sec = meta.get("time_sec") or 0
+        time_sec = int(meta.get("time_sec") or 0) + int(meta.get("swap_extra_sec") or 0)
         fil_xml_lines = []
         for f in used_fils:
             fid = int(f.get("paint_index", 0)) + 1
@@ -4989,14 +5016,30 @@ def _parse_gcode_metadata(gcode_bytes):
     meta = {
         "thumbnail": "",
         "time_str": "",
+        "time_sec": 0,
         "weight_g": None,
         "length_m": None,
         "purge_g": None,
+        "purge_mm3": 0.0,
         "toolchanges": 0,
+        "swap_extra_sec": 0,
+        "swap_extra_str": "",
+        "total_time_str": "",
+        "has_change_time": False,
         "total_layers": None,
         "model_size": "",
         "filaments": [],
     }
+    def _fmt_dur_short(total_s):
+        s = max(0, int(round(total_s)))
+        h = s // 3600
+        m = (s % 3600) // 60
+        sec = s % 60
+        if h > 0:
+            return ("%dh %dm" % (h, m)) if m > 0 else ("%dh" % h)
+        if m > 0:
+            return ("%dm" % m)
+        return "%ds" % sec
     if not gcode_bytes:
         return meta
     try:
@@ -5026,6 +5069,11 @@ def _parse_gcode_metadata(gcode_bytes):
             mt = re.search(r";\s*total estimated time\s*[:=]\s*(.+)", text, re.IGNORECASE)
         if mt:
             meta["time_str"] = mt.group(1).strip()
+            _unit_map = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+            _parsed_sec = 0.0
+            for _val, _unit in re.findall(r"([\d.]+)\s*([dhms])", meta["time_str"], re.IGNORECASE):
+                _parsed_sec += float(_val) * _unit_map[_unit.lower()]
+            meta["time_sec"] = int(round(_parsed_sec))
 
         # 3. Per-filament weight [g] & length [mm]
         def _parse_num_list(pattern):
@@ -5130,7 +5178,29 @@ def _parse_gcode_metadata(gcode_bytes):
                         curr_t = nxt
                     if t_changes > 0 and purge_mm3 > 0:
                         meta["toolchanges"] = t_changes
+                        meta["purge_mm3"] = round(purge_mm3, 1)
                         meta["purge_g"] = round((purge_mm3 / 1000.0) * avg_dens, 1)
+                        # Estimate real filament-change time only when slicer profile has load/unload/tool_change = 0
+                        _cfg_change_s = 0.0
+                        for _ck in ("machine_load_filament_time", "machine_unload_filament_time", "machine_tool_change_time"):
+                            _cm = re.search(r"(?m)^;\s*" + _ck + r"\s*[:=]\s*([0-9.]+)", text, re.IGNORECASE)
+                            if _cm:
+                                _cfg_change_s += float(_cm.group(1))
+                        if _cfg_change_s > 0.01:
+                            meta["has_change_time"] = True
+                        else:
+                            _pm_low = ""
+                            _pm_m = re.search(r"(?m)^;\s*printer_model\s*=\s*([^\r\n]+)", text, re.IGNORECASE)
+                            if _pm_m:
+                                _pm_low = _pm_m.group(1).strip().strip('"').lower()
+                            # Kobra X (ACE Gen 2 integrated): calibrated 33s/swap + 11 mm3/s purge flow.
+                            # Bowden ACE Pro printers (S1 / Kobra 3 series): slightly higher mechanical overhead (42s).
+                            _overhead_s = 42.0 if (("kobra s1" in _pm_low or "kobra 3" in _pm_low or "ace pro" in _pm_low) and "kobra x" not in _pm_low) else 33.0
+                            _extra_s = int(round(t_changes * _overhead_s + (purge_mm3 / 11.0)))
+                            meta["swap_extra_sec"] = _extra_s
+                            meta["swap_extra_str"] = _fmt_dur_short(_extra_s)
+                            if meta["time_sec"] > 0:
+                                meta["total_time_str"] = _fmt_dur_short(meta["time_sec"] + _extra_s)
         except Exception:
             pass
 
@@ -17237,8 +17307,26 @@ START_PRINT_DIALOG_HTML = """<!DOCTYPE html>
   }
 
   var hasStats = false;
+  var _dlLang = (PAYLOAD.prefs && PAYLOAD.prefs.language) || "pt";
+  var TIME_I18N = {
+    pt: ["Tempo:", "trocas"],
+    en: ["Time:", "swaps"],
+    es: ["Tiempo:", "cambios"],
+    de: ["Zeit:", "Wechsel"],
+    fr: ["Temps :", "chang."],
+    it: ["Tempo:", "cambi"],
+    zh: ["时间：", "次换色"],
+    ru: ["Время:", "смен"],
+    ja: ["時間:", "回切替"]
+  };
+  var ti = TIME_I18N[_dlLang] || TIME_I18N.en;
   if (PAYLOAD.time_str) {
-    document.getElementById("statTime").innerHTML = "<span>Tempo:</span> " + PAYLOAD.time_str;
+    var timeHtml = "<span>" + ti[0] + "</span> " + PAYLOAD.time_str;
+    if (PAYLOAD.swap_extra_sec > 0 && PAYLOAD.swap_extra_str) {
+      var totPart = PAYLOAD.total_time_str ? (" ≈ " + PAYLOAD.total_time_str) : "";
+      timeHtml += " (+~" + PAYLOAD.swap_extra_str + " " + ti[1] + totPart + ")";
+    }
+    document.getElementById("statTime").innerHTML = timeHtml;
     hasStats = true;
   }
   var matParts = [];
@@ -17844,6 +17932,10 @@ def _show_start_print_dialog(pending, page=None):
         "printer_name": default_name,
         "thumbnail": meta.get("thumbnail") or "",
         "time_str": meta.get("time_str") or "",
+        "time_sec": int(meta.get("time_sec") or 0),
+        "swap_extra_sec": int(meta.get("swap_extra_sec") or 0),
+        "swap_extra_str": meta.get("swap_extra_str") or "",
+        "total_time_str": meta.get("total_time_str") or "",
         "weight_g": meta.get("weight_g"),
         "length_m": meta.get("length_m"),
         "purge_g": meta.get("purge_g"),
@@ -18623,6 +18715,8 @@ def price_plate(idx, raw):
                         for v,k in re.findall(r'([\d.]+)\s*([dhms])',meta['time_str'])))
     if not seconds:
         raise ValueError('duration')
+    swap_extra = int(meta.get('swap_extra_sec') or 0)
+    seconds += swap_extra
     # Split only the existing Workbench estimate, by incoming tool volume.
     if meta['purge_g']:
         matrix = [float(x) for x in values('flush_volumes_matrix')]
@@ -18641,6 +18735,7 @@ def price_plate(idx, raw):
             m['purge'] = meta['purge_g']*w/sum(shares)
     objects = set(re.findall(rb'^;\s*(?:start )?printing object .*? id:(\d+) copy (\d+)',raw,re.M))
     return dict(index=idx, hours=seconds//3600, minutes=seconds//60%60, seconds=seconds%60,
+                swap_extra_sec=swap_extra,
                 copies=1, parts=max(1,len(objects)), materials=materials, thumbnail=meta['thumbnail'],
                 uncertain=len(materials)>1 and meta['purge_g'] is None)
 

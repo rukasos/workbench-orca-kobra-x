@@ -74,8 +74,11 @@ for key,val in [('failure',100),('target',100),('qty',0),('size',0),('wage',-1)]
     raise AssertionError(key)
 raw=b'; estimated printing time (normal mode) = 1h 10m 5s\n; filament used [g] = 10,20\n; filament_cost = 80,120\n; flush_volumes_matrix = 0,600,150,0\n; filament_density = 1.24,1.24\nT0\nT1\nT0\n'
 p=env['price_plate'](1,raw)
-assert p['seconds']==5 and p['materials'][1]['profile']==120
+assert p['swap_extra_sec']==134 and (p['hours'],p['minutes'],p['seconds'])==(1,12,19) and p['materials'][1]['profile']==120,p
 assert abs(sum(m['purge'] for m in p['materials'])-.9)<.0001,p
+raw_cfg=b'; machine_tool_change_time = 20\n'+raw
+p_cfg=env['price_plate'](1,raw_cfg)
+assert p_cfg['swap_extra_sec']==0 and (p_cfg['hours'],p_cfg['minutes'],p_cfg['seconds'])==(1,10,5),p_cfg
 with tempfile.TemporaryDirectory() as folder:
     from types import SimpleNamespace as NS
     import time

@@ -1,7 +1,39 @@
 # Changelog — Anycubic Cloud Workbench (OrcaSlicer 2.5+ / Kobra X)
 
-Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.11** em `2026-12-28`).
-Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.11** (`2026-12-28`).
+Histórico completo da criação e evolução do plugin **Anycubic Cloud Workbench** desde a primeira versão (**v1.0.0** em `2026-11-26`) até a versão atual (**v1.7.12** em `2026-12-29`).
+Complete release history of **Anycubic Cloud Workbench** from **v1.0.0** (`2026-11-26`) to **v1.7.12** (`2026-12-29`).
+
+---
+
+## [1.7.12] — 2026-12-31
+
+### English
+- **Saved Files upgraded (large preview, batch deletion & print confirmation toggle):**
+  - Redesigned the **Saved Files** modal into a 2-column layout with a large preview image, full metadata (source, size, estimated time, material, usage, date), and direct Print/Delete buttons.
+  - Added multi-select checkboxes, **Select all**, selected count, and **Delete selected** (`wb_delete_saved_files`: single `idArr` batch call on Anycubic Cloud, sequential delete orders `104`/`102` on printer/USB).
+  - Added a **Confirm before printing** toggle synced with `confirm_before_print` so every Print click shows a thumbnail confirmation bar when enabled (or prints directly when disabled).
+- **Camera zoom, pan & fullscreen exit:** Scroll with mouse wheel or pinch on touchpad/touchscreen to zoom the live camera feed (`1×`–`4×` anchored at cursor), drag to pan when zoomed, double-click to toggle `2×`/`1×`, click `1×` to reset, and use the floating **Exit fullscreen** button (`Esc` supported).
+- **Bug fixes & hardening:**
+  - Support up to 8 used filaments in `_parse_gcode_metadata()` (dual ACE Pro).
+  - Calculate chute purge mass using per-incoming-filament density instead of average density.
+  - Guard `refresh_project()` and `wb_refresh_snapshot()` against late responses overwriting a newly switched printer's state, and validate target printer online/idle in `start_print()` before switching global monitoring.
+  - Isolate `_wb_slot_overrides` by `printer_id` in `wb_set_slot()` and `_extract_filaments()`.
+  - Escape `d.error` and `p.model` safely in `renderPrinters()`.
+- **Complete dynamic 9-language translation fix:** Fixed the `translateText()` fallthrough bug (replaced `if (out !== trimmed)` with explicit `_dynHit`), added `29` missing dynamic rules plus translations for all new Saved Files and Camera zoom strings across all 9 languages, and fixed `ACE Pro X:` / `ACE 2 Pro X:` dryer status lines.
+
+### Português (BR)
+- **Arquivos salvos renovados (prévia grande, exclusão em lote e confirmação ao imprimir):**
+  - Layout em 2 colunas com imagem de pré-visualização grande, metadados completos (origem, tamanho, tempo est., material, consumo e data) e botões diretos Imprimir/Excluir.
+  - Seleção múltipla com checkboxes, **Selecionar todos**, contador e **Excluir selecionados** (`wb_delete_saved_files`: chamada única `idArr` na Nuvem Anycubic e exclusão sequencial via ordens `104`/`102` na impressora/USB).
+  - Opção **Confirmar antes de imprimir** sincronizada com `confirm_before_print` para exibir confirmação com miniatura e metadados em todo clique de Imprimir (ou imprimir direto quando desmarcada).
+- **Zoom, pan e saída da tela cheia na câmera:** Scroll do mouse ou pinça no touchpad/touchscreen (`1×`–`4×` ancorado no cursor), arrastar com zoom, duplo clique (`2×`/`1×`), botão `1× ↺` e botão flutuante **Sair da tela cheia** (`Esc`).
+- **Correções de bugs e robustez:**
+  - Suporte a até 8 filamentos usados em `_parse_gcode_metadata()` (ACE Pro duplo).
+  - Massa de purga calculada usando a densidade real de cada filamento entrante em vez da média.
+  - Proteção em `refresh_project()` e `wb_refresh_snapshot()` contra respostas atrasadas ao trocar de impressora, e validação de online/ociosa em `start_print()` antes de trocar o monitoramento global.
+  - Isolamento de `_wb_slot_overrides` por `printer_id` em `wb_set_slot()` e `_extract_filaments()`.
+  - Escape seguro de `d.error` e `p.model` em `renderPrinters()`.
+- **Correção completa de traduções nos 9 idiomas:** Corrigido o fallthrough em `translateText()` (flag explícita `_dynHit`), adicionadas `29` regras dinâmicas + todas as strings novas de Arquivos salvos e zoom da câmera nos 9 idiomas, e corrigido `ACE Pro X:` / `ACE 2 Pro X:`.
 
 ---
 
